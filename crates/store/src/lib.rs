@@ -96,6 +96,17 @@ impl std::fmt::Debug for Store {
     }
 }
 
+/// One finished request row ready to insert into `requests`.
+#[derive(Debug, Clone)]
+pub struct RequestRow {
+    pub started_ms: i64,
+    pub provider: String,
+    pub status: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub body_json: String,
+}
+
 impl Store {
     /// Open (and create when needed) the database, bringing the schema
     /// up to date and trimming rows past [`KEEP_REQUESTS`].
@@ -113,6 +124,8 @@ impl Store {
         // WAL keeps readers (the console's /stats poll) from blocking on
         // the write that lands when each request finishes.
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS requests(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -150,11 +163,45 @@ impl Store {
     ) -> anyhow::Result<()> {
         let body = serde_json::to_string(body)?;
         let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
-        conn.execute(
+        let mut stmt = conn.prepare_cached(
             "INSERT INTO requests(started_ms, provider, status, input_tokens, output_tokens, body)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![started_ms, provider, status, input_tokens, output_tokens, body],
         )?;
+        stmt.execute(params![
+            started_ms,
+            provider,
+            status,
+            input_tokens,
+            output_tokens,
+            body
+        ])?;
+        Ok(())
+    }
+
+    /// Append a batch of finished requests in a single SQLite transaction.
+    pub fn append_requests(&self, rows: &[RequestRow]) -> anyhow::Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO requests(started_ms, provider, status, input_tokens, output_tokens, body)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for row in rows {
+                stmt.execute(params![
+                    row.started_ms,
+                    row.provider,
+                    row.status,
+                    row.input_tokens,
+                    row.output_tokens,
+                    row.body_json
+                ])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -430,5 +477,56 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "magpie.db should be owner-only, got {mode:o}");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn wal_and_normal_sync_pragmas_are_set() {
+        let path = temp_db("pragmas");
+        let store = Store::open(&path).unwrap();
+        let conn = store.conn.lock().unwrap();
+        let journal: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        let sync: i64 = conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(journal.to_ascii_lowercase(), "wal");
+        assert_eq!(sync, 1);
+        drop(conn);
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let mut sidecar = path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(sidecar));
+        }
+    }
+
+    #[test]
+    fn append_requests_batches_rows_in_order() {
+        let path = temp_db("batch-insert");
+        let store = Store::open(&path).unwrap();
+        store.append_requests(&[]).unwrap();
+        let rows: Vec<RequestRow> = (0..5)
+            .map(|i| RequestRow {
+                started_ms: 1_700_000_000_000 + i,
+                provider: "acme".into(),
+                status: "ok".into(),
+                input_tokens: i,
+                output_tokens: i * 10,
+                body_json: format!("{{\"seq\":{i},\"provider\":\"acme\"}}"),
+            })
+            .collect();
+        store.append_requests(&rows).unwrap();
+        let recent = store.load_recent(10).unwrap();
+        assert_eq!(recent.len(), 5);
+        for i in 0..5 {
+            assert_eq!(recent[i]["seq"], i);
+        }
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let mut sidecar = path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(sidecar));
+        }
     }
 }

@@ -141,11 +141,7 @@ async fn authenticate(
         .and_then(|value| value.strip_prefix("Bearer "))
         .or_else(|| request.headers().get("x-api-key").and_then(|value| value.to_str().ok()))
         .or_else(|| request.headers().get("x-goog-api-key").and_then(|value| value.to_str().ok()));
-    let expected = state.config.current().token;
-    let authorized = supplied.is_some_and(|value| {
-        use subtle::ConstantTimeEq;
-        value.as_bytes().ct_eq(expected.as_bytes()).into()
-    });
+    let authorized = supplied.is_some_and(|value| state.config.check_token(value));
     if authorized {
         next.run(request).await
     } else {
@@ -194,9 +190,26 @@ pub async fn serve_with_config_path(
     config_path: Option<std::path::PathBuf>,
     history_path: Option<std::path::PathBuf>,
 ) -> anyhow::Result<()> {
+    serve_on(
+        config,
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        port,
+        config_path,
+        history_path,
+    )
+    .await
+}
+
+/// Run on the given bind host with persistent console editing and an optional runtime-only history override.
+pub async fn serve_on(
+    config: Config,
+    host: std::net::IpAddr,
+    port: Option<u16>,
+    config_path: Option<std::path::PathBuf>,
+    history_path: Option<std::path::PathBuf>,
+) -> anyhow::Result<()> {
     let requested_port = port.unwrap_or(config.port);
-    let listener =
-        tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], requested_port))).await?;
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from((host, requested_port))).await?;
     let addr = listener.local_addr()?;
     let http = upstream::http_client()?;
     let agent_config = match &config_path {
@@ -255,6 +268,11 @@ pub async fn serve_with_config_path(
         .with_graceful_shutdown(shutdown)
         .await?;
     state.affinity.flush();
+    state
+        .requests
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .flush();
     Ok(())
 }
 
@@ -289,7 +307,7 @@ async fn stats(State(state): State<Arc<AppState>>, Query(query): Query<StatsQuer
         .snapshot_filtered(query.from, query.to);
     snapshot.key_cooldowns = state
         .key_rotation
-        .cooldown_snapshot(&state.config.current());
+        .cooldown_snapshot(&state.config.load());
     snapshot.lanes = state
         .lanes
         .snapshot()
@@ -786,7 +804,7 @@ async fn update_vision(
 async fn list_models(State(state): State<Arc<AppState>>) -> Json<Value> {
     let data: Vec<Value> = state
         .config
-        .current()
+        .load()
         .catalog()
         .into_iter()
         .map(|(id, owner)| json!({"id": id, "object": "model", "owned_by": owner}))
@@ -798,7 +816,7 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Json<Value> {
 async fn gemini_models(State(state): State<Arc<AppState>>) -> Json<Value> {
     let models: Vec<Value> = state
         .config
-        .current()
+        .load()
         .catalog()
         .into_iter()
         .map(|(id, owner)| {
@@ -831,7 +849,7 @@ const OLLAMA_MODIFIED: &str = "2025-01-01T00:00:00Z";
 /// paired with the owner's label and the window the provider knows, when
 /// it knows one.
 fn ollama_entries(state: &AppState) -> Vec<(String, String, u64)> {
-    let config = state.config.current();
+    let config = state.config.load();
     config
         .catalog()
         .into_iter()
@@ -3021,12 +3039,34 @@ async fn send_with_fallback(
                             0
                         },
                     );
+                    let payload = match serde_json::to_vec(&body) {
+                        Ok(payload) => payload,
+                        Err(error) => {
+                            return Err((
+                                ProxyFailure::new(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    format!("failed to serialize upstream request: {error}"),
+                                ),
+                                candidate,
+                                decision.clone(),
+                            ));
+                        }
+                    };
+                    // Drop the large conversation payload arrays before awaiting upstream headers;
+                    // error-recovery inspection below only reads top-level parameters and tool schemas.
+                    if let Some(object) = body.as_object_mut() {
+                        object.remove("messages");
+                        object.remove("contents");
+                        object.remove("input");
+                        object.remove("system");
+                        object.remove("systemInstruction");
+                    }
                     let resp = match first_token
-                        .wait(clock.headers(upstream::send(
+                        .wait(clock.headers(upstream::send_json_bytes(
                             &state.http,
                             &route.provider,
                             api_key,
-                            &body,
+                            payload,
                             &route.model,
                             creq.stream,
                         )))
@@ -3098,6 +3138,7 @@ async fn send_with_fallback(
                         );
                     }
                     if status.is_success() {
+                        drop(body);
                         // A vendor that ignored `stream: true` answers with a
                         // whole JSON body, not an SSE stream. It can no longer go
                         // to the agent as one: replay it as the client's stream.
@@ -3732,6 +3773,9 @@ async fn reask_stream(
     if let Some(cont) = continuation {
         cont.mark(&mut body);
     }
+    let payload = serde_json::to_vec(&body).map_err(|error| error.to_string())?;
+    drop(body);
+    drop(request);
     let clock = StreamClock::new(
         config.stream_first_content_timeout_ms,
         config.stream_idle_timeout_ms,
@@ -3739,11 +3783,11 @@ async fn reask_stream(
     );
     liveness.activity.attempt();
     let response = match clock
-        .headers(upstream::send_at(
+        .headers(upstream::send_json_bytes_at(
             &state.http,
             &candidate.provider,
             &api_key,
-            &body,
+            payload,
             &candidate.model,
             true,
             continuation.map(|c| c.base_url(&candidate.provider)),
@@ -4163,7 +4207,7 @@ pub(crate) async fn proxy_parsed(
     bytes: Bytes,
     wire: ClientWire,
 ) -> Response {
-    let config = state.config.current();
+    let config = state.config.load();
     let creq = match wire.decode_request(&body) {
         Ok(request) => request,
         Err(error) => {
@@ -4201,9 +4245,10 @@ pub(crate) async fn proxy_parsed(
         responses_quiet: ResponsesQuiet::new(responses_ms),
     };
     let model = creq.model.clone();
-    let body_bytes = bytes.to_vec();
-    let conversation = crate::affinity::conversation_id_from_value(&headers, &body, &body_bytes);
+    let conversation = crate::affinity::conversation_id_from_value(&headers, &body, &bytes);
     let conversation = crate::affinity::stick_key(&headers, &conversation);
+    drop(body);
+    drop(bytes);
     let agent = crate::rules::agent_of(
         headers
             .get(header::USER_AGENT)
@@ -4354,9 +4399,13 @@ pub(crate) async fn proxy_parsed(
             crate::grok_integral::grok_served(&creq.model, &candidate.model),
         );
         let opening = opening.expect("a stream reply keeps its opening guard");
+        let mut creq = Some(creq);
         let out = async_stream::stream! {
             let _opening = opening;
-            let mut encoder = ClientStreamEncoder::for_request(wire, &creq);
+            let mut encoder = ClientStreamEncoder::for_request(
+                wire,
+                creq.as_ref().expect("creq present at stream start"),
+            );
             let mut reasked = false;
             let mut reasoning_reasked = false;
             let mut continued = empty_retries > 0;
@@ -4364,6 +4413,9 @@ pub(crate) async fn proxy_parsed(
             let mut usage_since_retry = false;
             let empty_limit = if group_plan.is_some() { 1 } else { 2 };
             let mut emitted_answer = false;
+            if !cont.possible() && rule_group.is_none() && (!reask_allowed || empty_retries >= empty_limit) {
+                creq = None;
+            }
             'attempt: loop {
                 while let Some(item) = events.next().await {
                     let mut event = item.event;
@@ -4389,6 +4441,9 @@ pub(crate) async fn proxy_parsed(
 
                     let answer = event.is_answer();
                     emitted_answer |= answer || item.answer_observed;
+                    if emitted_answer && !cont.possible() && rule_group.is_none() {
+                        creq = None;
+                    }
                     if matches!(event, StreamEvent::TextDelta { ref text } if !text.is_empty()) {
                         // First visible answer text: a reasoning reply's
                         // decode speed counts from here (the reference's
@@ -4431,7 +4486,7 @@ pub(crate) async fn proxy_parsed(
                         match reask_stream(
                             &state,
                             &config,
-                            &creq,
+                            creq.as_ref().expect("creq retained for continuation"),
                             &reask_candidate,
                             &mut tracker,
                             &liveness,
@@ -4515,7 +4570,7 @@ pub(crate) async fn proxy_parsed(
                         match reask_stream(
                             &state,
                             &config,
-                            &creq,
+                            creq.as_ref().expect("creq retained for reask"),
                             &reask_candidate,
                             &mut tracker,
                             &liveness,
@@ -4577,11 +4632,13 @@ pub(crate) async fn proxy_parsed(
                                 decision.trace.turn,
                                 tracker.total_usage().cache_read.unwrap_or(0),
                             );
-                            if let Some(group_id) = rule_group.as_deref() {
+                            if let Some(group_id) = rule_group.as_deref()
+                                && let Some(req_ref) = creq.as_ref()
+                            {
                                 crate::rules::rule_answered(
                                     group_id,
                                     &conversation,
-                                    &creq,
+                                    req_ref,
                                     &tracker.total_usage(),
                                 );
                             }

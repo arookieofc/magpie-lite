@@ -5,14 +5,17 @@
 //! without it. Process-local by design; the reference's is too.
 
 use std::collections::HashSet;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::RwLock;
 
 #[derive(Default)]
 struct UnfitFields(HashSet<String>);
 
-fn set() -> &'static Mutex<UnfitFields> {
-    static SET: std::sync::OnceLock<Mutex<UnfitFields>> = std::sync::OnceLock::new();
-    SET.get_or_init(|| Mutex::new(UnfitFields::default()))
+static NON_EMPTY: AtomicBool = AtomicBool::new(false);
+
+fn set() -> &'static RwLock<UnfitFields> {
+    static SET: std::sync::OnceLock<RwLock<UnfitFields>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| RwLock::new(UnfitFields::default()))
 }
 
 fn key(provider_id: &str, model: &str, protocol: &str, field: &str) -> String {
@@ -22,17 +25,21 @@ fn key(provider_id: &str, model: &str, protocol: &str, field: &str) -> String {
 /// Remember that provider pid's model turned `field` away on `protocol`.
 pub fn refuse(provider_id: &str, model: &str, protocol: &str, field: &str) {
     set()
-        .lock()
+        .write()
         .unwrap_or_else(|p| p.into_inner())
         .0
         .insert(key(provider_id, model, protocol, field));
+    NON_EMPTY.store(true, Ordering::Release);
 }
 
 /// Says whether provider pid's model has turned `field` away on
 /// `protocol` before.
 pub fn unfit(provider_id: &str, model: &str, protocol: &str, field: &str) -> bool {
+    if !NON_EMPTY.load(Ordering::Acquire) {
+        return false;
+    }
     set()
-        .lock()
+        .read()
         .unwrap_or_else(|p| p.into_inner())
         .0
         .contains(&key(provider_id, model, protocol, field))

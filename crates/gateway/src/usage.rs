@@ -1,20 +1,24 @@
 //! Request accounting: enough history to see what the gateway has been doing,
 //! without persisting conversation content or credentials.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use magpie_core::effort::Effort;
 use magpie_core::ir::{CompletionRequest, Usage};
-use magpie_store::Store;
+use magpie_store::{RequestRow, Store};
 use serde::{Deserialize, Serialize};
 
 /// How many recent request records are kept for `/stats`.
 const RECENT_LIMIT: usize = 1_000;
+const DB_BATCH_MAX: usize = 256;
+const DB_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
+const DB_QUEUE_CAP: usize = 8_192;
 
 /// Token accounting as reported by the provider that served a request.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -417,17 +421,179 @@ pub struct StatsSnapshot {
 /// embedded SQLite database (`magpie.db` beside the config) plays the same
 /// role. Aggregate totals
 /// intentionally remain process-local: reloading only the recent window cannot
+struct DbWriterState {
+    queue: VecDeque<RequestRecord>,
+    in_flight: bool,
+    flush_now: bool,
+    stopping: bool,
+    dropped: u64,
+}
+
+struct DbWriter {
+    shared: Arc<(Mutex<DbWriterState>, Condvar)>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for DbWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DbWriter").finish_non_exhaustive()
+    }
+}
+
+impl DbWriter {
+    fn new(store: Arc<Store>) -> Self {
+        let shared = Arc::new((
+            Mutex::new(DbWriterState {
+                queue: VecDeque::new(),
+                in_flight: false,
+                flush_now: false,
+                stopping: false,
+                dropped: 0,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = Arc::clone(&shared);
+        let handle = thread::Builder::new()
+            .name("magpie-db-writer".to_owned())
+            .spawn(move || db_writer_loop(store, worker_shared))
+            .expect("spawn magpie-db-writer thread");
+        Self {
+            shared,
+            handle: Some(handle),
+        }
+    }
+
+    fn enqueue(&self, record: RequestRecord) {
+        let (lock, wake) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.queue.len() >= DB_QUEUE_CAP {
+            state.dropped = state.dropped.saturating_add(1);
+            if state.dropped == 1 || state.dropped.is_multiple_of(1000) {
+                tracing::warn!(
+                    dropped = state.dropped,
+                    "request history DB queue full; dropping metadata record"
+                );
+            }
+            return;
+        }
+        state.queue.push_back(record);
+        if state.queue.len() == 1 || state.queue.len() >= DB_BATCH_MAX {
+            wake.notify_one();
+        }
+    }
+
+    fn flush(&self) {
+        let (lock, wake) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.queue.is_empty() && !state.in_flight {
+            return;
+        }
+        state.flush_now = true;
+        wake.notify_all();
+        while !state.queue.is_empty() || state.in_flight {
+            state = wake
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+}
+
+impl Drop for DbWriter {
+    fn drop(&mut self) {
+        {
+            let (lock, wake) = &*self.shared;
+            let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.stopping = true;
+            wake.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn db_writer_loop(store: Arc<Store>, shared: Arc<(Mutex<DbWriterState>, Condvar)>) {
+    let (lock, wake) = &*shared;
+    loop {
+        let batch: Vec<RequestRecord> = {
+            let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            while state.queue.is_empty() {
+                state.flush_now = false;
+                wake.notify_all();
+                if state.stopping {
+                    return;
+                }
+                state = wake
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            if state.queue.len() < DB_BATCH_MAX && !state.flush_now && !state.stopping {
+                let deadline = Instant::now() + DB_FLUSH_INTERVAL;
+                while state.queue.len() < DB_BATCH_MAX && !state.flush_now && !state.stopping {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    state = wake
+                        .wait_timeout(state, left)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .0;
+                }
+            }
+            let take = state.queue.len().min(DB_BATCH_MAX);
+            let mut out = Vec::with_capacity(take);
+            for _ in 0..take {
+                if let Some(record) = state.queue.pop_front() {
+                    out.push(record);
+                }
+            }
+            state.in_flight = !out.is_empty();
+            out
+        };
+
+        if batch.is_empty() {
+            continue;
+        }
+
+        let mut rows = Vec::with_capacity(batch.len());
+        for record in &batch {
+            match serde_json::to_string(record) {
+                Ok(body_json) => rows.push(RequestRow {
+                    started_ms: record.started_unix_ms as i64,
+                    provider: record.provider.clone(),
+                    status: record.status.clone(),
+                    input_tokens: record.usage.input.unwrap_or(0) as i64,
+                    output_tokens: record.usage.output.unwrap_or(0) as i64,
+                    body_json,
+                }),
+                Err(error) => {
+                    tracing::warn!("could not serialize request history: {error}");
+                }
+            }
+        }
+        if let Err(error) = store.append_requests(&rows) {
+            tracing::warn!("could not store request history: {error}");
+        }
+
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.in_flight = false;
+        if state.queue.is_empty() {
+            state.flush_now = false;
+            wake.notify_all();
+        }
+    }
+}
+
 /// reconstruct trustworthy lifetime totals or every historical key attempt.
 #[derive(Debug)]
 pub struct RequestLog {
     total_requests: u64,
     errors: u64,
     providers: BTreeMap<String, ProviderStats>,
-    recent_requests: Vec<RequestRecord>,
+    recent_requests: VecDeque<RequestRecord>,
     sink: Option<File>,
-    /// Embedded history database. `None` when the log is memory-only or
-    /// backed by a JSONL file.
-    store: Option<Arc<Store>>,
+    /// Background batch writer for the embedded history database.
+    db_writer: Option<DbWriter>,
     /// Monotonic counter bumped on every finished request, for the
     /// `/api/trace` long-poll: a page asks for what changed `after` its
     /// last seq. Process-local; a restarted log starts at 0 and the
@@ -445,9 +611,9 @@ impl Default for RequestLog {
             total_requests: 0,
             errors: 0,
             providers: BTreeMap::new(),
-            recent_requests: Vec::new(),
+            recent_requests: VecDeque::new(),
             sink: None,
-            store: None,
+            db_writer: None,
             seq: 0,
             trace_wake: tokio::sync::watch::channel(0).0,
         }
@@ -485,10 +651,9 @@ impl RequestLog {
             let Ok(record) = serde_json::from_str::<RequestRecord>(line) else {
                 continue;
             };
-            log.recent_requests.push(record);
-            if log.recent_requests.len() > RECENT_LIMIT {
-                let overflow = log.recent_requests.len() - RECENT_LIMIT;
-                log.recent_requests.drain(0..overflow);
+            log.recent_requests.push_back(record);
+            while log.recent_requests.len() > RECENT_LIMIT {
+                log.recent_requests.pop_front();
             }
         }
         Ok(log)
@@ -507,23 +672,45 @@ impl RequestLog {
     pub fn open_with_store(store: Arc<Store>) -> anyhow::Result<Self> {
         let recent = store.load_recent(RECENT_LIMIT)?;
         let mut log = Self {
-            store: Some(store),
+            db_writer: Some(DbWriter::new(store)),
             ..Self::default()
         };
         for body in recent {
             let Ok(record) = serde_json::from_value::<RequestRecord>(body) else {
                 continue;
             };
-            log.recent_requests.push(record);
+            log.recent_requests.push_back(record);
         }
         Ok(log)
+    }
+
+    /// Wait for any queued SQLite history records to be committed to disk.
+    pub fn flush(&self) {
+        if let Some(writer) = self.db_writer.as_ref() {
+            writer.flush();
+        }
     }
 
     /// Record one concrete upstream key attempt. Finished request totals are
     /// counted separately by [`RequestLog::record`].
     pub fn record_attempt(&mut self, provider: &str, key_slot: usize, status: &str) {
-        let stats = self.providers.entry(provider.to_owned()).or_default();
-        let key = stats.keys.entry(key_slot.to_string()).or_default();
+        const SMALL_SLOTS: [&str; 16] = [
+            "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15",
+        ];
+        let stats = if let Some(existing) = self.providers.get_mut(provider) {
+            existing
+        } else {
+            self.providers.entry(provider.to_owned()).or_default()
+        };
+        let key = if let Some(slot_str) = SMALL_SLOTS.get(key_slot) {
+            if let Some(existing) = stats.keys.get_mut(*slot_str) {
+                existing
+            } else {
+                stats.keys.entry((*slot_str).to_owned()).or_default()
+            }
+        } else {
+            stats.keys.entry(key_slot.to_string()).or_default()
+        };
         key.attempts = key.attempts.saturating_add(1);
         if status == "ok" {
             key.successes = key.successes.saturating_add(1);
@@ -537,23 +724,8 @@ impl RequestLog {
         self.seq = self.seq.saturating_add(1);
         record.seq = self.seq;
         self.persist(&record);
-        if let Some(store) = self.store.as_ref() {
-            let body = serde_json::to_value(&record);
-            let result: anyhow::Result<()> = (|| {
-                let body = body?;
-                store.append_request(
-                    record.started_unix_ms as i64,
-                    &record.provider,
-                    &record.status,
-                    record.usage.input.unwrap_or(0) as i64,
-                    record.usage.output.unwrap_or(0) as i64,
-                    &body,
-                )?;
-                Ok(())
-            })();
-            if let Err(error) = result {
-                tracing::warn!("could not store request history: {error}");
-            }
+        if let Some(writer) = self.db_writer.as_ref() {
+            writer.enqueue(record.clone());
         }
         self.total_requests = self.total_requests.saturating_add(1);
         let ok = record.status == "ok";
@@ -561,7 +733,11 @@ impl RequestLog {
             self.errors = self.errors.saturating_add(1);
         }
 
-        let stats = self.providers.entry(record.provider.clone()).or_default();
+        let stats = if let Some(existing) = self.providers.get_mut(record.provider.as_str()) {
+            existing
+        } else {
+            self.providers.entry(record.provider.clone()).or_default()
+        };
         stats.requests = stats.requests.saturating_add(1);
         if !ok {
             stats.errors = stats.errors.saturating_add(1);
@@ -573,10 +749,9 @@ impl RequestLog {
             .output_tokens
             .saturating_add(record.usage.output.unwrap_or(0));
 
-        self.recent_requests.push(record);
-        if self.recent_requests.len() > RECENT_LIMIT {
-            let overflow = self.recent_requests.len() - RECENT_LIMIT;
-            self.recent_requests.drain(0..overflow);
+        self.recent_requests.push_back(record);
+        while self.recent_requests.len() > RECENT_LIMIT {
+            self.recent_requests.pop_front();
         }
         // Receivers that only poll `borrow()` see the latest seq on
         // their next look; `wait=1` readers are woken here.
@@ -601,8 +776,10 @@ impl RequestLog {
         // anything older was loaded and is skipped.
         let this_run = self.seq as usize;
         let skip = self.recent_requests.len().saturating_sub(this_run);
-        let served: Vec<RequestRecord> = self.recent_requests[skip..]
+        let served: Vec<RequestRecord> = self
+            .recent_requests
             .iter()
+            .skip(skip)
             .skip(after as usize)
             .cloned()
             .collect();
@@ -1500,5 +1677,29 @@ mod tests {
         t.finish("ok", &Usage::default());
         let record = &log.lock().unwrap().snapshot().recent_requests[0];
         assert!(record.cost.is_none());
+    }
+
+    #[test]
+    fn db_batch_writer_flushes_all_records_under_burst() {
+        let path = db_path("db-burst");
+        let mut log = RequestLog::open_db(&path).unwrap();
+        for i in 0..600u64 {
+            log.record(record(i, "ok"));
+        }
+        log.flush();
+
+        let store = Store::open(&path).unwrap();
+        let rows = store.load_recent(1000).unwrap();
+        assert_eq!(rows.len(), 600);
+        assert_eq!(rows[0]["started_unix_ms"], 0);
+        assert_eq!(rows[599]["started_unix_ms"], 599);
+        drop(store);
+        drop(log);
+
+        for suffix in ["", "-wal", "-shm"] {
+            let mut sidecar = path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let _ = fs::remove_file(PathBuf::from(sidecar));
+        }
     }
 }

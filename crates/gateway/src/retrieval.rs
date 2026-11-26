@@ -68,7 +68,7 @@ async fn retrieve(
             "name the model: \"model\" is a magpie model id, as /v1/models lists them",
         );
     }
-    let config = state.config.current();
+    let config = state.config.load();
     let Some((provider, model)) = config.resolve_retrieval(&asked, kind) else {
         let what = match kind {
             Serves::Embedding => "an embedding",

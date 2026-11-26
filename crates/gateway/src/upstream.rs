@@ -161,6 +161,18 @@ pub async fn send(
     send_at(http, p, api_key, body, model, stream, None).await
 }
 
+/// POST a pre-serialized JSON payload upstream without keeping the DOM tree alive across the await.
+pub async fn send_json_bytes(
+    http: &reqwest::Client,
+    p: &ProviderConfig,
+    api_key: &str,
+    payload: Vec<u8>,
+    model: &str,
+    stream: bool,
+) -> anyhow::Result<reqwest::Response> {
+    send_json_bytes_at(http, p, api_key, payload, model, stream, None).await
+}
+
 /// `send` with an optional base override: a continuation's DeepSeek
 /// `prefix` ask goes under `/beta`, beside the `/v1` the configured base
 /// carries.
@@ -169,6 +181,20 @@ pub async fn send_at(
     p: &ProviderConfig,
     api_key: &str,
     body: &Value,
+    model: &str,
+    stream: bool,
+    base_override: Option<String>,
+) -> anyhow::Result<reqwest::Response> {
+    let payload = serde_json::to_vec(body)?;
+    send_json_bytes_at(http, p, api_key, payload, model, stream, base_override).await
+}
+
+/// `send_at` accepting an already-serialized JSON byte buffer.
+pub async fn send_json_bytes_at(
+    http: &reqwest::Client,
+    p: &ProviderConfig,
+    api_key: &str,
+    payload: Vec<u8>,
     model: &str,
     stream: bool,
     base_override: Option<String>,
@@ -199,7 +225,11 @@ pub async fn send_at(
         }
     }
 
-    let resp = req.json(body).send().await?;
+    let resp = req
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(payload)
+        .send()
+        .await?;
     Ok(resp)
 }
 

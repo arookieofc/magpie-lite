@@ -10,8 +10,11 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
+
+static HAS_RETIRED: AtomicBool = AtomicBool::new(false);
 
 /// How long a model retired so stays out of the lists: the vendor's list
 /// is what brings it back, and the vendor's list still has it, so a
@@ -82,6 +85,7 @@ fn with_state<T>(now: SystemTime, f: impl FnOnce(&mut RetiredState) -> T) -> Opt
 /// process calls this once at startup; tests call it per case.
 pub fn init(path: PathBuf) {
     let file = load(&path);
+    HAS_RETIRED.store(!file.at.is_empty(), Ordering::Release);
     *state().lock().unwrap_or_else(|p| p.into_inner()) = Some(RetiredState { path, file });
 }
 
@@ -95,11 +99,15 @@ pub fn retire(provider_id: &str, model: &str, now: SystemTime) {
     with_state(now, |state| {
         state.file.at.insert(key, unix_ms(now));
         save(state, now);
+        HAS_RETIRED.store(!state.file.at.is_empty(), Ordering::Release);
     });
 }
 
 /// Take back a retirement when it has one: the vendor answered a request.
 pub fn unretire(provider_id: &str, model: &str, now: SystemTime) {
+    if !HAS_RETIRED.load(Ordering::Acquire) {
+        return;
+    }
     if !enabled() {
         return;
     }
@@ -107,6 +115,7 @@ pub fn unretire(provider_id: &str, model: &str, now: SystemTime) {
     with_state(now, |state| {
         if state.file.at.remove(&key).is_some() {
             save(state, now);
+            HAS_RETIRED.store(!state.file.at.is_empty(), Ordering::Release);
         }
     });
 }
@@ -114,6 +123,9 @@ pub fn unretire(provider_id: &str, model: &str, now: SystemTime) {
 /// Says whether provider pid's vendor said model is retired, within
 /// `RETIRED_FOR`.
 pub fn is_retired(provider_id: &str, model: &str, now: SystemTime) -> bool {
+    if !HAS_RETIRED.load(Ordering::Acquire) {
+        return false;
+    }
     if !enabled() {
         return false;
     }

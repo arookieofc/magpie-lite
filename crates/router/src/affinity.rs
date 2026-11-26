@@ -138,44 +138,42 @@ pub fn conversation_id_from_value(
             }
         }
     }
-    let items_of = |key: &str| {
-        value
-            .get(key)
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default()
+    let mut gemini = false;
+    let items: &[serde_json::Value] =
+        if let Some(arr) = value.get("messages").and_then(serde_json::Value::as_array)
+            && !arr.is_empty()
+        {
+            arr.as_slice()
+        } else if let Some(arr) = value.get("contents").and_then(serde_json::Value::as_array)
+            && !arr.is_empty()
+        {
+            gemini = true;
+            arr.as_slice()
+        } else if let Some(arr) = value.get("input").and_then(serde_json::Value::as_array)
+            && !arr.is_empty()
+        {
+            arr.as_slice()
+        } else {
+            &[]
+        };
+    let chosen = items
+        .iter()
+        .find(|item| {
+            // Gemini treats an omitted role as user; Chat and Responses do not.
+            let role = item
+                .get("role")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            role == "user" || (gemini && role.is_empty())
+        })
+        .or_else(|| items.first())
+        .or_else(|| value.get("input"));
+    let serialized = chosen.and_then(|v| serde_json::to_vec(v).ok());
+    let slice: &[u8] = match serialized.as_deref() {
+        Some(bytes) if !bytes.is_empty() => bytes,
+        _ => body,
     };
-    let input = value.get("input").cloned();
-    let mut items = items_of("messages");
-    // Gemini generateContent repeats the first user turn under `contents`.
-    let gemini = items.is_empty() && !items_of("contents").is_empty();
-    if gemini {
-        items = items_of("contents");
-    }
-    if items.is_empty() && input.as_ref().is_some_and(|v| v.is_array()) {
-        items = input
-            .as_ref()
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-    }
-    let mut first: Option<Vec<u8>> = input.as_ref().and_then(|v| serde_json::to_vec(v).ok());
-    if let Some(item) = items.first() {
-        first = serde_json::to_vec(item).ok();
-    }
-    for item in &items {
-        // Gemini treats an omitted role as user; Chat and Responses do not.
-        let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("");
-        if role == "user" || (gemini && role.is_empty()) {
-            first = serde_json::to_vec(item).ok();
-            break;
-        }
-    }
-    let first = match first.filter(|f| !f.is_empty()) {
-        Some(first) => first,
-        None => body.to_vec(),
-    };
-    let sum = Sha256::digest(&first);
+    let sum = Sha256::digest(slice);
     format!("magpie-{}", hex(&sum[..12]))
 }
 

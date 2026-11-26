@@ -26,6 +26,9 @@ struct Cli {
 enum Command {
     /// Run the gateway.
     Serve {
+        /// Host address to listen on.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: std::net::IpAddr,
         /// Port to listen on (overrides the config).
         #[arg(long)]
         port: Option<u16>,
@@ -319,10 +322,14 @@ fn parse_output(value: &str) -> Result<(String, u64)> {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Serve { port, history_file } => {
+        Command::Serve {
+            host,
+            port,
+            history_file,
+        } => {
             let path = provider_path(&cli.config)?;
             let cfg = Config::load_merged(&path)?;
-            magpie_gateway::serve_with_config_path(cfg, port, Some(path), history_file).await?;
+            magpie_gateway::serve_on(cfg, host, port, Some(path), history_file).await?;
         }
         Command::Provider { command } => match command {
             ProviderCommand::Add {

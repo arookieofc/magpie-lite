@@ -18,7 +18,7 @@ use crate::config::{Config, ConfigSnapshot};
 pub struct ConfigStore(Arc<Inner>);
 
 struct Inner {
-    current: RwLock<Config>,
+    current: RwLock<Arc<Config>>,
     revision: AtomicU64,
     updates: Mutex<()>,
     path: Option<PathBuf>,
@@ -215,7 +215,7 @@ impl ConfigStore {
             .and_then(|path| Config::persisted_revision(path).ok())
             .unwrap_or(1);
         Self(Arc::new(Inner {
-            current: RwLock::new(config),
+            current: RwLock::new(Arc::new(config)),
             revision: AtomicU64::new(revision),
             updates: Mutex::new(()),
             path,
@@ -223,13 +223,30 @@ impl ConfigStore {
         }))
     }
 
+    /// Cheap O(1) snapshot handle for request paths without deep-cloning Config.
+    pub fn load(&self) -> Arc<Config> {
+        Arc::clone(
+            &self
+                .0
+                .current
+                .read()
+                .unwrap_or_else(|p| p.into_inner()),
+        )
+    }
+
+    /// Constant-time token comparison without cloning Config or its token string.
+    pub fn check_token(&self, supplied: &str) -> bool {
+        use subtle::ConstantTimeEq;
+        let guard = self.0.current.read().unwrap_or_else(|p| p.into_inner());
+        supplied
+            .as_bytes()
+            .ct_eq(guard.token.as_bytes())
+            .into()
+    }
+
     /// Requests own a snapshot and never hold locks during upstream I/O.
     pub fn current(&self) -> Config {
-        self.0
-            .current
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+        (*self.load()).clone()
     }
 
     /// The current secret-free management snapshot, including its opaque revision.
@@ -340,7 +357,7 @@ impl ConfigStore {
             let mut published = store.0.current.write().unwrap_or_else(|p| p.into_inner());
             store.0.revision.store(revision, Ordering::Release);
             let snapshot = next.snapshot_with_revision(revision);
-            *published = next;
+            *published = Arc::new(next);
             Ok(snapshot)
         })
         .await
@@ -353,8 +370,8 @@ impl ConfigStore {
     }
     /// Derive a token-keyed request digest without persisting the credential.
     pub fn idempotency_digest(&self, scope: &str, payload: &[u8]) -> String {
-        let token = self.current().token;
-        let mut mac = Hmac::<Sha256>::new_from_slice(token.as_bytes())
+        let config = self.load();
+        let mut mac = Hmac::<Sha256>::new_from_slice(config.token.as_bytes())
             .expect("HMAC-SHA256 accepts keys of any length");
         mac.update(scope.as_bytes());
         mac.update(&[0]);
@@ -507,7 +524,7 @@ impl ConfigStore {
                 );
                 let mut published = store.0.current.write().unwrap_or_else(|p| p.into_inner());
                 store.0.revision.store(revision, Ordering::Release);
-                *published = next;
+                *published = Arc::new(next);
                 return Err((
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "configuration was saved but idempotency recovery is required before retrying"
@@ -517,7 +534,7 @@ impl ConfigStore {
 
             let mut published = store.0.current.write().unwrap_or_else(|p| p.into_inner());
             store.0.revision.store(revision, Ordering::Release);
-            *published = next;
+            *published = Arc::new(next);
             Ok((snapshot, false))
         })
         .await
