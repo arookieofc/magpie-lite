@@ -276,6 +276,7 @@ export const zh = {
   "req.thServed": "实际服务",
   "req.thStatus": "状态",
   "req.thLatency": "延迟",
+  "req.thSpeed": "速度",
   "req.thTokens": "Token 输入 / 输出",
   "req.showDetails": "显示 {time} 请求的详情",
   "req.hideDetails": "隐藏 {time} 请求的详情",

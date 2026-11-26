@@ -47,6 +47,7 @@ pub fn price_of(base_url: &str, model: &str) -> Option<ModelPrice> {
     canonical_hosts_for(model)
         .iter()
         .find_map(|host| lookup(host, model))
+        .or_else(|| openrouter_fallback(model))
 }
 
 /// The price `host`'s table lists for `model`, comparing model ids
@@ -83,7 +84,7 @@ fn canonical_hosts_for(model: &str) -> &'static [&'static str] {
         &["api.deepseek.com"]
     } else if has_prefix(&model, &["moonshot-", "kimi-", "k2-"]) {
         &["api.moonshot.ai", "api.moonshot.cn"]
-    } else if has_prefix(&model, &["qwen-", "qwq-"]) {
+    } else if has_prefix(&model, &["qwen-", "qwen2", "qwen3", "qwq-"]) {
         &["dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com"]
     } else if model.starts_with("glm-") {
         &["open.bigmodel.cn"]
@@ -98,6 +99,49 @@ fn canonical_hosts_for(model: &str) -> &'static [&'static str] {
     } else {
         &[]
     }
+}
+
+/// Maps bare model families to their OpenRouter catalog namespace so
+/// open-weight releases missing from the vendor's direct table (such as
+/// `Qwen3.8-27B`) still resolve an estimated public rate.
+fn openrouter_namespace(model_lower: &str) -> Option<&'static str> {
+    if has_prefix(model_lower, &["qwen-", "qwen2", "qwen3", "qwq-"]) {
+        Some("qwen")
+    } else if model_lower.starts_with("deepseek-") {
+        Some("deepseek")
+    } else if model_lower.starts_with("glm-") {
+        Some("z-ai")
+    } else if model_lower.starts_with("llama-") {
+        Some("meta-llama")
+    } else if has_prefix(model_lower, &["mistral-", "mixtral-", "codestral-", "devstral-"]) {
+        Some("mistralai")
+    } else if model_lower.starts_with("minimax-") {
+        Some("minimax")
+    } else if has_prefix(model_lower, &["kimi-", "moonshot-"]) {
+        Some("moonshotai")
+    } else if model_lower.starts_with("step-") {
+        Some("stepfun")
+    } else if has_prefix(model_lower, &["gpt-", "o1", "o3", "o4-"]) {
+        Some("openai")
+    } else if model_lower.starts_with("claude-") {
+        Some("anthropic")
+    } else if has_prefix(model_lower, &["gemini-", "gemma-"]) {
+        Some("google")
+    } else if model_lower.starts_with("grok-") {
+        Some("x-ai")
+    } else {
+        None
+    }
+}
+
+/// Falls back to OpenRouter's reference table when neither the serving host
+/// nor the vendor's official table lists the exact model id.
+fn openrouter_fallback(model: &str) -> Option<ModelPrice> {
+    if model.contains('/') {
+        return lookup("openrouter.ai", model);
+    }
+    let ns = openrouter_namespace(&model.to_lowercase())?;
+    lookup("openrouter.ai", &format!("{ns}/{model}"))
 }
 
 fn has_prefix(model: &str, prefixes: &[&str]) -> bool {
@@ -152,6 +196,26 @@ mod tests {
         assert!(price_of("https://relay.example.com/v1", "gpt-never-existed").is_none());
         // ... nor does a relay-only alias the vendor never listed.
         assert!(price_of("https://relay.example.com/v1", "codex-auto-review").is_none());
+    }
+
+    #[test]
+    fn qwen3_models_fall_back_to_dashscope_and_openrouter() {
+        let max_price = price_of("http://10.15.7.209:8008/v1", "qwen3.8-max")
+            .expect("qwen3.8-max falls back to DashScope");
+        let official_max = price_of("https://dashscope.aliyuncs.com/v1", "qwen3.8-max")
+            .expect("dashscope rate");
+        assert!((max_price.input - official_max.input).abs() < 1e-12);
+        assert!((max_price.output - official_max.output).abs() < 1e-12);
+
+        let open_27b = price_of("http://10.15.7.209:8008/v1", "Qwen3.8-27B")
+            .expect("Qwen3.8-27B falls back to OpenRouter");
+        let or_27b = price_of("https://openrouter.ai/api/v1", "qwen/qwen3.8-27b")
+            .expect("openrouter rate");
+        assert!(open_27b.input > 0.0 && open_27b.output > 0.0);
+        assert!((open_27b.input - or_27b.input).abs() < 1e-12);
+        assert!((open_27b.output - or_27b.output).abs() < 1e-12);
+
+        assert!(price_of("http://10.15.7.209:8008/v1", "qwen3-never-existed").is_none());
     }
 
     #[test]

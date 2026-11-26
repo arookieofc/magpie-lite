@@ -1,7 +1,7 @@
 //! Request accounting: enough history to see what the gateway has been doing,
 //! without persisting conversation content or credentials.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use magpie_core::effort::Effort;
-use magpie_core::ir::{CompletionRequest, Usage};
+use magpie_core::ir::{CompletionRequest, Part, Role, Usage};
 use magpie_store::{RequestRow, Store};
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +19,197 @@ const RECENT_LIMIT: usize = 1_000;
 const DB_BATCH_MAX: usize = 256;
 const DB_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 const DB_QUEUE_CAP: usize = 8_192;
+const PREFIX_CACHE_TTL: Duration = Duration::from_secs(600);
+const PREFIX_CACHE_MAX_BLOCKS: usize = 16_384;
+const PREFIX_CACHE_MIN_TOKENS: u64 = 128;
+const PREFIX_BLOCK_BYTES: usize = 256;
+
+fn count_text_chars(text: &str) -> (u64, u64) {
+    let mut ascii = 0u64;
+    let mut non_ascii = 0u64;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii += 1;
+        } else {
+            non_ascii += 1;
+        }
+    }
+    (ascii, non_ascii)
+}
+
+fn estimate_tokens_from_counts(ascii: u64, non_ascii: u64) -> u64 {
+    ascii.div_ceil(4) + non_ascii
+}
+
+/// Cumulative FNV-1a block checkpoints of a decoded prompt, used to estimate
+/// KV prefix reuse when an upstream omits `cached_tokens` from `usage`.
+#[derive(Debug, Clone, Default)]
+pub struct PromptFingerprint {
+    blocks: Vec<(u64, u32)>,
+    est_input_tokens: u64,
+}
+
+struct PrefixHasher {
+    hash: u64,
+    bytes_since_block: usize,
+    ascii: u64,
+    non_ascii: u64,
+    blocks: Vec<(u64, u32)>,
+}
+
+impl PrefixHasher {
+    fn new() -> Self {
+        Self {
+            hash: 0xcbf2_9ce4_8422_2325,
+            bytes_since_block: 0,
+            ascii: 0,
+            non_ascii: 0,
+            blocks: Vec::new(),
+        }
+    }
+
+    fn est_tokens(&self) -> u64 {
+        estimate_tokens_from_counts(self.ascii, self.non_ascii)
+    }
+
+    fn checkpoint(&mut self) {
+        let tok = self.est_tokens().min(u32::MAX as u64) as u32;
+        self.blocks.push((self.hash, tok));
+        self.bytes_since_block = 0;
+    }
+
+    fn feed_tag(&mut self, tag: &[u8]) {
+        for &b in tag {
+            self.hash ^= b as u64;
+            self.hash = self.hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        self.hash ^= 0xff;
+        self.hash = self.hash.wrapping_mul(0x0100_0000_01b3);
+    }
+
+    fn feed_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let mut buf = [0u8; 4];
+        for ch in text.chars() {
+            if ch.is_ascii() {
+                self.ascii += 1;
+            } else {
+                self.non_ascii += 1;
+            }
+            let bytes = ch.encode_utf8(&mut buf).as_bytes();
+            for &b in bytes {
+                self.hash ^= b as u64;
+                self.hash = self.hash.wrapping_mul(0x0100_0000_01b3);
+            }
+            self.bytes_since_block += bytes.len();
+            if self.bytes_since_block >= PREFIX_BLOCK_BYTES {
+                self.checkpoint();
+            }
+        }
+    }
+
+    fn feed_part(&mut self, part: &Part) {
+        self.feed_text(&part.text);
+        if !part.name.is_empty() {
+            self.feed_tag(b"tool");
+            self.feed_text(&part.name);
+        }
+        if !part.id.is_empty() {
+            self.feed_text(&part.id);
+        }
+        if !part.call_id.is_empty() {
+            self.feed_text(&part.call_id);
+        }
+        if !part.url.is_empty() {
+            self.feed_text(&part.url);
+        }
+        if !part.args.is_null() {
+            self.feed_text(&part.args.to_string());
+        }
+        if let Some(search) = &part.search {
+            self.feed_text(&search.query);
+        }
+        for img in &part.images {
+            self.feed_part(img);
+        }
+    }
+}
+
+impl PromptFingerprint {
+    /// Build cumulative prefix block hashes from a normalized request IR.
+    pub fn from_request(req: &CompletionRequest) -> Self {
+        let mut hasher = PrefixHasher::new();
+        if !req.system.is_empty() {
+            hasher.feed_tag(b"sys");
+            for part in &req.system {
+                hasher.feed_part(part);
+            }
+            hasher.checkpoint();
+        }
+        for msg in &req.messages {
+            let role_tag = match msg.role {
+                Role::User => b"usr" as &[u8],
+                Role::Assistant => b"ast",
+            };
+            hasher.feed_tag(role_tag);
+            for part in &msg.parts {
+                hasher.feed_part(part);
+            }
+            hasher.checkpoint();
+        }
+        let est_input_tokens = hasher.est_tokens();
+        Self {
+            blocks: hasher.blocks,
+            est_input_tokens,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct PrefixCache {
+    entries: HashMap<(String, String, u64), Instant>,
+}
+
+impl PrefixCache {
+    fn match_and_record(
+        &mut self,
+        provider: &str,
+        model: &str,
+        fp: &PromptFingerprint,
+    ) -> Option<(u64, u64)> {
+        if fp.blocks.is_empty() || fp.est_input_tokens == 0 {
+            return None;
+        }
+        let now = Instant::now();
+        let mut matched_tokens = 0u64;
+        for &(hash, cum_tokens) in &fp.blocks {
+            let key = (provider.to_owned(), model.to_owned(), hash);
+            if let Some(&seen) = self.entries.get(&key)
+                && now.saturating_duration_since(seen) <= PREFIX_CACHE_TTL
+            {
+                matched_tokens = matched_tokens.max(cum_tokens as u64);
+            }
+        }
+        for &(hash, _) in &fp.blocks {
+            self.entries
+                .insert((provider.to_owned(), model.to_owned(), hash), now);
+        }
+        if self.entries.len() > PREFIX_CACHE_MAX_BLOCKS {
+            self.entries
+                .retain(|_, seen| now.saturating_duration_since(*seen) <= PREFIX_CACHE_TTL);
+            if self.entries.len() > PREFIX_CACHE_MAX_BLOCKS {
+                let mut stamps: Vec<Instant> = self.entries.values().copied().collect();
+                stamps.sort_unstable();
+                let cutoff = stamps[stamps.len() / 2];
+                self.entries.retain(|_, seen| *seen >= cutoff);
+            }
+        }
+        (matched_tokens >= PREFIX_CACHE_MIN_TOKENS)
+            .then_some((matched_tokens, fp.est_input_tokens))
+    }
+}
 
 /// Token accounting as reported by the provider that served a request.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -603,6 +794,9 @@ pub struct RequestLog {
     /// held here so `record` notifies under the same lock; receivers are
     /// cheap clones handed out per request.
     trace_wake: tokio::sync::watch::Sender<u64>,
+    /// Local prefix cache tracker used to estimate prompt prefix reuse when
+    /// an upstream omits `cached_tokens`.
+    prefix_cache: PrefixCache,
 }
 
 impl Default for RequestLog {
@@ -616,6 +810,7 @@ impl Default for RequestLog {
             db_writer: None,
             seq: 0,
             trace_wake: tokio::sync::watch::channel(0).0,
+            prefix_cache: PrefixCache::default(),
         }
     }
 }
@@ -689,6 +884,15 @@ impl RequestLog {
         if let Some(writer) = self.db_writer.as_ref() {
             writer.flush();
         }
+    }
+
+    fn match_and_record_prefix(
+        &mut self,
+        provider: &str,
+        model: &str,
+        fp: &PromptFingerprint,
+    ) -> Option<(u64, u64)> {
+        self.prefix_cache.match_and_record(provider, model, fp)
     }
 
     /// Record one concrete upstream key attempt. Finished request totals are
@@ -872,8 +1076,15 @@ pub struct RequestTracker {
     /// When the current attempt's first bytes arrived (request timeline),
     /// for the record's TTFT.
     first_content: Option<Instant>,
+    /// First non-empty streamed token/delta (text, reasoning, or tool call args).
+    first_token: Option<Instant>,
     /// First visible answer text timing within this attempt.
     first_text: Option<Instant>,
+    /// Prefix fingerprint captured at request start for local cache estimation.
+    prompt_fp: Option<PromptFingerprint>,
+    /// Streamed output character counts accumulated when upstream omits `usage`.
+    stream_out_ascii: u64,
+    stream_out_non_ascii: u64,
     /// The index into `record.tries` the current send occupies and when
     /// it went out; `record_attempt` writes the outcome there. A reask
     /// of the same candidate keeps its try (the reference's Try).
@@ -922,11 +1133,34 @@ impl RequestTracker {
             reask_usage: Usage::default(),
             base_url: String::new(),
             first_content: None,
+            first_token: None,
             first_text: None,
+            prompt_fp: None,
+            stream_out_ascii: 0,
+            stream_out_non_ascii: 0,
             try_index: None,
             try_started: None,
             finished: false,
         }
+    }
+
+    /// Store the request's prompt prefix fingerprint for local cache estimation.
+    pub fn set_prompt_fingerprint(&mut self, fp: PromptFingerprint) {
+        self.prompt_fp = Some(fp);
+    }
+
+    /// Observe a non-empty streamed output fragment (text, thinking, or tool args)
+    /// to refine TTFT and estimate output tokens when the upstream omits `usage`.
+    pub fn observe_stream_delta(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if self.first_token.is_none() {
+            self.first_token = Some(Instant::now());
+        }
+        let (ascii, non_ascii) = count_text_chars(text);
+        self.stream_out_ascii = self.stream_out_ascii.saturating_add(ascii);
+        self.stream_out_non_ascii = self.stream_out_non_ascii.saturating_add(non_ascii);
     }
 
     /// The serving route's base URL for price lookup; written with the
@@ -1098,32 +1332,36 @@ impl RequestTracker {
         self.record.status = status.to_owned();
         self.record.latency_ms = elapsed_ms(self.started_at.elapsed());
         self.usage.merge(usage);
-        let total = self.total_usage();
-        self.record.usage = UsageSnapshot::from(&total);
-        // The serving try's first bytes on the request timeline are the
-        // request's TTFT; the reply's visible answer text stamps
-        // first_text (the reference's TTFT/FirstText on Record).
+        let mut total = self.total_usage();
+        let prompt_fp = self.prompt_fp.take();
+        if status == "ok" {
+            if self.record.stream
+                && total.output.is_none()
+                && (self.stream_out_ascii + self.stream_out_non_ascii) > 0
+            {
+                total.output = Some(
+                    estimate_tokens_from_counts(self.stream_out_ascii, self.stream_out_non_ascii)
+                        .max(1),
+                );
+            }
+            if total.input.is_none()
+                && let Some(fp) = &prompt_fp
+                && fp.est_input_tokens > 0
+            {
+                total.input = Some(fp.est_input_tokens);
+            }
+        }
+        // The serving try's first token (or first bytes) on the request timeline
+        // is the request's TTFT; visible answer text stamps first_text.
         self.record.ttft_ms = self
-            .first_content
+            .first_token
+            .or(self.first_content)
             .map(|at| elapsed_ms(at.duration_since(self.started_at)))
             .unwrap_or(0);
         self.record.first_text_ms = self
             .first_text
             .map(|at| elapsed_ms(at.duration_since(self.started_at)))
             .unwrap_or(0);
-        if !self.base_url.is_empty() {
-            self.record.cost =
-                magpie_router::prices::price_of(&self.base_url, &self.record.upstream_model).map(
-                    |p| {
-                        p.cost(
-                            total.input.unwrap_or(0),
-                            total.output.unwrap_or(0),
-                            total.cache_read.unwrap_or(0),
-                            total.cache_write.unwrap_or(0),
-                        )
-                    },
-                );
-        }
         // A try still under way when the request ended — the client hung
         // up mid-send, or a local stop came before the send did — takes
         // the request's own status, and its ms runs to the end.
@@ -1138,6 +1376,49 @@ impl RequestTracker {
                 .unwrap_or(0);
         }
         let mut log = lock(&self.log);
+        let mut estimated_cache_raw_input = None;
+        if status == "ok"
+            && let Some(fp) = prompt_fp
+            && !self.record.provider.is_empty()
+            && !self.record.upstream_model.is_empty()
+            && let Some((matched, est_total)) =
+                log.match_and_record_prefix(&self.record.provider, &self.record.upstream_model, &fp)
+            && total.cache_read.is_none()
+        {
+            let raw_input = total.input.unwrap_or(est_total);
+            let ratio = (matched as f64 / est_total as f64).min(0.98);
+            let est_cache = ((raw_input as f64) * ratio).round() as u64;
+            if est_cache > 0 {
+                total.cache_read = Some(est_cache);
+                total.input = Some(raw_input.saturating_sub(est_cache));
+                estimated_cache_raw_input = Some(raw_input);
+            }
+        }
+        self.record.usage = UsageSnapshot::from(&total);
+        if !self.base_url.is_empty() {
+            self.record.cost =
+                magpie_router::prices::price_of(&self.base_url, &self.record.upstream_model).map(
+                    |p| {
+                        if let Some(raw_in) = estimated_cache_raw_input
+                            && p.cache_read == 0.0
+                        {
+                            p.cost(
+                                raw_in,
+                                total.output.unwrap_or(0),
+                                0,
+                                total.cache_write.unwrap_or(0),
+                            )
+                        } else {
+                            p.cost(
+                                total.input.unwrap_or(0),
+                                total.output.unwrap_or(0),
+                                total.cache_read.unwrap_or(0),
+                                total.cache_write.unwrap_or(0),
+                            )
+                        }
+                    },
+                );
+        }
         log.record(self.record.clone());
     }
 
@@ -1701,5 +1982,128 @@ mod tests {
             sidecar.push(suffix);
             let _ = fs::remove_file(PathBuf::from(sidecar));
         }
+    }
+
+    #[test]
+    fn local_prefix_cache_estimates_cache_read_when_upstream_omits_it() {
+        let log = Arc::new(Mutex::new(RequestLog::default()));
+        let sys_text = "Rule ".repeat(300);
+
+        let mut req1 = CompletionRequest {
+            model: "qwen/Qwen3.8-27B".into(),
+            system: vec![Part::text(sys_text.clone())],
+            messages: vec![magpie_core::ir::Message {
+                role: Role::User,
+                parts: vec![Part::text("Turn one question")],
+            }],
+            ..CompletionRequest::default()
+        };
+        let mut t1 = RequestTracker::new(
+            log.clone(),
+            "chat",
+            &req1,
+            "qwen",
+            "Qwen3.8-27B",
+            0,
+        );
+        t1.set_prompt_fingerprint(PromptFingerprint::from_request(&req1));
+        t1.finish(
+            "ok",
+            &Usage {
+                input: Some(400),
+                output: Some(20),
+                ..Usage::default()
+            },
+        );
+
+        req1.messages.push(magpie_core::ir::Message {
+            role: Role::Assistant,
+            parts: vec![Part::text("Turn one answer")],
+        });
+        req1.messages.push(magpie_core::ir::Message {
+            role: Role::User,
+            parts: vec![Part::text("Turn two question")],
+        });
+        let mut t2 = RequestTracker::new(
+            log.clone(),
+            "chat",
+            &req1,
+            "qwen",
+            "Qwen3.8-27B",
+            0,
+        );
+        t2.set_prompt_fingerprint(PromptFingerprint::from_request(&req1));
+        t2.finish(
+            "ok",
+            &Usage {
+                input: Some(420),
+                output: Some(20),
+                ..Usage::default()
+            },
+        );
+
+        let mut t3 = RequestTracker::new(
+            log.clone(),
+            "chat",
+            &req1,
+            "qwen",
+            "Qwen3.8-27B",
+            0,
+        );
+        t3.set_prompt_fingerprint(PromptFingerprint::from_request(&req1));
+        t3.finish(
+            "ok",
+            &Usage {
+                input: Some(343),
+                output: Some(20),
+                cache_read: Some(77),
+                ..Usage::default()
+            },
+        );
+
+        let snap = log.lock().unwrap().snapshot();
+        assert_eq!(snap.recent_requests[0].usage.cache_read, None);
+        let r2_cache = snap.recent_requests[1].usage.cache_read.expect("turn 2 estimated cache");
+        assert!(r2_cache > 0);
+        assert_eq!(snap.recent_requests[1].usage.input.unwrap() + r2_cache, 420);
+        assert_eq!(snap.recent_requests[2].usage.cache_read, Some(77));
+        assert_eq!(snap.recent_requests[2].usage.input, Some(343));
+    }
+
+    #[test]
+    fn stream_delta_fallback_populates_output_tokens_and_decode_speed() {
+        let log = Arc::new(Mutex::new(RequestLog::default()));
+        let req = CompletionRequest {
+            model: "qwen/Qwen3.8-27B".into(),
+            stream: true,
+            messages: vec![magpie_core::ir::Message {
+                role: Role::User,
+                parts: vec![Part::text("Say hello in detail")],
+            }],
+            ..CompletionRequest::default()
+        };
+        let mut t = RequestTracker::new(
+            log.clone(),
+            "chat",
+            &req,
+            "qwen",
+            "Qwen3.8-27B",
+            0,
+        );
+        t.set_prompt_fingerprint(PromptFingerprint::from_request(&req));
+        t.first_bytes();
+        std::thread::sleep(Duration::from_millis(120));
+        t.observe_stream_delta("你好世界，这是一段用于测试流式输出估算的回复文本。");
+        t.first_answer_text();
+        std::thread::sleep(Duration::from_millis(150));
+        t.observe_stream_delta("Hello world from streamed fallback estimation!");
+        t.finish("ok", &Usage::default());
+
+        let snap = log.lock().unwrap().snapshot();
+        let rec = &snap.recent_requests[0];
+        assert!(rec.usage.input.unwrap_or(0) > 0);
+        assert!(rec.usage.output.unwrap_or(0) > 0);
+        assert!(rec.ttft_ms >= 100);
+        assert!(rec.decode().is_some());
     }
 }

@@ -298,6 +298,7 @@ export default function RecentRequests({ stats, statsRange, setStatsRange, onApp
                   <th scope="col">{t("req.thServed")}</th>
                   <th scope="col">{t("req.thStatus")}</th>
                   <th scope="col" className="num">{t("req.thLatency")}</th>
+                  <th scope="col" className="num">{t("req.thSpeed")}</th>
                   <th scope="col" className="num">{t("req.thTokens")}</th>
                 </tr>
               </thead>
@@ -307,6 +308,7 @@ export default function RecentRequests({ stats, statsRange, setStatsRange, onApp
                   const expanded = open.has(key);
                   const usage = r.usage ?? {};
                   const tries = (r.tries ?? []).length;
+                  const speed = recordSpeed(r);
                   return (
                     <Fragment key={key}>
                       <tr className={`log-row${expanded ? " expanded" : ""}`} onClick={() => toggle(key)}>
@@ -344,6 +346,9 @@ export default function RecentRequests({ stats, statsRange, setStatsRange, onApp
                           </Badge>
                         </td>
                         <td className="num">{fmt(r.latency_ms)}<span className="unit">ms</span></td>
+                        <td className={`num${speed ? "" : " text-muted"}`}>
+                          {speed ? t("usage.tps", { n: fmt(Math.round(speed)) }) : "—"}
+                        </td>
                         <td className="num">
                           {usage.input == null ? "—" : fmt(usage.input)}
                           <span className="text-muted"> / </span>
@@ -352,7 +357,7 @@ export default function RecentRequests({ stats, statsRange, setStatsRange, onApp
                       </tr>
                       {expanded ? (
                         <tr className="log-detail">
-                          <td colSpan={8}>
+                          <td colSpan={9}>
                             <Details r={r} />
                           </td>
                         </tr>

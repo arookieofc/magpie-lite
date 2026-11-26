@@ -276,6 +276,7 @@ export const en = {
   "req.thServed": "Served by",
   "req.thStatus": "Status",
   "req.thLatency": "Latency",
+  "req.thSpeed": "Speed",
   "req.thTokens": "Tokens in / out",
   "req.showDetails": "Show details for the request at {time}",
   "req.hideDetails": "Hide details for the request at {time}",

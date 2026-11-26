@@ -1,6 +1,6 @@
 import { Clock, Server } from "lucide-react";
 import type { Config, Stats, VendorPreset } from "../types";
-import { compact, fmt, formatDuration, percent } from "../util";
+import { compact, decodeSpeed, fmt, formatDuration, percent } from "../util";
 import { Card, Empty } from "./ui";
 import VendorIcon, { hostOf, presetIconForHost } from "./vendorIcon";
 import { useT, type TFunc } from "../i18n";
@@ -57,6 +57,7 @@ export default function ProviderTotals({
             const keys = Object.entries(p.keys);
             const cfg = byId.get(id);
             const icon = cfg?.icon || (cfg?.base_url ? presetIconForHost(presets, hostOf(cfg.base_url)) : null);
+            const provSpeed = decodeSpeed(stats?.recent_usage?.by_provider?.[id] ?? {});
 
             return (
               <li key={id} className="health-item">
@@ -72,6 +73,7 @@ export default function ProviderTotals({
                   <span>{t("health.req", { n: fmt(p.requests) })}</span>
                   <span className={p.errors ? "bad" : ""}>{t("health.err", { n: fmt(p.errors) })}</span>
                   <span>{t("health.tok", { n: compact(p.input_tokens + p.output_tokens) })}</span>
+                  {provSpeed > 0 ? <span>{t("usage.tps", { n: fmt(Math.round(provSpeed)) })}</span> : null}
                   <span>{laneSummary(stats?.lanes ?? [], id, t)}</span>
                   {rpm ? <span>{rpm}</span> : null}
                 </div>

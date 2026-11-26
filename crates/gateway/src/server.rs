@@ -4268,6 +4268,7 @@ pub(crate) async fn proxy_parsed(
             &initial.model,
             0,
         );
+        tracker.set_prompt_fingerprint(crate::usage::PromptFingerprint::from_request(&creq));
         let (reply, candidate, decision) = match send_with_fallback(
             &state,
             &config,
@@ -4449,6 +4450,15 @@ pub(crate) async fn proxy_parsed(
                         // decode speed counts from here (the reference's
                         // FirstText), not from the first content.
                         tracker.first_answer_text();
+                    }
+                    match &event {
+                        StreamEvent::TextDelta { text } | StreamEvent::ThinkingDelta { text } => {
+                            tracker.observe_stream_delta(text);
+                        }
+                        StreamEvent::ToolCallDelta { args, .. } => {
+                            tracker.observe_stream_delta(args);
+                        }
+                        _ => {}
                     }
 
                     // A cut mid-reply — the client already has something

@@ -128,8 +128,8 @@ export default function StatsGauge({ stats }: { stats: Stats | null }) {
   const output = totals?.output_tokens ?? 0;
   const cached = totals?.cache_read_tokens ?? 0;
   const totalTokens = input + output;
-  const totalRequests = stats?.total_requests ?? 0;
-  const errors = stats?.errors ?? 0;
+  const totalRequests = totals?.requests ?? stats?.total_requests ?? 0;
+  const errors = totals?.errors ?? stats?.errors ?? 0;
   const errRate = totalRequests ? errors / totalRequests : 0;
   const cost = totals?.cost;
   const unpriced = totals?.unpriced ?? 0;

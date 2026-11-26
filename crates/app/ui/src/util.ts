@@ -57,27 +57,39 @@ export function decodeSpeed(u: { decode_ms?: number; decode_out?: number }): num
 }
 
 // One record's decode speed in tok/s, telling none (0) unless the reply
-// was streamed, timed and long enough — mirrors RequestRecord::decode.
+// has a usable output timing window — mirrors RequestRecord::decode for
+// streamed replies, and falls back to total latency for completed whole replies.
 export function recordSpeed(r: {
   status?: string;
+  stream?: boolean;
   ttft_ms?: number;
   first_text_ms?: number;
   latency_ms?: number;
   usage?: { output?: number; reasoning?: number };
 }): number {
-  if (r.status !== "ok" || !(r.ttft_ms && r.ttft_ms > 0)) return 0;
+  if (r.status !== "ok") return 0;
   const reasoning = r.usage?.reasoning ?? 0;
   const output = r.usage?.output ?? 0;
-  let out = output;
-  let start = r.ttft_ms;
-  if (reasoning > 0) {
-    if (!(r.first_text_ms && r.first_text_ms > 0)) return 0;
-    out = output - reasoning;
-    start = r.first_text_ms;
+  if (r.ttft_ms && r.ttft_ms > 0) {
+    let out = output;
+    let start = r.ttft_ms;
+    if (reasoning > 0) {
+      if (!(r.first_text_ms && r.first_text_ms > 0)) return 0;
+      out = output - reasoning;
+      start = r.first_text_ms;
+    }
+    const w = (r.latency_ms ?? 0) - start;
+    if (out > 0 && w >= 100 && out * 1000 <= 10_000 * w) {
+      return out / (w / 1000);
+    }
   }
-  const w = (r.latency_ms ?? 0) - start;
-  if (out <= 0 || w < 100 || out * 1000 > 10_000 * w) return 0;
-  return out / (w / 1000);
+  if (r.stream === false) {
+    const ms = r.latency_ms ?? 0;
+    if (output > 0 && ms >= 100 && output * 1000 <= 10_000 * ms) {
+      return output / (ms / 1000);
+    }
+  }
+  return 0;
 }
 
 export function formatDuration(ms: number): string {
