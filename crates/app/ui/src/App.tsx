@@ -10,7 +10,7 @@ import type {
   VendorPreset,
 } from "./types";
 import AppShell from "./components/AppShell";
-import AuthGate, { AccessDenied } from "./components/AuthGate";
+import AuthGate from "./components/AuthGate";
 import Sidebar, { type NavItem, type ThemeChoice, type View } from "./components/Sidebar";
 import TopBar from "./components/TopBar";
 import NoticeBanner from "./components/NoticeBanner";
@@ -36,10 +36,6 @@ const COLLAPSE_KEY = "magpie-sidenav-collapsed";
 function viewFromHash(): View {
   const id = window.location.hash.replace(/^#/, "");
   return (VIEWS as string[]).includes(id) ? (id as View) : "overview";
-}
-
-function isLoopbackHost(hostname: string): boolean {
-  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]";
 }
 
 function storedTheme(): ThemeChoice {
@@ -313,10 +309,6 @@ export default function App() {
       setAuthError(true);
     });
   }, []);
-
-  if (!isLoopbackHost(window.location.hostname)) {
-    return <AccessDenied theme={theme} setTheme={setTheme} />;
-  }
 
   if (!localToken) {
     return (
