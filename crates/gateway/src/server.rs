@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
-use axum::middleware::{self, Next};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -141,8 +141,18 @@ async fn authenticate(
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .or_else(|| request.headers().get("x-api-key").and_then(|value| value.to_str().ok()))
-        .or_else(|| request.headers().get("x-goog-api-key").and_then(|value| value.to_str().ok()));
+        .or_else(|| {
+            request
+                .headers()
+                .get("x-api-key")
+                .and_then(|value| value.to_str().ok())
+        })
+        .or_else(|| {
+            request
+                .headers()
+                .get("x-goog-api-key")
+                .and_then(|value| value.to_str().ok())
+        });
     let authorized = supplied.is_some_and(|value| state.config.check_token(value));
     if authorized {
         next.run(request).await
@@ -307,9 +317,7 @@ async fn stats(State(state): State<Arc<AppState>>, Query(query): Query<StatsQuer
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .snapshot_filtered(query.from, query.to);
-    snapshot.key_cooldowns = state
-        .key_rotation
-        .cooldown_snapshot(&state.config.load());
+    snapshot.key_cooldowns = state.key_rotation.cooldown_snapshot(&state.config.load());
     snapshot.lanes = state
         .lanes
         .snapshot()
@@ -4464,7 +4472,7 @@ pub(crate) async fn proxy_parsed(
             let mut usage_since_retry = false;
             let empty_limit = if group_plan.is_some() { 1 } else { 2 };
             let mut emitted_answer = false;
-            if !cont.possible() && rule_group.is_none() && (!reask_allowed || empty_retries >= empty_limit) {
+            if cont.mode.is_empty() && rule_group.is_none() && (!reask_allowed || empty_retries >= empty_limit) {
                 creq = None;
             }
             'attempt: loop {
@@ -4492,7 +4500,7 @@ pub(crate) async fn proxy_parsed(
 
                     let answer = event.is_answer();
                     emitted_answer |= answer || item.answer_observed;
-                    if emitted_answer && !cont.possible() && rule_group.is_none() {
+                    if emitted_answer && cont.mode.is_empty() && rule_group.is_none() {
                         creq = None;
                     }
                     if matches!(event, StreamEvent::TextDelta { ref text } if !text.is_empty()) {
