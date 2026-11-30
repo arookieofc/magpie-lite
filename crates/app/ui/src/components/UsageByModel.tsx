@@ -35,6 +35,7 @@ export default function UsageByModel({ stats }: { stats: Stats | null }) {
                 <th scope="col" className="num">{t("usage.output")}</th>
                 <th scope="col" className="num" title={t("usage.hitTitle")}>{t("usage.hitRate")}</th>
                 <th scope="col" className="num">{t("usage.cost")}</th>
+                <th scope="col" className="num">{t("usage.upstreamCost")}</th>
                 <th scope="col" className="num" title={t("usage.speedTitle")}>{t("usage.speed")}</th>
               </tr>
             </thead>
@@ -58,6 +59,9 @@ export default function UsageByModel({ stats }: { stats: Stats | null }) {
                     <td className="num">{hitPct(cacheHitRate(u))}</td>
                     <td className={`num${u.cost ? "" : " text-muted"}`} title={u.unpriced ? t("usage.unpricedTitle", { n: fmt(u.unpriced) }) : undefined}>
                       {fmtCost(u.cost, u.unpriced)}
+                    </td>
+                    <td className={`num${u.upstream_cost != null ? "" : " text-muted"}`}>
+                      {u.upstream_cost != null ? fmtCost(u.upstream_cost) : "—"}
                     </td>
                     <td className={`num${speed ? "" : " text-muted"}`} title={u.decode_n ? t("usage.speedCount", { n: fmt(u.decode_n) }) : undefined}>
                       {speed ? t("usage.tps", { n: fmt(Math.round(speed)) }) : "—"}

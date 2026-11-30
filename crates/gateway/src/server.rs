@@ -121,6 +121,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/config/found-groups", put(update_found_groups))
         .route("/config/vision", put(update_vision))
+        .route("/config/pricing", put(update_pricing))
         .route("/health", get(health))
         .layer(middleware::from_fn_with_state(state.clone(), authenticate))
         .with_state(state)
@@ -795,6 +796,53 @@ async fn update_vision(
             .config
             .update_if_revision(expected, move |config| {
                 config.vision = vision.clone();
+                Ok::<(), (StatusCode, String)>(())
+            })
+            .await
+    };
+    group_update_response(result, StatusCode::OK)
+}
+
+/// PUT /config/pricing — the sell-price layer over upstream list prices.
+async fn update_pricing(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let expected = match expected_config_revision(&headers) {
+        Ok(value) => value,
+        Err(message) => return group_error(StatusCode::BAD_REQUEST, message),
+    };
+    let request = match idempotency_request(&state.config, &headers, "pricing.update", &bytes) {
+        Ok(value) => value,
+        Err(message) => return group_error(StatusCode::BAD_REQUEST, message),
+    };
+    let pricing = match serde_json::from_slice::<crate::config::PricingConfig>(&bytes) {
+        Ok(value) => value,
+        Err(_) => {
+            return group_error(
+                StatusCode::BAD_REQUEST,
+                "expected JSON with a `markup` number and a `models` object",
+            );
+        }
+    };
+    if let Err(error) = pricing.validate() {
+        return group_error(StatusCode::BAD_REQUEST, &error.to_string());
+    }
+    let result = if let Some(request) = request {
+        state
+            .config
+            .update_idempotent(expected, request, move |config| {
+                config.pricing = pricing.clone();
+                Ok::<(), (StatusCode, String)>(())
+            })
+            .await
+            .map(|(snapshot, _)| snapshot)
+    } else {
+        state
+            .config
+            .update_if_revision(expected, move |config| {
+                config.pricing = pricing.clone();
                 Ok::<(), (StatusCode, String)>(())
             })
             .await
@@ -4269,6 +4317,7 @@ pub(crate) async fn proxy_parsed(
             &initial.model,
             0,
         );
+        tracker.set_pricing(&config.pricing);
         tracker.set_prompt_fingerprint(crate::usage::PromptFingerprint::from_request(&creq));
         let (reply, candidate, decision) = match send_with_fallback(
             &state,

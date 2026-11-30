@@ -34,6 +34,10 @@ function Details({ r }: { r: RequestRecord }) {
   if (usage.reasoning) facts.push([t("req.dReasoning"), fmt(usage.reasoning)]);
   if (r.ttft_ms) facts.push([t("req.dTtft"), `${fmt(r.ttft_ms)}ms`]);
   if (r.cost != null) facts.push([t("req.dCost"), fmtCost(r.cost)]);
+  if (r.upstream_cost != null) facts.push([t("req.dUpstreamCost"), fmtCost(r.upstream_cost)]);
+  if (r.cost != null && r.upstream_cost != null) {
+    facts.push([t("req.dMargin"), fmtCost(r.cost - r.upstream_cost)]);
+  }
   const speed = recordSpeed(r);
   if (speed) facts.push([t("req.dSpeed"), t("usage.tps", { n: fmt(Math.round(speed)) })]);
   return (

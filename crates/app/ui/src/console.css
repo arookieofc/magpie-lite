@@ -2102,6 +2102,21 @@ button.sel.open .sel-chev { transform: rotate(180deg); }
 .setting-note { font-size: 11.5px; color: var(--muted); min-height: 1em; }
 .setting-note:empty { display: none; }
 
+.pricing-models { display: grid; gap: 10px; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border); }
+.pricing-models-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.pricing-models-head .field-label { display: inline-flex; font-weight: 650; font-size: 13px; color: var(--text); }
+.pricing-models-head p { margin-top: 4px; }
+.pricing-table { display: grid; gap: 6px; overflow-x: auto; }
+.pricing-row {
+  display: grid;
+  grid-template-columns: minmax(170px, 1.5fr) repeat(4, minmax(78px, 1fr)) 32px;
+  gap: 6px;
+  align-items: center;
+  min-width: 620px;
+}
+.pricing-row-head { font-size: 11px; color: var(--muted); padding: 0 2px; }
+.pricing-row-head span { white-space: nowrap; }
+
 .group-grid { display: grid; gap: 10px; }
 .group-card {
   display: grid;

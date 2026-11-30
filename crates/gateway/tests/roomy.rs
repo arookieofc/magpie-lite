@@ -136,6 +136,7 @@ async fn gateway(free: ProviderConfig, paid: ProviderConfig) -> String {
         stream_responses_hold_timeout_ms: Config::default().stream_responses_hold_timeout_ms,
         stream_loop_guard: Config::default().stream_loop_guard,
         history_path: None,
+        pricing: Default::default(),
         default_provider: "free".into(),
         hidden_auto_groups: Vec::new(),
         no_auto_groups: false,

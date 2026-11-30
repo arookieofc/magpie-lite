@@ -181,6 +181,7 @@ async fn fixture(vision: Option<&str>, fail_describe: bool) -> Fixture {
         stream_responses_hold_timeout_ms: Config::default().stream_responses_hold_timeout_ms,
         stream_loop_guard: Config::default().stream_loop_guard,
         history_path: Some(history.clone()),
+        pricing: Default::default(),
         default_provider: "blind".into(),
         hidden_auto_groups: Vec::new(),
         no_auto_groups: false,
@@ -333,6 +334,7 @@ async fn vision_http_names_with_revision_and_idempotency() {
         no_auto_groups: false,
         vision: None,
         history_path: None,
+        pricing: Default::default(),
         provider: vec![provider("mock", &upstream.base, None)],
         group: Vec::new(),
         ..Config::default()

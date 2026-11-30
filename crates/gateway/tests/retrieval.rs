@@ -68,6 +68,7 @@ async fn spawn_gateway(
         stream_responses_hold_timeout_ms: Config::default().stream_responses_hold_timeout_ms,
         stream_loop_guard: Config::default().stream_loop_guard,
         history_path: None,
+        pricing: Default::default(),
         default_provider: "mock".into(),
         hidden_auto_groups: Vec::new(),
         no_auto_groups: false,

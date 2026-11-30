@@ -7,13 +7,13 @@
 //! vendor's list, so a fallback price is the official rate, an estimate;
 //! a model no vendor table names stays unpriced.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 /// One model's price, in USD per million tokens. `cache_read` and
 /// `cache_write` default to 0 when the vendor lists none.
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
 pub struct ModelPrice {
     /// Input (prompt) tokens.
     pub input: f64,

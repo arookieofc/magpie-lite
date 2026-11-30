@@ -132,6 +132,10 @@ export default function StatsGauge({ stats }: { stats: Stats | null }) {
   const errors = totals?.errors ?? stats?.errors ?? 0;
   const errRate = totalRequests ? errors / totalRequests : 0;
   const cost = totals?.cost;
+  const upstreamCost = totals?.upstream_cost;
+  const upstreamUnpriced = totals?.upstream_unpriced ?? 0;
+  const margin =
+    typeof cost === "number" && typeof upstreamCost === "number" ? cost - upstreamCost : undefined;
   const unpriced = totals?.unpriced ?? 0;
   const hit = cacheHitRate(totals ?? {});
   const speed = decodeSpeed(totals ?? {});
@@ -233,6 +237,14 @@ export default function StatsGauge({ stats }: { stats: Stats | null }) {
           </div>
           <div className="kpi-sub">
             <span title={t("metrics.hitTitle")}>{t("kpi.cacheHit", { p: hitPct(hit) })}</span>
+            {upstreamCost != null ? (
+              <span className="text-muted">
+                {t("kpi.upstreamAndMargin", {
+                  upstream: fmtCost(upstreamCost, upstreamUnpriced),
+                  margin: margin != null ? fmtCost(margin) : "—",
+                })}
+              </span>
+            ) : null}
             {unpriced > 0 ? <span className="text-muted">{t("usage.unpricedTitle", { n: fmt(unpriced) })}</span> : null}
           </div>
         </article>

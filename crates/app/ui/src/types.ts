@@ -60,6 +60,7 @@ export interface RequestRecord {
   classified?: Classified;
   rule?: RuleTrace;
   cost?: number;
+  upstream_cost?: number;
 }
 
 export interface KeyStats {
@@ -80,6 +81,8 @@ export interface RecentUsageStats {
   average_latency_ms?: number;
   reasoning_tokens?: number;
   cost?: number;
+  upstream_cost?: number;
+  upstream_unpriced?: number;
   unpriced?: number;
   decode_n?: number;
   decode_ms?: number;
@@ -228,6 +231,19 @@ export interface Config {
   groups: GroupConfig[];
   no_auto_groups: boolean;
   vision?: string | null;
+  pricing?: PricingConfig;
+}
+
+export interface ModelPrice {
+  input: number;
+  output: number;
+  cache_read?: number;
+  cache_write?: number;
+}
+
+export interface PricingConfig {
+  markup: number;
+  models: Record<string, ModelPrice>;
 }
 
 // One tile of the Add sheet, served by GET /config/presets.

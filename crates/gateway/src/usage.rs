@@ -308,10 +308,15 @@ pub struct RequestRecord {
     /// matched. Older history lines predate it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<crate::rules::RuleTrace>,
-    /// Cost in USD at the serving provider's listed price; absent when
-    /// the model has no known price (the reference's `Cost`, per record).
+    /// What we bill for the call in USD, after the pricing layer; absent
+    /// when neither an explicit sell price nor an upstream price can price
+    /// the call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<f64>,
+    /// The serving provider's listed cost in USD; absent when the model
+    /// has no known upstream price.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_cost: Option<f64>,
 }
 
 /// A reply's speed is its answer tokens over the ms from its first
@@ -447,9 +452,15 @@ pub struct RecentUsageStats {
     /// Summed reasoning tokens (inside output_tokens).
     #[serde(default)]
     pub reasoning_tokens: u64,
-    /// Summed cost in USD for calls whose model has a listed price.
+    /// Summed sell cost in USD for calls that could be priced.
     #[serde(default)]
     pub cost: f64,
+    /// Summed upstream list cost in USD for calls with a known vendor rate.
+    #[serde(default)]
+    pub upstream_cost: f64,
+    /// Calls with tokens but no known upstream rate.
+    #[serde(default)]
+    pub upstream_unpriced: u64,
     /// Calls with tokens but no known price (the reference's Unpriced).
     #[serde(default)]
     pub unpriced: u64,
@@ -497,6 +508,11 @@ impl RecentUsageStats {
             self.cost += cost;
         } else if record.usage.input.is_some() || record.usage.output.is_some() {
             self.unpriced = self.unpriced.saturating_add(1);
+        }
+        if let Some(cost) = record.upstream_cost {
+            self.upstream_cost += cost;
+        } else if record.usage.input.is_some() || record.usage.output.is_some() {
+            self.upstream_unpriced = self.upstream_unpriced.saturating_add(1);
         }
         if let Some((out, ms)) = record.decode() {
             self.decode_n = self.decode_n.saturating_add(1);
@@ -1073,6 +1089,8 @@ pub struct RequestTracker {
     reask_usage: Usage,
     /// Base URL of the route now under way, for price lookup at finish.
     base_url: String,
+    /// Our sell prices layered over the upstream list price.
+    pricing: crate::config::PricingConfig,
     /// When the current attempt's first bytes arrived (request timeline),
     /// for the record's TTFT.
     first_content: Option<Instant>,
@@ -1128,10 +1146,12 @@ impl RequestTracker {
                 classified: None,
                 rule: None,
                 cost: None,
+                upstream_cost: None,
             },
             usage: Usage::default(),
             reask_usage: Usage::default(),
             base_url: String::new(),
+            pricing: crate::config::PricingConfig::default(),
             first_content: None,
             first_token: None,
             first_text: None,
@@ -1167,6 +1187,11 @@ impl RequestTracker {
     /// route, so a fallback to a different vendor prices right.
     pub fn set_base_url(&mut self, base_url: &str) {
         self.base_url = base_url.to_owned();
+    }
+
+    /// Apply the configured sell-price layer at finish.
+    pub fn set_pricing(&mut self, pricing: &crate::config::PricingConfig) {
+        self.pricing = pricing.clone();
     }
 
     /// The first visible answer text arrived in the current attempt —
@@ -1395,30 +1420,44 @@ impl RequestTracker {
             }
         }
         self.record.usage = UsageSnapshot::from(&total);
-        if !self.base_url.is_empty() {
-            self.record.cost =
-                magpie_router::prices::price_of(&self.base_url, &self.record.upstream_model).map(
-                    |p| {
-                        if let Some(raw_in) = estimated_cache_raw_input
-                            && p.cache_read == 0.0
-                        {
-                            p.cost(
-                                raw_in,
-                                total.output.unwrap_or(0),
-                                0,
-                                total.cache_write.unwrap_or(0),
-                            )
-                        } else {
-                            p.cost(
-                                total.input.unwrap_or(0),
-                                total.output.unwrap_or(0),
-                                total.cache_read.unwrap_or(0),
-                                total.cache_write.unwrap_or(0),
-                            )
-                        }
-                    },
-                );
-        }
+        let upstream_cost = if !self.base_url.is_empty() {
+            magpie_router::prices::price_of(&self.base_url, &self.record.upstream_model).map(
+                |p| {
+                    if let Some(raw_in) = estimated_cache_raw_input
+                        && p.cache_read == 0.0
+                    {
+                        p.cost(
+                            raw_in,
+                            total.output.unwrap_or(0),
+                            0,
+                            total.cache_write.unwrap_or(0),
+                        )
+                    } else {
+                        p.cost(
+                            total.input.unwrap_or(0),
+                            total.output.unwrap_or(0),
+                            total.cache_read.unwrap_or(0),
+                            total.cache_write.unwrap_or(0),
+                        )
+                    }
+                },
+            )
+        } else {
+            None
+        };
+        self.record.upstream_cost = upstream_cost;
+        self.record.cost = self.pricing.sell_cost(
+            &self.record.requested_model,
+            &self.record.upstream_model,
+            (
+                total.input.unwrap_or(0),
+                total.output.unwrap_or(0),
+                total.cache_read.unwrap_or(0),
+                total.cache_write.unwrap_or(0),
+            ),
+            estimated_cache_raw_input,
+            upstream_cost,
+        );
         log.record(self.record.clone());
     }
 
@@ -1518,6 +1557,7 @@ mod tests {
             classified: None,
             rule: None,
             cost: None,
+            upstream_cost: None,
         }
     }
 
@@ -1592,6 +1632,23 @@ mod tests {
                 "usage"
             ]
         );
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn history_round_trips_both_cost_layers() {
+        let path = history_path("cost-layers");
+        let mut log = RequestLog::open(&path).unwrap();
+        let mut priced = record(9, "ok");
+        priced.cost = Some(0.03);
+        priced.upstream_cost = Some(0.02);
+        log.record(priced);
+        drop(log);
+
+        let reloaded = RequestLog::open(&path).unwrap();
+        let record = &reloaded.snapshot().recent_requests[0];
+        assert_eq!(record.cost, Some(0.03));
+        assert_eq!(record.upstream_cost, Some(0.02));
         fs::remove_file(&path).ok();
     }
 
@@ -1926,6 +1983,7 @@ mod tests {
         let t = log.snapshot().recent_usage.totals;
         assert_eq!(t.cost, 0.0125);
         assert_eq!(t.unpriced, 1);
+        assert_eq!(t.upstream_unpriced, 2);
         assert_eq!(t.hit_rate(), Some(4_000.0 / 6_002.0));
         assert_eq!(t.decode_n, 1);
         assert_eq!(t.speed(), Some(2_000.0 / (4_900.0 / 1000.0)));
@@ -1958,6 +2016,84 @@ mod tests {
         t.finish("ok", &Usage::default());
         let record = &log.lock().unwrap().snapshot().recent_requests[0];
         assert!(record.cost.is_none());
+    }
+
+    #[test]
+    fn pricing_multiplier_scales_the_billed_cost_and_keeps_upstream() {
+        let log = Arc::new(Mutex::new(RequestLog::default()));
+        let mut t = tracker(log.clone());
+        t.set_base_url("https://api.deepseek.com/v1");
+        t.set_route("deepseek", "deepseek-v4-pro", 0);
+        t.set_pricing(&crate::config::PricingConfig {
+            markup: 2.0,
+            ..Default::default()
+        });
+        t.observe_usage(&Usage {
+            input: Some(1_000_000),
+            output: Some(1_000_000),
+            cache_read: Some(1_000_000),
+            cache_write: None,
+            reasoning: None,
+        });
+        t.finish("ok", &Usage::default());
+
+        let record = &log.lock().unwrap().snapshot().recent_requests[0];
+        let upstream = record.upstream_cost.expect("upstream priced");
+        let billed = record.cost.expect("sell priced");
+        // deepseek-v4-pro: $0.66 in, $1.98 out, $0.022 cache read / Mtok.
+        assert!((upstream - (0.66 + 1.98 + 0.022)).abs() < 1e-6);
+        assert!((billed - upstream * 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn explicit_model_price_overrides_the_multiplier_without_upstream() {
+        let log = Arc::new(Mutex::new(RequestLog::default()));
+        let mut t = tracker(log.clone());
+        t.set_base_url("https://relay.example.com/v1");
+        let mut pricing = crate::config::PricingConfig {
+            markup: 9.0,
+            ..Default::default()
+        };
+        pricing.models.insert(
+            "model".into(),
+            magpie_router::prices::ModelPrice {
+                input: 1.0,
+                output: 2.0,
+                cache_read: 0.5,
+                cache_write: 0.0,
+            },
+        );
+        t.set_pricing(&pricing);
+        t.observe_usage(&Usage {
+            input: Some(1_000_000),
+            output: Some(1_000_000),
+            cache_read: Some(1_000_000),
+            cache_write: None,
+            reasoning: None,
+        });
+        t.finish("ok", &Usage::default());
+
+        let record = &log.lock().unwrap().snapshot().recent_requests[0];
+        assert!(record.upstream_cost.is_none());
+        // 1 + 2 + 0.5 at the explicit sell price, not the 9x multiplier.
+        assert!((record.cost.expect("priced") - 3.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn usage_totals_carry_both_cost_layers() {
+        let mut log = RequestLog::default();
+        let mut a = record(1, "ok");
+        a.cost = Some(0.012);
+        a.upstream_cost = Some(0.010);
+        log.record(a);
+        let mut b = record(2, "ok");
+        b.cost = Some(0.030);
+        b.upstream_cost = Some(0.025);
+        log.record(b);
+
+        let t = log.snapshot().recent_usage.totals;
+        assert!((t.cost - 0.042).abs() < 1e-9);
+        assert!((t.upstream_cost - 0.035).abs() < 1e-9);
     }
 
     #[test]

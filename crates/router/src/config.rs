@@ -1551,12 +1551,113 @@ pub struct ConfigSnapshot {
     /// The Image recognition model (`provider/model`), `off`, or unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vision: Option<String>,
+    /// Our sell prices over the upstream list prices.
+    #[serde(default)]
+    pub pricing: PricingConfig,
 }
 
 /// Whether a switch is off, for fields the file omits when unset.
 fn is_false(value: &bool) -> bool {
     !value
 }
+
+fn default_pricing_markup() -> f64 {
+    1.0
+}
+
+/// Our sell prices, layered over the upstream list prices in [`crate::prices`].
+///
+/// `markup` scales the upstream estimate; `models` names explicit sell
+/// prices in USD per million tokens and overrides the markup. The gateway
+/// records both layers: `cost` is what we bill, `upstream_cost` is the
+/// vendor's listed rate for the admin.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PricingConfig {
+    /// Multiplier over the upstream list cost when no explicit model price
+    /// matches. `1.0` sells at cost; `1.2` adds a 20% margin.
+    #[serde(default = "default_pricing_markup")]
+    pub markup: f64,
+    /// Explicit sell prices by model id, USD per million tokens, compared
+    /// case-insensitively. An entry overrides `markup`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, crate::prices::ModelPrice>,
+}
+
+impl Default for PricingConfig {
+    fn default() -> Self {
+        Self {
+            markup: default_pricing_markup(),
+            models: BTreeMap::new(),
+        }
+    }
+}
+
+impl PricingConfig {
+    /// Whether the layer changes nothing from the upstream list price.
+    pub fn is_default(&self) -> bool {
+        self.markup == 1.0 && self.models.is_empty()
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if !self.markup.is_finite() || self.markup < 0.0 {
+            anyhow::bail!("pricing markup must be a finite number at least 0");
+        }
+        for (model, price) in &self.models {
+            if model.is_empty() || model.chars().any(char::is_whitespace) {
+                anyhow::bail!("pricing model ids must be non-empty and contain no whitespace");
+            }
+            for (field, value) in [
+                ("input", price.input),
+                ("output", price.output),
+                ("cache_read", price.cache_read),
+                ("cache_write", price.cache_write),
+            ] {
+                if !value.is_finite() || value < 0.0 {
+                    anyhow::bail!("pricing {field} for `{model}` must be finite and at least 0");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The explicit sell price for `model`, exact first then case-insensitive.
+    fn explicit(&self, model: &str) -> Option<&crate::prices::ModelPrice> {
+        if let Some(price) = self.models.get(model) {
+            return Some(price);
+        }
+        let lower = model.to_lowercase();
+        self.models
+            .iter()
+            .find(|(id, _)| id.to_lowercase() == lower)
+            .map(|(_, price)| price)
+    }
+
+    /// What we bill for one call: an explicit model price when configured,
+    /// otherwise the upstream estimate scaled by `markup`. `None` when
+    /// neither layer can price the call.
+    pub fn sell_cost(
+        &self,
+        requested_model: &str,
+        upstream_model: &str,
+        tokens: (u64, u64, u64, u64),
+        estimated_cache_raw_input: Option<u64>,
+        upstream_cost: Option<f64>,
+    ) -> Option<f64> {
+        if let Some(price) = self
+            .explicit(upstream_model)
+            .or_else(|| self.explicit(requested_model))
+        {
+            let (input, output, cache_read, cache_write) = tokens;
+            let (input, cache_read) = match estimated_cache_raw_input {
+                Some(raw) if price.cache_read == 0.0 => (raw, 0),
+                _ => (input, cache_read),
+            };
+            return Some(price.cost(input, output, cache_read, cache_write));
+        }
+        upstream_cost.map(|cost| (cost * self.markup).max(0.0))
+    }
+}
+
 /// Everything the gateway needs to run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -1616,6 +1717,9 @@ pub struct Config {
     /// beside the config) instead; both carry the same metadata-only rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_path: Option<std::path::PathBuf>,
+    /// Our sell prices over the upstream list prices.
+    #[serde(default, skip_serializing_if = "PricingConfig::is_default")]
+    pub pricing: PricingConfig,
     /// The upstreams.
     #[serde(default)]
     pub provider: Vec<ProviderConfig>,
@@ -1789,6 +1893,7 @@ impl Default for Config {
             stream_loop_guard: default_stream_loop_guard(),
             vision: None,
             history_path: None,
+            pricing: PricingConfig::default(),
             provider: Vec::new(),
             group: Vec::new(),
             hidden_auto_groups: Vec::new(),
@@ -1874,6 +1979,7 @@ impl Config {
         }
         let text = fs::read_to_string(path)?;
         let cfg: Config = toml::from_str(&text)?;
+        cfg.pricing.validate()?;
         Ok(cfg)
     }
 
@@ -1911,6 +2017,7 @@ impl Config {
     pub fn save_with_revision(&self, path: &std::path::Path, revision: u64) -> anyhow::Result<()> {
         use std::io::Write;
 
+        self.pricing.validate()?;
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -2160,6 +2267,7 @@ impl Config {
             stream_loop_guard: self.stream_loop_guard,
             no_auto_groups: self.no_auto_groups,
             vision: self.vision.clone(),
+            pricing: self.pricing.clone(),
             providers: self
                 .provider
                 .iter()
@@ -4678,6 +4786,35 @@ mod loop_guard_config_tests {
         assert!(
             error.contains("no secrets backup"),
             "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn pricing_toml_parses_and_overrides_the_upstream_cost() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "token = \"t\"\n[pricing]\nmarkup = 1.5\n[pricing.models.\"mock-model\"]\ninput = 1.0\noutput = 2.0\n",
+        )
+        .unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.pricing.markup, 1.5);
+        assert_eq!(
+            config.pricing.sell_cost(
+                "requested",
+                "mock-model",
+                (1_000_000, 0, 0, 0),
+                None,
+                Some(0.25),
+            ),
+            Some(1.0)
+        );
+        assert_eq!(
+            config
+                .pricing
+                .sell_cost("requested", "other", (1_000_000, 0, 0, 0), None, Some(0.5),),
+            Some(0.75)
         );
     }
 }
