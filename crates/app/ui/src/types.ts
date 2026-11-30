@@ -61,6 +61,9 @@ export interface RequestRecord {
   rule?: RuleTrace;
   cost?: number;
   upstream_cost?: number;
+  usage_estimated?: boolean;
+  cost_estimated?: boolean;
+  upstream_cost_estimated?: boolean;
 }
 
 export interface KeyStats {
@@ -83,6 +86,8 @@ export interface RecentUsageStats {
   cost?: number;
   upstream_cost?: number;
   upstream_unpriced?: number;
+  estimated?: number;
+  upstream_estimated?: number;
   unpriced?: number;
   decode_n?: number;
   decode_ms?: number;
@@ -122,6 +127,7 @@ export interface ClassifierStatus {
 }
 
 export interface Stats {
+  admin?: boolean;
   total_requests: number;
   errors: number;
   providers: Record<string, ProviderStats>;

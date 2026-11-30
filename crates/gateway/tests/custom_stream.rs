@@ -136,6 +136,7 @@ async fn custom_tool_input_streams_before_the_upstream_call_finishes() {
         config: ConfigStore::new(
             Config {
                 token: TOKEN.into(),
+                admin_token: String::new(),
                 default_provider: "p0".into(),
                 history_path: Some(history.clone()),
                 provider: vec![ProviderConfig {

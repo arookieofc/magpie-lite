@@ -59,6 +59,7 @@ async fn spawn_gateway(
     let config = Config {
         port: 0,
         token: "magpie-lite".into(),
+        admin_token: String::new(),
         key_cooldown_ms: 60_000,
         stream_first_content_timeout_ms: Config::default().stream_first_content_timeout_ms,
         stream_idle_timeout_ms: Config::default().stream_idle_timeout_ms,
@@ -213,6 +214,10 @@ async fn unknown_and_chat_models_are_not_retrieval() {
         ("embeddings", "mock-chat"),
         ("rerank", "emb-1"),
         ("embeddings", "nope"),
+        // A qualified id names a provider, not a permission: the model
+        // still has to be listed for the API being called.
+        ("embeddings", "mock/mock-chat"),
+        ("ocr", "mock/emb-1"),
     ] {
         let resp = reqwest::Client::new()
             .post(format!("{gw}/v1/{path}"))

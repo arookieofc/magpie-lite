@@ -31,6 +31,9 @@ pub struct SecretsFile {
     /// Gateway token (`Authorization: Bearer` / console token).
     #[serde(default)]
     pub token: String,
+    /// Token that unlocks the admin-only upstream cost layer.
+    #[serde(default)]
+    pub admin_token: String,
     /// Provider id -> API keys in slot order.
     #[serde(default)]
     pub api_keys: BTreeMap<String, Vec<String>>,
@@ -261,6 +264,7 @@ mod tests {
     fn dummy() -> SecretsFile {
         SecretsFile {
             token: "test-token".into(),
+            admin_token: String::new(),
             api_keys: BTreeMap::from([
                 (
                     "acme".into(),

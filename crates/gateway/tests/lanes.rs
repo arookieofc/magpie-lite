@@ -134,6 +134,7 @@ async fn gateway_routed(
     let config = Config {
         port: 0,
         token: "magpie-lite".into(),
+        admin_token: String::new(),
         key_cooldown_ms: 60_000,
         stream_first_content_timeout_ms: Config::default().stream_first_content_timeout_ms,
         stream_idle_timeout_ms: Config::default().stream_idle_timeout_ms,
@@ -483,6 +484,7 @@ async fn gateway_with_fallback(
     let config = Config {
         port: 0,
         token: "magpie-lite".into(),
+        admin_token: String::new(),
         key_cooldown_ms: 60_000,
         stream_first_content_timeout_ms: Config::default().stream_first_content_timeout_ms,
         stream_idle_timeout_ms: Config::default().stream_idle_timeout_ms,

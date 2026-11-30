@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 
 use crate::affinity::{AffinityStore, Decision, Seat, who_of};
 use crate::config::{Affinity, Config, GroupConfig, Protocol, ProviderConfig};
-use crate::config_store::{ConfigStore, IdempotencyRequest};
+use crate::config_store::{AuthScope, ConfigStore, IdempotencyRequest};
 use crate::cooldown::quota_cooldown;
 use crate::edge_block::{BLOCKED_HINT, edge_blocked, edge_blocked_text};
 use crate::lanes;
@@ -129,7 +129,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
 async fn authenticate(
     State(state): State<Arc<AppState>>,
-    request: axum::http::Request<Body>,
+    mut request: axum::http::Request<Body>,
     next: Next,
 ) -> Response {
     if matches!(request.uri().path(), "/health") {
@@ -153,8 +153,9 @@ async fn authenticate(
                 .get("x-goog-api-key")
                 .and_then(|value| value.to_str().ok())
         });
-    let authorized = supplied.is_some_and(|value| state.config.check_token(value));
-    if authorized {
+    let scope = supplied.and_then(|value| state.config.scope_of(value));
+    if let Some(scope) = scope {
+        request.extensions_mut().insert(scope);
         next.run(request).await
     } else {
         let message = "missing or invalid gateway token";
@@ -220,6 +221,15 @@ pub async fn serve_on(
     config_path: Option<std::path::PathBuf>,
     history_path: Option<std::path::PathBuf>,
 ) -> anyhow::Result<()> {
+    // The console, the config editor, and every provider key live behind
+    // one token. Off loopback that token has to be ours, not the public
+    // default the README shows.
+    if !host.is_loopback() && config.token_is_public_default() {
+        anyhow::bail!(
+            "refusing to listen on {host} while the gateway token is the default or empty; \
+             set a private `token` in the config first, and put TLS in front of the port"
+        );
+    }
     let requested_port = port.unwrap_or(config.port);
     let listener = tokio::net::TcpListener::bind(SocketAddr::from((host, requested_port))).await?;
     let addr = listener.local_addr()?;
@@ -302,7 +312,11 @@ struct StatsQuery {
 }
 
 /// GET /stats — totals and recent request metadata, token-protected.
-async fn stats(State(state): State<Arc<AppState>>, Query(query): Query<StatsQuery>) -> Response {
+async fn stats(
+    State(state): State<Arc<AppState>>,
+    Extension(scope): Extension<AuthScope>,
+    Query(query): Query<StatsQuery>,
+) -> Response {
     if let (Some(from), Some(to)) = (query.from, query.to)
         && from > to
     {
@@ -336,6 +350,9 @@ async fn stats(State(state): State<Arc<AppState>>, Query(query): Query<StatsQuer
         .map(|(who, used)| crate::usage::RpmSnapshot { who, used })
         .collect();
     snapshot.classifier_status = crate::classify::failures();
+    if scope == AuthScope::User {
+        snapshot.hide_upstream_costs();
+    }
     Json(snapshot).into_response()
 }
 
@@ -359,7 +376,11 @@ struct TraceQuery {
 /// long-poll the page's live view runs on (the reference's
 /// `/api/gateway/trace`, at trace.go). Totals mirror `/stats`'s
 /// process-lifetime counts.
-async fn trace(State(state): State<Arc<AppState>>, Query(query): Query<TraceQuery>) -> Response {
+async fn trace(
+    State(state): State<Arc<AppState>>,
+    Extension(scope): Extension<AuthScope>,
+    Query(query): Query<TraceQuery>,
+) -> Response {
     const TRACE_WAIT: Duration = Duration::from_secs(25);
     let after = query.after.unwrap_or(0);
     let mut receiver = {
@@ -369,6 +390,7 @@ async fn trace(State(state): State<Arc<AppState>>, Query(query): Query<TraceQuer
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if log.seq() > after || query.wait.is_none() {
             let (seq, routes) = log.trace_since(after);
+            let routes = mask_trace(scope, routes);
             return Json(json!({
                 "seq": seq,
                 "routes": routes,
@@ -401,6 +423,7 @@ async fn trace(State(state): State<Arc<AppState>>, Query(query): Query<TraceQuer
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let (seq, routes) = log.trace_since(after);
+    let routes = mask_trace(scope, routes);
     let snapshot = log.snapshot();
     Json(json!({
         "seq": seq,
@@ -421,6 +444,20 @@ fn unix_ms_now() -> u64 {
         .unwrap_or(Duration::ZERO)
         .as_millis()
         .min(u64::MAX as u128) as u64
+}
+
+/// A user-scoped trace reply carries no upstream price; the sell cost
+/// and everything else stay as recorded.
+fn mask_trace(
+    scope: AuthScope,
+    mut routes: Vec<crate::usage::RequestRecord>,
+) -> Vec<crate::usage::RequestRecord> {
+    if scope == AuthScope::User {
+        for route in &mut routes {
+            route.upstream_cost = None;
+        }
+    }
+    routes
 }
 
 /// Parse the optional optimistic-concurrency precondition used by management writes.
@@ -4459,6 +4496,11 @@ pub(crate) async fn proxy_parsed(
         );
         let opening = opening.expect("a stream reply keeps its opening guard");
         let mut creq = Some(creq);
+        // Whether the reply may still have to go on. `possible()` cannot
+        // decide this up front: it is false until the client has some of
+        // the reply, and a cut after that first content is exactly when
+        // the continuation ask needs the request again.
+        let can_continue = !cont.mode.is_empty();
         let out = async_stream::stream! {
             let _opening = opening;
             let mut encoder = ClientStreamEncoder::for_request(
@@ -4472,7 +4514,8 @@ pub(crate) async fn proxy_parsed(
             let mut usage_since_retry = false;
             let empty_limit = if group_plan.is_some() { 1 } else { 2 };
             let mut emitted_answer = false;
-            if cont.mode.is_empty() && rule_group.is_none() && (!reask_allowed || empty_retries >= empty_limit) {
+            let reask_owed = reask_allowed && empty_retries < empty_limit;
+            if !can_continue && rule_group.is_none() && !reask_owed {
                 creq = None;
             }
             'attempt: loop {
@@ -4500,7 +4543,10 @@ pub(crate) async fn proxy_parsed(
 
                     let answer = event.is_answer();
                     emitted_answer |= answer || item.answer_observed;
-                    if emitted_answer && cont.mode.is_empty() && rule_group.is_none() {
+                    // A reply that has begun can no longer be reasked, so
+                    // only a continuation, a rule group's record, or a
+                    // whole reply still replayable holds the request.
+                    if emitted_answer && !can_continue && rule_group.is_none() {
                         creq = None;
                     }
                     if matches!(event, StreamEvent::TextDelta { ref text } if !text.is_empty()) {

@@ -37,3 +37,37 @@ same values are available at `PUT /config/pricing` and appear in the
 The gateway records both layers at finish time. The serving base URL chooses
 `upstream_cost`; the configured sell layer chooses `cost` when it has a
 matching provider/model price, otherwise `cost` falls back to `upstream_cost`.
+
+## Estimates
+
+Not every number is reported by the provider, and the records say so:
+
+- `usage_estimated` marks tokens the gateway estimated: streamed text with no
+  usage frame, a prompt-length guess, or a locally inferred prefix-cache split.
+- `upstream_cost_estimated` marks an `upstream_cost` whose rate came from a
+  vendor fallback table or OpenRouter's catalog instead of the serving host's
+  own listing.
+- `cost_estimated` marks a `cost` that priced estimated usage or fell back to
+  the upstream list rate. An explicit `pricing.models` entry over
+  provider-reported usage is exact.
+
+`/stats` aggregates the same flags as `estimated` and `upstream_estimated`
+call counts. The console prefixes such figures with `≈`. A user-scoped token
+still sees `estimated` (our own price is an estimate) but not
+`upstream_estimated`.
+
+## Who sees which layer
+
+`admin_token` in the root of the config splits the response, not the price:
+
+```toml
+token = "agents-see-this"
+admin_token = "only-the-admin-sees-this"
+```
+
+With `admin_token` set, a request carrying the gateway token gets `cost`
+(what we charge) and nothing else; `/stats` and `/api/trace` drop
+`upstream_cost`, `upstream_unpriced`, and the margin computed from them, and
+`/stats` reports `"admin": false`. The admin token gets both layers and
+`"admin": true`. Leaving `admin_token` empty keeps the single-token
+behaviour where every caller sees both.

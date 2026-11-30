@@ -462,6 +462,7 @@ async fn fixture(protocol: Protocol) -> Fixture {
     };
     let config = Config {
         token: TOKEN.into(),
+        admin_token: String::new(),
         default_provider: "blind".into(),
         hidden_auto_groups: Vec::new(),
         no_auto_groups: false,

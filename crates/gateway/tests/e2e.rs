@@ -14,6 +14,69 @@ use magpie_gateway::{
 };
 use serde_json::{Value, json};
 
+/// The console and every provider key sit behind one token, so a
+/// non-loopback bind has to refuse the public default. The guard runs
+/// before the socket is opened, hence the error rather than a listener.
+#[tokio::test]
+async fn non_loopback_bind_refuses_the_default_token() {
+    let error = magpie_gateway::serve_on(
+        Config::default(),
+        std::net::IpAddr::from([0, 0, 0, 0]),
+        Some(0),
+        None,
+        None,
+    )
+    .await
+    .expect_err("the default token must not be served off loopback");
+    assert!(error.to_string().contains("token"), "{error}");
+}
+
+/// With an admin token configured, the gateway token still serves
+/// requests but sees only the sell layer; the admin token sees both.
+#[tokio::test]
+async fn an_admin_token_keeps_upstream_costs_off_user_replies() {
+    let (upstream, _) = spawn_mock().await;
+    let gw = spawn_gateway_with_scope(
+        vec![(upstream, Protocol::Chat)],
+        Vec::new(),
+        None,
+        "test-admin".into(),
+    )
+    .await;
+    let client = reqwest::Client::new();
+
+    let user: Value = client
+        .get(format!("{gw}/stats"))
+        .bearer_auth("magpie-lite")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(user["admin"], false, "{user}");
+    assert_eq!(user["recent_usage"]["totals"]["upstream_cost"], 0.0);
+
+    let admin: Value = client
+        .get(format!("{gw}/stats"))
+        .bearer_auth("test-admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(admin["admin"], true, "{admin}");
+
+    let stranger = client
+        .get(format!("{gw}/stats"))
+        .bearer_auth("not-a-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stranger.status(), 401);
+}
+
 /// The retired-model store is process-global; the two tests that re-point
 /// it must not run concurrently (same pattern as retired.rs unit tests).
 static RETIRED_STORE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -261,6 +324,15 @@ async fn spawn_gateway_with_providers_and_groups(
     group_routes: Vec<String>,
     history_path: Option<std::path::PathBuf>,
 ) -> String {
+    spawn_gateway_with_scope(upstreams, group_routes, history_path, String::new()).await
+}
+
+async fn spawn_gateway_with_scope(
+    upstreams: Vec<(String, Protocol)>,
+    group_routes: Vec<String>,
+    history_path: Option<std::path::PathBuf>,
+    admin_token: String,
+) -> String {
     let mut provider = Vec::new();
     for (i, (upstream_base, protocol)) in upstreams.into_iter().enumerate() {
         // The single-upstream tests name their provider `mock`; a
@@ -314,6 +386,7 @@ async fn spawn_gateway_with_providers_and_groups(
     let config = Config {
         port: 0,
         token: "magpie-lite".into(),
+        admin_token,
         key_cooldown_ms: 60_000,
         stream_first_content_timeout_ms: Config::default().stream_first_content_timeout_ms,
         stream_idle_timeout_ms: Config::default().stream_idle_timeout_ms,
@@ -1492,6 +1565,7 @@ async fn spawn_zen_pair(replies: Vec<(u16, Value)>) -> (String, Arc<Mutex<usize>
     let config = Config {
         port: 0,
         token: "magpie-lite".into(),
+        admin_token: String::new(),
         key_cooldown_ms: 60_000,
         stream_first_content_timeout_ms: Config::default().stream_first_content_timeout_ms,
         stream_idle_timeout_ms: Config::default().stream_idle_timeout_ms,
@@ -1986,6 +2060,7 @@ async fn spawn_gateway_with_key_pool(primary: String, backup: Option<String>) ->
     let config = Config {
         port: 0,
         token: "magpie-lite".into(),
+        admin_token: String::new(),
         key_cooldown_ms: 60_000,
         stream_first_content_timeout_ms: Config::default().stream_first_content_timeout_ms,
         stream_idle_timeout_ms: Config::default().stream_idle_timeout_ms,
@@ -2034,6 +2109,7 @@ async fn spawn_gateway_with_fallback_named(
     let config = Config {
         port: 0,
         token: "magpie-lite".into(),
+        admin_token: String::new(),
         key_cooldown_ms: 60_000,
         stream_first_content_timeout_ms: Config::default().stream_first_content_timeout_ms,
         stream_idle_timeout_ms: Config::default().stream_idle_timeout_ms,
@@ -2133,6 +2209,7 @@ async fn spawn_gateway_with_same_provider_group(upstream: String) -> String {
     let config = Config {
         port: 0,
         token: "magpie-lite".into(),
+        admin_token: String::new(),
         key_cooldown_ms: 60_000,
         stream_first_content_timeout_ms: Config::default().stream_first_content_timeout_ms,
         stream_idle_timeout_ms: Config::default().stream_idle_timeout_ms,
@@ -2245,6 +2322,7 @@ async fn spawn_gateway_with_group_routes(
     let config = Config {
         port: 0,
         token: "magpie-lite".into(),
+        admin_token: String::new(),
         key_cooldown_ms: 60_000,
         stream_first_content_timeout_ms: Config::default().stream_first_content_timeout_ms,
         stream_idle_timeout_ms: Config::default().stream_idle_timeout_ms,
@@ -3568,6 +3646,7 @@ async fn spawn_gateway_with_models(
     let config = Config {
         port: 0,
         token: "magpie-lite".into(),
+        admin_token: String::new(),
         key_cooldown_ms: 60_000,
         stream_first_content_timeout_ms: Config::default().stream_first_content_timeout_ms,
         stream_idle_timeout_ms: Config::default().stream_idle_timeout_ms,

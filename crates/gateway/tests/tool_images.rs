@@ -542,6 +542,7 @@ async fn fixture(protocol: Protocol) -> Fixture {
     let history = home.path().join("history.jsonl");
     let config = Config {
         token: TOKEN.into(),
+        admin_token: String::new(),
         default_provider: "mock".into(),
         hidden_auto_groups: Vec::new(),
         no_auto_groups: false,

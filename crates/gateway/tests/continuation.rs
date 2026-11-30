@@ -217,6 +217,7 @@ async fn gateway(p: ProviderConfig) -> Server {
         config: ConfigStore::new(
             Config {
                 token: TOKEN.into(),
+                admin_token: String::new(),
                 default_provider: p.id.clone(),
                 provider: vec![p],
                 ..Config::default()

@@ -40,14 +40,38 @@ static PRICES: LazyLock<BTreeMap<String, BTreeMap<String, ModelPrice>>> =
 /// OpenAI's rate. Only an exact model id in the vendor's table counts;
 /// nothing is guessed from a family resemblance.
 pub fn price_of(base_url: &str, model: &str) -> Option<ModelPrice> {
+    quote_of(base_url, model).map(|quote| quote.price)
+}
+
+/// A price together with where it came from.
+#[derive(Debug, Clone, Copy)]
+pub struct PriceQuote {
+    /// The rate to charge at.
+    pub price: ModelPrice,
+    /// True when the serving host's own table named the model: the cost is
+    /// the host's listed rate. False when the rate came from a vendor
+    /// fallback or OpenRouter's catalog, which is only an estimate.
+    pub listed: bool,
+}
+
+/// [`price_of`] with the price's provenance: whether the serving host
+/// listed it itself or it fell back to another table.
+pub fn quote_of(base_url: &str, model: &str) -> Option<PriceQuote> {
     let host = crate::presets::host_of(base_url);
     if let Some(price) = lookup(&host, model) {
-        return Some(price);
+        return Some(PriceQuote {
+            price,
+            listed: true,
+        });
     }
     canonical_hosts_for(model)
         .iter()
         .find_map(|host| lookup(host, model))
         .or_else(|| openrouter_fallback(model))
+        .map(|price| PriceQuote {
+            price,
+            listed: false,
+        })
 }
 
 /// The price `host`'s table lists for `model`, comparing model ids

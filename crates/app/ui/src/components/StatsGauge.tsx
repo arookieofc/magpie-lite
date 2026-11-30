@@ -134,6 +134,9 @@ export default function StatsGauge({ stats }: { stats: Stats | null }) {
   const cost = totals?.cost;
   const upstreamCost = totals?.upstream_cost;
   const upstreamUnpriced = totals?.upstream_unpriced ?? 0;
+  const admin = stats?.admin !== false;
+  const costEstimated = (totals?.estimated ?? 0) > 0;
+  const upstreamEstimated = (totals?.upstream_estimated ?? 0) > 0;
   const margin =
     typeof cost === "number" && typeof upstreamCost === "number" ? cost - upstreamCost : undefined;
   const unpriced = totals?.unpriced ?? 0;
@@ -232,15 +235,22 @@ export default function StatsGauge({ stats }: { stats: Stats | null }) {
             <span className="kpi-label">{t("kpi.spend")}</span>
             <span className="kpi-icon" aria-hidden="true"><Coins size={14} /></span>
           </div>
-          <div className="kpi-val" title={t("metrics.costTitle", { n: fmt(unpriced) })}>
-            {stats ? fmtCost(cost, unpriced) : "—"}
+          <div
+            className="kpi-val"
+            title={
+              costEstimated
+                ? t("usage.estimatedTitle")
+                : t("metrics.costTitle", { n: fmt(unpriced) })
+            }
+          >
+            {stats ? fmtCost(cost, unpriced, costEstimated) : "—"}
           </div>
           <div className="kpi-sub">
             <span title={t("metrics.hitTitle")}>{t("kpi.cacheHit", { p: hitPct(hit) })}</span>
-            {upstreamCost != null ? (
+            {admin && upstreamCost != null ? (
               <span className="text-muted">
                 {t("kpi.upstreamAndMargin", {
-                  upstream: fmtCost(upstreamCost, upstreamUnpriced),
+                  upstream: fmtCost(upstreamCost, upstreamUnpriced, upstreamEstimated),
                   margin: margin != null ? fmtCost(margin) : "—",
                 })}
               </span>

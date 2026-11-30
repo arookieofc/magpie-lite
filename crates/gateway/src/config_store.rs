@@ -14,6 +14,17 @@ use sha2::Sha256;
 
 use crate::config::{Config, ConfigSnapshot};
 
+/// What a presented token may see beyond the sell layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthScope {
+    /// The admin token (or the gateway token while no admin token is set):
+    /// upstream cost and margin are visible.
+    Admin,
+    /// The gateway token with an admin token configured: the sell layer
+    /// only.
+    User,
+}
+
 #[derive(Clone)]
 pub struct ConfigStore(Arc<Inner>);
 
@@ -233,6 +244,29 @@ impl ConfigStore {
         use subtle::ConstantTimeEq;
         let guard = self.0.current.read().unwrap_or_else(|p| p.into_inner());
         supplied.as_bytes().ct_eq(guard.token.as_bytes()).into()
+    }
+
+    /// The scope `supplied` carries, `None` when it is no configured token.
+    /// With no admin token set, the gateway token keeps the admin layer as
+    /// it always did.
+    pub fn scope_of(&self, supplied: &str) -> Option<AuthScope> {
+        use subtle::ConstantTimeEq;
+        let guard = self.0.current.read().unwrap_or_else(|p| p.into_inner());
+        let admin_configured = !guard.admin_token.is_empty();
+        let admin =
+            admin_configured && bool::from(supplied.as_bytes().ct_eq(guard.admin_token.as_bytes()));
+        if admin {
+            return Some(AuthScope::Admin);
+        }
+        let gateway = bool::from(supplied.as_bytes().ct_eq(guard.token.as_bytes()));
+        if !gateway {
+            return None;
+        }
+        Some(if admin_configured {
+            AuthScope::User
+        } else {
+            AuthScope::Admin
+        })
     }
 
     /// Requests own a snapshot and never hold locks during upstream I/O.
@@ -788,6 +822,7 @@ mod tests {
         let path = directory.path().join("config.toml");
         let config = Config {
             token: "gateway-secret".into(),
+            admin_token: String::new(),
             ..Config::default()
         };
         config.save(&path).unwrap();

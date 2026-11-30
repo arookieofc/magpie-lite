@@ -83,6 +83,7 @@ async fn gateway(id: &str, upstream: &str, models: &[&str]) -> String {
     let config = Config {
         port: 0,
         token: "magpie-lite".into(),
+        admin_token: String::new(),
         key_cooldown_ms: 60_000,
         provider: vec![ProviderConfig {
             id: id.into(),

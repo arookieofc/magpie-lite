@@ -196,6 +196,7 @@ async fn gateway(
     };
     let config = Config {
         token: "magpie-lite".into(),
+        admin_token: String::new(),
         default_provider: id.into(),
         hidden_auto_groups: Vec::new(),
         no_auto_groups: false,

@@ -172,6 +172,7 @@ async fn fixture(vision: Option<&str>, fail_describe: bool) -> Fixture {
     let config = Config {
         port: 0,
         token: TOKEN.into(),
+        admin_token: String::new(),
         key_cooldown_ms: 60_000,
         stream_first_content_timeout_ms: Config::default().stream_first_content_timeout_ms,
         stream_idle_timeout_ms: Config::default().stream_idle_timeout_ms,
@@ -329,6 +330,7 @@ async fn vision_http_names_with_revision_and_idempotency() {
     let config = Config {
         port: 0,
         token: TOKEN.into(),
+        admin_token: String::new(),
         default_provider: "mock".into(),
         hidden_auto_groups: Vec::new(),
         no_auto_groups: false,

@@ -240,6 +240,7 @@ impl Fixture {
             config: ConfigStore::new(
                 Config {
                     token: TOKEN.into(),
+                    admin_token: String::new(),
                     default_provider: "p0".into(),
                     hidden_auto_groups: Vec::new(),
                     no_auto_groups: false,

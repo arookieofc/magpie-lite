@@ -334,6 +334,7 @@ impl Fixture {
         };
         let mut config = Config {
             token: "secret-local-token".into(),
+            admin_token: String::new(),
             default_provider: "mock".into(),
             hidden_auto_groups: Vec::new(),
             no_auto_groups: false,

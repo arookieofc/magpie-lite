@@ -164,6 +164,7 @@ impl Fixture {
             config: ConfigStore::new(
                 Config {
                     token: TOKEN.into(),
+                    admin_token: String::new(),
                     default_provider: provider_id.into(),
                     provider: vec![ProviderConfig {
                         id: provider_id.into(),

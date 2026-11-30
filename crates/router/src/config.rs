@@ -414,6 +414,23 @@ impl ProviderConfig {
             || self.ocrs.iter().any(|m| m == model)
     }
 
+    /// The models this provider lists for one retrieval API, `None` for
+    /// an API it never serves.
+    pub fn retrieval_models(&self, kind: crate::serves::Serves) -> Option<&[String]> {
+        match kind {
+            crate::serves::Serves::Embedding => Some(&self.embeddings),
+            crate::serves::Serves::Rerank => Some(&self.rerankers),
+            crate::serves::Serves::Ocr => Some(&self.ocrs),
+            _ => None,
+        }
+    }
+
+    /// Whether this provider lists `model` for the retrieval API `kind`.
+    pub fn lists_retrieval(&self, model: &str, kind: crate::serves::Serves) -> bool {
+        self.retrieval_models(kind)
+            .is_some_and(|listed| listed.iter().any(|m| m == model))
+    }
+
     /// How many requests may be out at once on one of its keys, 0 for no
     /// limit (`max_concurrency`, the reference's `LaneLimit`).
     pub fn lane_limit(&self) -> u32 {
@@ -1644,6 +1661,29 @@ impl PricingConfig {
         estimated_cache_raw_input: Option<u64>,
         upstream_cost: Option<f64>,
     ) -> Option<f64> {
+        self.sell_quote(
+            provider,
+            requested_model,
+            upstream_model,
+            tokens,
+            estimated_cache_raw_input,
+            upstream_cost,
+        )
+        .map(|(cost, _)| cost)
+    }
+
+    /// [`sell_cost`](Self::sell_cost) with provenance: the cost and whether
+    /// our explicit price produced it. False means the call fell back to the
+    /// upstream list price (itself possibly a vendor estimate).
+    pub fn sell_quote(
+        &self,
+        provider: &str,
+        requested_model: &str,
+        upstream_model: &str,
+        tokens: (u64, u64, u64, u64),
+        estimated_cache_raw_input: Option<u64>,
+        upstream_cost: Option<f64>,
+    ) -> Option<(f64, bool)> {
         if let Some(price) = self
             .explicit(provider, upstream_model)
             .or_else(|| self.explicit(provider, requested_model))
@@ -1653,9 +1693,9 @@ impl PricingConfig {
                 Some(raw) if price.cache_read == 0.0 => (raw, 0),
                 _ => (input, cache_read),
             };
-            return Some(price.cost(input, output, cache_read, cache_write));
+            return Some((price.cost(input, output, cache_read, cache_write), true));
         }
-        upstream_cost.map(|cost| cost.max(0.0))
+        upstream_cost.map(|cost| (cost.max(0.0), false))
     }
 }
 
@@ -1668,6 +1708,11 @@ pub struct Config {
     /// The exact token agents must send as Bearer, `x-api-key`, or `x-goog-api-key`.
     #[serde(default = "default_token")]
     pub token: String,
+    /// The token that unlocks the admin-only cost layer (upstream price and
+    /// margin on `/stats`). Empty keeps today's behaviour: every gateway
+    /// token sees both layers.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub admin_token: String,
     /// Provider id used when a model names none.
     #[serde(default)]
     pub default_provider: String,
@@ -1883,6 +1928,7 @@ impl Default for Config {
         Self {
             port: default_port(),
             token: default_token(),
+            admin_token: String::new(),
             default_provider: String::new(),
             key_cooldown_ms: default_key_cooldown_ms(),
             stream_first_content_timeout_ms: default_stream_first_content_timeout_ms(),
@@ -1981,7 +2027,27 @@ impl Config {
         let text = fs::read_to_string(path)?;
         let cfg: Config = toml::from_str(&text)?;
         cfg.pricing.validate()?;
+        cfg.validate_tokens()?;
         Ok(cfg)
+    }
+
+    /// The gateway token and the admin token must stay distinct, or the
+    /// admin layer would be open to every agent.
+    pub fn validate_tokens(&self) -> anyhow::Result<()> {
+        if self.admin_token.is_empty() {
+            return Ok(());
+        }
+        if self.admin_token == self.token {
+            anyhow::bail!("admin_token must differ from the gateway token");
+        }
+        if self
+            .admin_token
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        {
+            anyhow::bail!("admin_token cannot contain whitespace or control characters");
+        }
+        Ok(())
     }
 
     const PERSISTENCE_METADATA_KEY: &str = "__magpie_lite";
@@ -2050,6 +2116,12 @@ impl Config {
             secrets.token = metadata.token.clone();
             metadata.token.clear();
         }
+        // The admin token is never a public default: it always moves into
+        // the blob.
+        if !metadata.admin_token.is_empty() {
+            secrets.admin_token = metadata.admin_token.clone();
+            metadata.admin_token.clear();
+        }
         for (stripped, full) in metadata.provider.iter_mut().zip(self.provider.iter()) {
             let keys: Vec<String> = if full.api_keys.is_empty() {
                 vec![full.api_key.clone()]
@@ -2076,6 +2148,9 @@ impl Config {
         if !secrets.token.is_empty() {
             self.token = secrets.token.clone();
         }
+        if !secrets.admin_token.is_empty() {
+            self.admin_token = secrets.admin_token.clone();
+        }
         for provider in &mut self.provider {
             if let Some(keys) = secrets.api_keys.get(&provider.id) {
                 provider.api_keys = keys.clone();
@@ -2090,9 +2165,18 @@ impl Config {
         if !self.token.is_empty() && self.token != default_token() {
             return true;
         }
+        if !self.admin_token.is_empty() {
+            return true;
+        }
         self.provider.iter().any(|provider| {
             !provider.api_key.is_empty() || provider.api_keys.iter().any(|key| !key.is_empty())
         })
+    }
+
+    /// Whether the gateway token is the public default (or empty), which
+    /// guards nothing beyond loopback use.
+    pub fn token_is_public_default(&self) -> bool {
+        self.token.is_empty() || self.token == default_token()
     }
 
     /// Plaintext backup of the TOML written when secrets first migrate out
@@ -2135,6 +2219,9 @@ impl Config {
                 }
                 None => config,
             };
+            // The admin token lives in the blob, so the TOML check cannot
+            // see it; the merged pair is what runs.
+            merged.validate_tokens()?;
             return Ok(merged);
         }
         if !path.exists() || !config.has_secrets() {
@@ -2724,22 +2811,23 @@ impl Config {
         if let Some(id) = model.strip_prefix("group/")
             && let Some(group) = self.group(id)
         {
-            return group
-                .routes
-                .iter()
-                .find_map(|route| self.resolve_provider(&self.member_effort(route).0));
+            return group.routes.iter().find_map(|route| {
+                let member = self.member_effort(route).0;
+                let (pid, rest) = member.split_once('/')?;
+                let provider = self.provider(pid)?;
+                provider
+                    .lists_retrieval(rest, kind)
+                    .then(|| (provider, rest.to_owned()))
+            });
         }
         if let Some((pid, rest)) = model.split_once('/') {
-            return self.provider(pid).map(|p| (p, rest.to_owned()));
+            let provider = self.provider(pid)?;
+            return provider
+                .lists_retrieval(rest, kind)
+                .then(|| (provider, rest.to_owned()));
         }
         for p in &self.provider {
-            let listed: &[String] = match kind {
-                crate::serves::Serves::Embedding => &p.embeddings,
-                crate::serves::Serves::Rerank => &p.rerankers,
-                crate::serves::Serves::Ocr => &p.ocrs,
-                _ => continue,
-            };
-            if listed.iter().any(|m| m == model) {
+            if p.lists_retrieval(model, kind) {
                 return Some((p, model.to_owned()));
             }
         }
@@ -4575,6 +4663,7 @@ mod loop_guard_config_tests {
     fn secretful_config() -> Config {
         let mut config = Config {
             token: "gateway-secret".to_owned(),
+            admin_token: String::new(),
             ..Default::default()
         };
         config.provider.push(ProviderConfig {

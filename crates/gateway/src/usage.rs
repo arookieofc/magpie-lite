@@ -19,6 +19,8 @@ const RECENT_LIMIT: usize = 1_000;
 const DB_BATCH_MAX: usize = 256;
 const DB_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 const DB_QUEUE_CAP: usize = 8_192;
+/// How long shutdown waits for queued history before giving up.
+const DB_FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
 const PREFIX_CACHE_TTL: Duration = Duration::from_secs(600);
 const PREFIX_CACHE_MAX_BLOCKS: usize = 16_384;
 const PREFIX_CACHE_MIN_TOKENS: u64 = 128;
@@ -316,6 +318,20 @@ pub struct RequestRecord {
     /// has no known upstream price.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_cost: Option<f64>,
+    /// Some tokens behind `usage` were estimated locally (streamed text
+    /// without a usage frame, a prompt-length guess, or a prefix-cache
+    /// split) rather than reported by the provider.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub usage_estimated: bool,
+    /// `cost` is an estimate: it fell back to the upstream list price, or
+    /// priced locally-estimated usage. An explicit sell price over
+    /// provider-reported usage is exact.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cost_estimated: bool,
+    /// `upstream_cost` came from a vendor fallback or OpenRouter's catalog
+    /// instead of the serving host's own listed rate.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub upstream_cost_estimated: bool,
 }
 
 /// A reply's speed is its answer tokens over the ms from its first
@@ -460,6 +476,12 @@ pub struct RecentUsageStats {
     /// Calls with tokens but no known upstream rate.
     #[serde(default)]
     pub upstream_unpriced: u64,
+    /// Calls whose `cost` is an estimate (see [`RequestRecord::cost_estimated`]).
+    #[serde(default)]
+    pub estimated: u64,
+    /// Calls whose `upstream_cost` is an estimate.
+    #[serde(default)]
+    pub upstream_estimated: u64,
     /// Calls with tokens but no known price (the reference's Unpriced).
     #[serde(default)]
     pub unpriced: u64,
@@ -475,6 +497,14 @@ pub struct RecentUsageStats {
 }
 
 impl RecentUsageStats {
+    /// Drop the admin layer: what the vendor lists is not a user's
+    /// business, and the sell `cost` already says what they are charged.
+    pub fn hide_upstream(&mut self) {
+        self.upstream_cost = 0.0;
+        self.upstream_unpriced = 0;
+        self.upstream_estimated = 0;
+    }
+
     fn absorb(&mut self, record: &RequestRecord) {
         self.requests = self.requests.saturating_add(1);
         if record.status != "ok" {
@@ -505,11 +535,17 @@ impl RecentUsageStats {
         self.total_latency_ms = self.total_latency_ms.saturating_add(record.latency_ms);
         if let Some(cost) = record.cost {
             self.cost += cost;
+            if record.cost_estimated {
+                self.estimated = self.estimated.saturating_add(1);
+            }
         } else if record.usage.input.is_some() || record.usage.output.is_some() {
             self.unpriced = self.unpriced.saturating_add(1);
         }
         if let Some(cost) = record.upstream_cost {
             self.upstream_cost += cost;
+            if record.upstream_cost_estimated {
+                self.upstream_estimated = self.upstream_estimated.saturating_add(1);
+            }
         } else if record.usage.input.is_some() || record.usage.output.is_some() {
             self.upstream_unpriced = self.upstream_unpriced.saturating_add(1);
         }
@@ -550,6 +586,19 @@ pub struct RecentUsageSummary {
     pub by_provider: BTreeMap<String, RecentUsageStats>,
     /// Totals by the model name the agent selected.
     pub by_model: BTreeMap<String, RecentUsageStats>,
+}
+
+impl RecentUsageSummary {
+    /// Drop the admin-only upstream layer from every bucket.
+    pub fn hide_upstream(&mut self) {
+        self.totals.hide_upstream();
+        for stats in self.by_provider.values_mut() {
+            stats.hide_upstream();
+        }
+        for stats in self.by_model.values_mut() {
+            stats.hide_upstream();
+        }
+    }
 }
 
 /// Per-provider totals. Missing usage fields count as zero.
@@ -595,6 +644,9 @@ pub struct RpmSnapshot {
 /// The complete `/stats` response.
 #[derive(Debug, Clone, Serialize)]
 pub struct StatsSnapshot {
+    /// Whether this reply carries the admin layer (`upstream_cost` and
+    /// margin). False for a user-scoped gateway token.
+    pub admin: bool,
     /// Requests routed by this gateway process.
     pub total_requests: u64,
     /// Requests whose final status was not `ok`.
@@ -620,6 +672,18 @@ pub struct StatsSnapshot {
     pub classifier_status: Vec<crate::classify::ClassifierStatus>,
 }
 
+impl StatsSnapshot {
+    /// A user-scoped reply keeps the sell layer only: the upstream price
+    /// and the margin come off the totals and every recent record.
+    pub fn hide_upstream_costs(&mut self) {
+        self.admin = false;
+        self.recent_usage.hide_upstream();
+        for record in &mut self.recent_requests {
+            record.upstream_cost = None;
+        }
+    }
+}
+
 /// Request totals and recent history for one gateway process.
 ///
 /// When a history file is configured, completed records are appended as JSONL
@@ -632,6 +696,8 @@ struct DbWriterState {
     in_flight: bool,
     flush_now: bool,
     stopping: bool,
+    /// The writer thread died; nothing drains the queue any more.
+    dead: bool,
     dropped: u64,
 }
 
@@ -654,6 +720,7 @@ impl DbWriter {
                 in_flight: false,
                 flush_now: false,
                 stopping: false,
+                dead: false,
                 dropped: 0,
             }),
             Condvar::new(),
@@ -661,7 +728,28 @@ impl DbWriter {
         let worker_shared = Arc::clone(&shared);
         let handle = thread::Builder::new()
             .name("magpie-db-writer".to_owned())
-            .spawn(move || db_writer_loop(store, worker_shared))
+            .spawn(move || {
+                // A panic here must not leave `flush` waiting on a thread
+                // that no longer exists.
+                let shared = Arc::clone(&worker_shared);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    db_writer_loop(store, worker_shared)
+                }));
+                if result.is_err() {
+                    let (lock, wake) = &*shared;
+                    let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state.dead = true;
+                    state.in_flight = false;
+                    state.stopping = true;
+                    state.dropped = state.dropped.saturating_add(state.queue.len() as u64);
+                    state.queue.clear();
+                    drop(state);
+                    wake.notify_all();
+                    tracing::error!(
+                        "request-history writer panicked; later records are dropped from history"
+                    );
+                }
+            })
             .expect("spawn magpie-db-writer thread");
         Self {
             shared,
@@ -672,6 +760,10 @@ impl DbWriter {
     fn enqueue(&self, record: RequestRecord) {
         let (lock, wake) = &*self.shared;
         let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.dead {
+            state.dropped = state.dropped.saturating_add(1);
+            return;
+        }
         if state.queue.len() >= DB_QUEUE_CAP {
             state.dropped = state.dropped.saturating_add(1);
             if state.dropped == 1 || state.dropped.is_multiple_of(1000) {
@@ -691,15 +783,25 @@ impl DbWriter {
     fn flush(&self) {
         let (lock, wake) = &*self.shared;
         let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.queue.is_empty() && !state.in_flight {
+        if (state.queue.is_empty() && !state.in_flight) || state.dead {
             return;
         }
         state.flush_now = true;
         wake.notify_all();
-        while !state.queue.is_empty() || state.in_flight {
+        let deadline = Instant::now() + DB_FLUSH_TIMEOUT;
+        while (!state.queue.is_empty() || state.in_flight) && !state.dead {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                tracing::warn!(
+                    queued = state.queue.len(),
+                    "request-history flush timed out; the rest is dropped"
+                );
+                return;
+            }
             state = wake
-                .wait(state)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .wait_timeout(state, left)
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
         }
     }
 }
@@ -1024,6 +1126,7 @@ impl RequestLog {
             .cloned()
             .collect::<Vec<_>>();
         StatsSnapshot {
+            admin: true,
             total_requests: self.total_requests,
             errors: self.errors,
             providers: self.providers.clone(),
@@ -1146,6 +1249,9 @@ impl RequestTracker {
                 rule: None,
                 cost: None,
                 upstream_cost: None,
+                usage_estimated: false,
+                cost_estimated: false,
+                upstream_cost_estimated: false,
             },
             usage: Usage::default(),
             reask_usage: Usage::default(),
@@ -1358,6 +1464,7 @@ impl RequestTracker {
         self.usage.merge(usage);
         let mut total = self.total_usage();
         let prompt_fp = self.prompt_fp.take();
+        let mut usage_estimated = false;
         if status == "ok" {
             if self.record.stream
                 && total.output.is_none()
@@ -1367,12 +1474,14 @@ impl RequestTracker {
                     estimate_tokens_from_counts(self.stream_out_ascii, self.stream_out_non_ascii)
                         .max(1),
                 );
+                usage_estimated = true;
             }
             if total.input.is_none()
                 && let Some(fp) = &prompt_fp
                 && fp.est_input_tokens > 0
             {
                 total.input = Some(fp.est_input_tokens);
+                usage_estimated = true;
             }
         }
         // The serving try's first token (or first bytes) on the request timeline
@@ -1416,34 +1525,39 @@ impl RequestTracker {
                 total.cache_read = Some(est_cache);
                 total.input = Some(raw_input.saturating_sub(est_cache));
                 estimated_cache_raw_input = Some(raw_input);
+                usage_estimated = true;
             }
         }
         self.record.usage = UsageSnapshot::from(&total);
-        let upstream_cost = if !self.base_url.is_empty() {
-            magpie_router::prices::price_of(&self.base_url, &self.record.upstream_model).map(|p| {
-                if let Some(raw_in) = estimated_cache_raw_input
-                    && p.cache_read == 0.0
-                {
-                    p.cost(
-                        raw_in,
-                        total.output.unwrap_or(0),
-                        0,
-                        total.cache_write.unwrap_or(0),
-                    )
-                } else {
-                    p.cost(
-                        total.input.unwrap_or(0),
-                        total.output.unwrap_or(0),
-                        total.cache_read.unwrap_or(0),
-                        total.cache_write.unwrap_or(0),
-                    )
-                }
-            })
+        let quote = if !self.base_url.is_empty() {
+            magpie_router::prices::quote_of(&self.base_url, &self.record.upstream_model)
         } else {
             None
         };
+        let upstream_cost = quote.map(|q| {
+            let p = q.price;
+            if let Some(raw_in) = estimated_cache_raw_input
+                && p.cache_read == 0.0
+            {
+                p.cost(
+                    raw_in,
+                    total.output.unwrap_or(0),
+                    0,
+                    total.cache_write.unwrap_or(0),
+                )
+            } else {
+                p.cost(
+                    total.input.unwrap_or(0),
+                    total.output.unwrap_or(0),
+                    total.cache_read.unwrap_or(0),
+                    total.cache_write.unwrap_or(0),
+                )
+            }
+        });
         self.record.upstream_cost = upstream_cost;
-        self.record.cost = self.pricing.sell_cost(
+        self.record.upstream_cost_estimated =
+            upstream_cost.is_some() && !quote.is_some_and(|q| q.listed);
+        let sell = self.pricing.sell_quote(
             &self.record.provider,
             &self.record.requested_model,
             &self.record.upstream_model,
@@ -1456,6 +1570,9 @@ impl RequestTracker {
             estimated_cache_raw_input,
             upstream_cost,
         );
+        self.record.cost = sell.map(|(cost, _)| cost);
+        self.record.cost_estimated = sell.is_some_and(|(_, exact)| !exact || usage_estimated);
+        self.record.usage_estimated = usage_estimated;
         log.record(self.record.clone());
     }
 
@@ -1556,7 +1673,32 @@ mod tests {
             rule: None,
             cost: None,
             upstream_cost: None,
+            usage_estimated: false,
+            cost_estimated: false,
+            upstream_cost_estimated: false,
         }
+    }
+
+    #[test]
+    fn a_user_scope_snapshot_hides_the_upstream_layer() {
+        let mut log = RequestLog::default();
+        let mut priced = record(1, "ok");
+        priced.cost = Some(0.03);
+        priced.upstream_cost = Some(0.02);
+        log.record(priced);
+
+        let mut view = log.snapshot();
+        view.hide_upstream_costs();
+        assert!(!view.admin);
+        assert_eq!(view.recent_usage.totals.cost, 0.03);
+        assert_eq!(view.recent_usage.totals.upstream_cost, 0.0);
+        assert_eq!(view.recent_usage.totals.upstream_unpriced, 0);
+        assert_eq!(view.recent_requests[0].cost, Some(0.03));
+        assert_eq!(view.recent_requests[0].upstream_cost, None);
+        assert!(
+            log.snapshot().admin,
+            "the raw snapshot keeps the admin layer"
+        );
     }
 
     #[test]
@@ -2006,6 +2148,14 @@ mod tests {
         // deepseek-v4-pro: $0.66 in, $1.98 out, $0.022 cache read / Mtok.
         let cost = record.cost.expect("priced");
         assert!((cost - (0.66 + 1.98 + 0.022)).abs() < 1e-6);
+        assert!(
+            !record.upstream_cost_estimated,
+            "the serving host lists this model"
+        );
+        assert!(
+            record.cost_estimated,
+            "with no explicit price the sell layer falls back to the listed upstream rate"
+        );
 
         // An unknown host prices nothing.
         let log = Arc::new(Mutex::new(RequestLog::default()));
@@ -2038,6 +2188,11 @@ mod tests {
         // deepseek-v4-pro: $0.66 in, $1.98 out, $0.022 cache read / Mtok.
         assert!((upstream - (0.66 + 1.98 + 0.022)).abs() < 1e-6);
         assert!((billed - upstream).abs() < 1e-6);
+        assert!(!record.upstream_cost_estimated);
+        assert!(
+            record.cost_estimated,
+            "the sell price fell back to the upstream list"
+        );
     }
 
     #[test]
@@ -2069,6 +2224,48 @@ mod tests {
         assert!(record.upstream_cost.is_none());
         // 1 + 2 + 0.5 at the explicit provider/model sell price.
         assert!((record.cost.expect("priced") - 3.5).abs() < 1e-6);
+        assert!(!record.cost_estimated);
+    }
+
+    #[test]
+    fn a_fallback_upstream_rate_is_marked_estimated() {
+        let log = Arc::new(Mutex::new(RequestLog::default()));
+        let mut t = tracker(log.clone());
+        // The relay lists no gpt-4o rate; OpenAI's table prices it instead.
+        t.set_base_url("https://relay.example.com/v1");
+        t.set_route("relay", "gpt-4o", 0);
+        t.observe_usage(&Usage {
+            input: Some(1_000_000),
+            output: Some(1_000_000),
+            cache_read: None,
+            cache_write: None,
+            reasoning: None,
+        });
+        t.finish("ok", &Usage::default());
+
+        let snapshot = log.lock().unwrap().snapshot();
+        let record = &snapshot.recent_requests[0];
+        assert!(record.upstream_cost.is_some());
+        assert!(
+            record.upstream_cost_estimated,
+            "the serving host never listed this rate"
+        );
+        assert!(
+            record.cost_estimated,
+            "the sell price fell back to an estimate"
+        );
+        assert!(!record.usage_estimated, "the provider reported its usage");
+        let totals = &snapshot.recent_usage.totals;
+        assert_eq!(totals.upstream_estimated, 1);
+        assert_eq!(totals.estimated, 1);
+
+        let mut user = snapshot;
+        user.hide_upstream_costs();
+        assert_eq!(user.recent_usage.totals.upstream_estimated, 0);
+        assert_eq!(
+            user.recent_usage.totals.estimated, 1,
+            "our own price estimate stays"
+        );
     }
 
     #[test]

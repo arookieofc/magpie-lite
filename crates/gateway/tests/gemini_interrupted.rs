@@ -133,6 +133,7 @@ async fn fixture() -> Fixture {
     let upstream_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let config = Config {
         token: TOKEN.into(),
+        admin_token: String::new(),
         default_provider: "mock".into(),
         provider: vec![ProviderConfig {
             id: "mock".into(),

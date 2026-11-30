@@ -10,6 +10,7 @@ export default function UsageByModel({ stats }: { stats: Stats | null }) {
     (a, b) => b[1].input_tokens + b[1].output_tokens - (a[1].input_tokens + a[1].output_tokens),
   );
   const peak = Math.max(1, ...rows.map(([, u]) => u.input_tokens + u.output_tokens));
+  const admin = stats?.admin !== false;
   return (
     <Card
       title={t("usage.title")}
@@ -57,11 +58,31 @@ export default function UsageByModel({ stats }: { stats: Stats | null }) {
                     <td className="num">{fmt(u.input_tokens)}</td>
                     <td className="num">{fmt(u.output_tokens)}</td>
                     <td className="num">{hitPct(cacheHitRate(u))}</td>
-                    <td className={`num${u.cost ? "" : " text-muted"}`} title={u.unpriced ? t("usage.unpricedTitle", { n: fmt(u.unpriced) }) : undefined}>
-                      {fmtCost(u.cost, u.unpriced)}
+                    <td
+                      className={`num${u.cost ? "" : " text-muted"}`}
+                      title={
+                        u.estimated
+                          ? t("usage.estimatedTitle")
+                          : u.unpriced
+                            ? t("usage.unpricedTitle", { n: fmt(u.unpriced) })
+                            : undefined
+                      }
+                    >
+                      {fmtCost(u.cost, u.unpriced, (u.estimated ?? 0) > 0)}
                     </td>
-                    <td className={`num${u.upstream_cost != null ? "" : " text-muted"}`}>
-                      {u.upstream_cost != null ? fmtCost(u.upstream_cost) : "—"}
+                    <td
+                      className={`num${admin && u.upstream_cost != null ? "" : " text-muted"}`}
+                      title={
+                        admin && u.upstream_estimated
+                          ? t("usage.upstreamEstimatedTitle")
+                          : admin && u.upstream_unpriced
+                            ? t("usage.upstreamUnpricedTitle", { n: fmt(u.upstream_unpriced) })
+                            : undefined
+                      }
+                    >
+                      {admin && u.upstream_cost != null
+                        ? fmtCost(u.upstream_cost, u.upstream_unpriced, (u.upstream_estimated ?? 0) > 0)
+                        : "—"}
                     </td>
                     <td className={`num${speed ? "" : " text-muted"}`} title={u.decode_n ? t("usage.speedCount", { n: fmt(u.decode_n) }) : undefined}>
                       {speed ? t("usage.tps", { n: fmt(Math.round(speed)) }) : "—"}

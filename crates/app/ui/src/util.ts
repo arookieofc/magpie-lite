@@ -22,11 +22,12 @@ export function percent(part: number, whole: number): string {
 
 // A cost as upstream's fmtCost says it: two decimals at a dollar and up,
 // a sub-mill amount to its first two digits rather than $0.000, "+"
-// when some calls in the sum had no known price.
-export function fmtCost(cost?: number, unpriced?: number): string {
+// when some calls in the sum had no known price, "≈" when any call's
+// number is a local estimate rather than a reported or listed one.
+export function fmtCost(cost?: number, unpriced?: number, estimated?: boolean): string {
   if (typeof cost !== "number" || (!cost && unpriced)) return "—";
   const digits = cost >= 1 ? 2 : cost > 0 && cost < 1e-3 ? 1 - Math.floor(Math.log10(cost)) : 3;
-  return `$${cost.toFixed(digits)}${unpriced ? "+" : ""}`;
+  return `${estimated ? "≈" : ""}$${cost.toFixed(digits)}${unpriced ? "+" : ""}`;
 }
 
 // A total's cache hit rate: the share of the prompt read from cache,

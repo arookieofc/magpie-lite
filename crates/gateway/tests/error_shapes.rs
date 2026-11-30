@@ -69,6 +69,7 @@ async fn gateway(status: u16, body: Value) -> Gateway {
     .await;
     let config = Config {
         token: "magpie-lite".into(),
+        admin_token: String::new(),
         default_provider: "mock".into(),
         provider: vec![ProviderConfig {
             id: "mock".into(),

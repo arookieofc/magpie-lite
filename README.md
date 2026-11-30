@@ -86,6 +86,23 @@ magpie-lite serve --history-file 'D:\magpie\history.jsonl'
 # without either, recent history lives in magpie.db beside the config
 ```
 
+Serving beyond loopback is opt-in and needs a real token:
+
+```toml
+token = "a-private-token"        # the default `magpie-lite` is public
+admin_token = "a-private-admin"  # optional: upstream cost and margin
+```
+
+`magpie-lite serve --host 0.0.0.0` refuses to start while the token is the
+default or empty, because the console, the config editor, and every upstream
+key sit behind that one token. Put a TLS-terminating reverse proxy in front of
+the port; the gateway itself speaks plain HTTP.
+
+With `admin_token` set, the gateway token still serves every API but sees only
+the prices we charge; `/stats` and `/api/trace` include `upstream_cost` and
+margin only for the admin token. Leave `admin_token` empty to keep the old
+single-token behaviour.
+
 ## Streaming timeouts
 
 The root of `config.toml` accepts three gateway-wide streaming safety limits:
@@ -354,9 +371,10 @@ one gateway process. External file changes are detected before saving and return
 per config file: the external-change check does not lock out simultaneous writes
 from other processes. Comments and formatting are rewritten when saving TOML.
 
-`serve --port` and `serve --history-file` remain runtime overrides and are not
-persisted by provider or group edits. Embedded callers using `serve(config, port)` without a
-file path receive 503 for editing; use `serve_with_config_path` to enable it.
+`serve --host` (default `127.0.0.1`), `serve --port`, and `serve --history-file`
+remain runtime overrides and are not persisted by provider or group edits.
+Embedded callers using `serve(config, port)` without a file path receive 503
+for editing; use `serve_with_config_path` to enable it.
 
 ## Layout
 
