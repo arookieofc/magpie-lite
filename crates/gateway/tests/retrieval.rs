@@ -54,6 +54,7 @@ async fn spawn_gateway(
     upstream: String,
     embeddings: Vec<String>,
     rerankers: Vec<String>,
+    ocrs: Vec<String>,
 ) -> String {
     let config = Config {
         port: 0,
@@ -82,6 +83,7 @@ async fn spawn_gateway(
             models: vec!["mock-chat".into()],
             embeddings,
             rerankers,
+            ocrs,
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Vec::new(),
@@ -122,7 +124,13 @@ async fn spawn_gateway(
 #[tokio::test]
 async fn embeddings_passes_through_by_bare_and_qualified_id() {
     let (upstream, last) = spawn_upstream().await;
-    let gw = spawn_gateway(upstream, vec!["text-embedding-3-small".into()], Vec::new()).await;
+    let gw = spawn_gateway(
+        upstream,
+        vec!["text-embedding-3-small".into()],
+        Vec::new(),
+        Vec::new(),
+    )
+    .await;
 
     for asked in ["text-embedding-3-small", "mock/text-embedding-3-small"] {
         let resp = reqwest::Client::new()
@@ -148,7 +156,13 @@ async fn embeddings_passes_through_by_bare_and_qualified_id() {
 #[tokio::test]
 async fn rerank_passes_through() {
     let (upstream, last) = spawn_upstream().await;
-    let gw = spawn_gateway(upstream, Vec::new(), vec!["bge-reranker-v2-m3".into()]).await;
+    let gw = spawn_gateway(
+        upstream,
+        Vec::new(),
+        vec!["bge-reranker-v2-m3".into()],
+        Vec::new(),
+    )
+    .await;
 
     let resp = reqwest::Client::new()
         .post(format!("{gw}/v1/rerank"))
@@ -164,9 +178,33 @@ async fn rerank_passes_through() {
 }
 
 #[tokio::test]
+async fn ocr_passes_through() {
+    let (upstream, last) = spawn_upstream().await;
+    let gw = spawn_gateway(
+        upstream,
+        Vec::new(),
+        Vec::new(),
+        vec!["paddle-ocr-v4".into()],
+    )
+    .await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{gw}/v1/ocr"))
+        .bearer_auth("magpie-lite")
+        .json(&json!({"model": "paddle-ocr-v4", "image": "data:image/png;base64,AA=="}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let (path, sent) = last.lock().unwrap().clone().expect("upstream called");
+    assert_eq!(path, "ocr");
+    assert_eq!(sent["model"], "paddle-ocr-v4");
+}
+
+#[tokio::test]
 async fn unknown_and_chat_models_are_not_retrieval() {
     let (upstream, _) = spawn_upstream().await;
-    let gw = spawn_gateway(upstream, vec!["emb-1".into()], Vec::new()).await;
+    let gw = spawn_gateway(upstream, vec!["emb-1".into()], Vec::new(), Vec::new()).await;
 
     // A chat model must not route to /v1/embeddings, and an embedding
     // model must not route to /v1/rerank.

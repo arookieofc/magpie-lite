@@ -101,6 +101,7 @@ fn provider(id: &str, url: String, window: u64) -> ProviderConfig {
         models: vec!["mock-model".into()],
         embeddings: Vec::new(),
         rerankers: Vec::new(),
+        ocrs: Vec::new(),
         contexts,
         outputs: Default::default(),
         free_models: Default::default(),

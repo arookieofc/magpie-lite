@@ -40,6 +40,9 @@ pub(crate) struct ProviderEdit {
     /// Omitted on update to preserve the existing rerank list; `[]`
     /// clears it. Rerank models are served at `/v1/rerank`.
     rerankers: Option<Vec<String>>,
+    /// Omitted on update to preserve the existing OCR list; `[]`
+    /// clears it. OCR models are served at `/v1/ocr`.
+    ocrs: Option<Vec<String>>,
     /// Omitted on update to preserve the existing windows; `{}` clears them.
     contexts: Option<BTreeMap<String, u64>>,
     /// Omitted on update to preserve the existing Max outputs; `{}` clears them.
@@ -123,6 +126,9 @@ impl ProviderEdit {
         let rerankers = self
             .rerankers
             .unwrap_or_else(|| existing.map(|p| p.rerankers.clone()).unwrap_or_default());
+        let ocrs = self
+            .ocrs
+            .unwrap_or_else(|| existing.map(|p| p.ocrs.clone()).unwrap_or_default());
         let affinity = self
             .affinity
             .unwrap_or_else(|| existing.map(|p| p.affinity).unwrap_or_default());
@@ -152,6 +158,7 @@ impl ProviderEdit {
             models: self.models,
             embeddings,
             rerankers,
+            ocrs,
             contexts,
             outputs,
             free_models,

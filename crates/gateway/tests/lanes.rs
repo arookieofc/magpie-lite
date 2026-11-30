@@ -94,6 +94,7 @@ fn provider(id: &str, url: String) -> ProviderConfig {
         models: vec!["mock-model".into()],
         embeddings: Vec::new(),
         rerankers: Vec::new(),
+        ocrs: Vec::new(),
         contexts: BTreeMap::new(),
         outputs: Default::default(),
         free_models: Default::default(),

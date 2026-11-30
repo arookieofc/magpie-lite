@@ -145,6 +145,10 @@ pub struct ProviderConfig {
     /// of agents' chat pickers like the reference's `provider.Rerankers`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rerankers: Vec<String>,
+    /// OCR model ids served at `/v1/ocr`: non-chat models, kept out
+    /// of agents' chat pickers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ocrs: Vec<String>,
     /// Known context windows by model id, in tokens, for room-aware group
     /// selection: a member whose model cannot hold the request is not asked it.
     /// A model absent here has no known window.
@@ -294,6 +298,7 @@ impl ProviderConfig {
         for (field, list) in [
             ("embedding models", &self.embeddings),
             ("rerank models", &self.rerankers),
+            ("ocr models", &self.ocrs),
         ] {
             if list
                 .iter()
@@ -406,6 +411,7 @@ impl ProviderConfig {
         self.models.iter().any(|m| m == model)
             || self.embeddings.iter().any(|m| m == model)
             || self.rerankers.iter().any(|m| m == model)
+            || self.ocrs.iter().any(|m| m == model)
     }
 
     /// How many requests may be out at once on one of its keys, 0 for no
@@ -1384,6 +1390,9 @@ pub struct ProviderConfigSnapshot {
     /// pickers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rerankers: Vec<String>,
+    /// OCR model ids served at `/v1/ocr`, kept out of agents' chat pickers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ocrs: Vec<String>,
     /// Known context windows by model id, in tokens. A model absent here has
     /// no known window.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -2168,6 +2177,7 @@ impl Config {
                     models: p.models.clone(),
                     embeddings: p.embeddings.clone(),
                     rerankers: p.rerankers.clone(),
+                    ocrs: p.ocrs.clone(),
                     contexts: p.contexts.clone(),
                     outputs: p.outputs.clone(),
                     free_models: p.free_models.clone(),
@@ -2617,6 +2627,7 @@ impl Config {
             let listed: &[String] = match kind {
                 crate::serves::Serves::Embedding => &p.embeddings,
                 crate::serves::Serves::Rerank => &p.rerankers,
+                crate::serves::Serves::Ocr => &p.ocrs,
                 _ => continue,
             };
             if listed.iter().any(|m| m == model) {
@@ -2745,6 +2756,7 @@ base_url = "http://127.0.0.1:1/v1"
             models: vec!["mock".into()],
             embeddings: Vec::new(),
             rerankers: Vec::new(),
+            ocrs: Vec::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
@@ -2787,6 +2799,7 @@ base_url = "http://127.0.0.1:1/v1"
             models: vec!["mock".into()],
             embeddings: Vec::new(),
             rerankers: Vec::new(),
+            ocrs: Vec::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
@@ -2837,6 +2850,7 @@ base_url = "http://127.0.0.1:1/v1"
             models: Vec::new(),
             embeddings: Vec::new(),
             rerankers: Vec::new(),
+            ocrs: Vec::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
@@ -2887,6 +2901,7 @@ base_url = "http://127.0.0.1:1/v1"
             models: Vec::new(),
             embeddings: Vec::new(),
             rerankers: Vec::new(),
+            ocrs: Vec::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
@@ -2930,6 +2945,7 @@ base_url = "http://127.0.0.1:1/v1"
             models: Vec::new(),
             embeddings: Vec::new(),
             rerankers: Vec::new(),
+            ocrs: Vec::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
@@ -2968,6 +2984,7 @@ base_url = "http://127.0.0.1:1/v1"
             models: Vec::new(),
             embeddings: Vec::new(),
             rerankers: Vec::new(),
+            ocrs: Vec::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
@@ -3267,6 +3284,7 @@ base_url = "http://127.0.0.1:1/v1"
                 models: vec![],
                 embeddings: Vec::new(),
                 rerankers: Vec::new(),
+                ocrs: Vec::new(),
                 contexts: Default::default(),
                 outputs: Default::default(),
                 free_models: Default::default(),
@@ -3315,6 +3333,7 @@ base_url = "http://127.0.0.1:1/v1"
             models: vec!["mock-model".into()],
             embeddings: Vec::new(),
             rerankers: Vec::new(),
+            ocrs: Vec::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
@@ -3507,6 +3526,7 @@ affinity = "session"
             models: vec!["model".into()],
             embeddings: Vec::new(),
             rerankers: Vec::new(),
+            ocrs: Vec::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
@@ -3626,6 +3646,7 @@ affinity = "session"
             models: Vec::new(),
             embeddings: Vec::new(),
             rerankers: Vec::new(),
+            ocrs: Vec::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Vec::new(),
@@ -3664,6 +3685,7 @@ affinity = "session"
                     models: vec!["m".into()],
                     embeddings: Vec::new(),
                     rerankers: Vec::new(),
+                    ocrs: Vec::new(),
                     contexts: Default::default(),
                     outputs: Default::default(),
                     free_models: Vec::new(),
@@ -3692,6 +3714,7 @@ affinity = "session"
                     models: vec!["m".into()],
                     embeddings: Vec::new(),
                     rerankers: Vec::new(),
+                    ocrs: Vec::new(),
                     contexts: Default::default(),
                     outputs: Default::default(),
                     free_models: vec!["m".into()],
@@ -3754,6 +3777,7 @@ affinity = "session"
             models: Vec::new(),
             embeddings: Vec::new(),
             rerankers: Vec::new(),
+            ocrs: Vec::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: vec!["flash-free".into()],
@@ -3991,6 +4015,7 @@ affinity = "session"
             models: models.iter().map(|model| model.to_string()).collect(),
             embeddings: Vec::new(),
             rerankers: Vec::new(),
+            ocrs: Vec::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
@@ -4373,6 +4398,7 @@ affinity = "session"
             models: Vec::new(),
             embeddings: Vec::new(),
             rerankers: Vec::new(),
+            ocrs: Vec::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
@@ -4452,6 +4478,7 @@ mod loop_guard_config_tests {
             models: Vec::new(),
             embeddings: Vec::new(),
             rerankers: Vec::new(),
+            ocrs: Vec::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
@@ -4480,6 +4507,7 @@ mod loop_guard_config_tests {
             models: Vec::new(),
             embeddings: Vec::new(),
             rerankers: Vec::new(),
+            ocrs: Vec::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),

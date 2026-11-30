@@ -1,4 +1,4 @@
-//! `/v1/embeddings` and `/v1/rerank`: retrieval calls that are not
+//! `/v1/embeddings`, `/v1/rerank` and `/v1/ocr`: retrieval calls that are not
 //! chats, so nothing is translated — the body goes to the model's
 //! provider at its base URL plus the endpoint path as the agent sent it,
 //! the model id swapped for the provider's own, and the vendor's answer
@@ -47,6 +47,12 @@ pub async fn rerank(state: State<Arc<AppState>>, body: Bytes) -> Response {
     retrieve(state, body, Serves::Rerank, "/rerank").await
 }
 
+/// Serve `POST /v1/ocr`: image/document text extraction forwarded to
+/// the provider that lists the asked model among `ocrs`.
+pub async fn ocr(state: State<Arc<AppState>>, body: Bytes) -> Response {
+    retrieve(state, body, Serves::Ocr, "/ocr").await
+}
+
 async fn retrieve(
     State(state): State<Arc<AppState>>,
     body: Bytes,
@@ -73,6 +79,7 @@ async fn retrieve(
         let what = match kind {
             Serves::Embedding => "an embedding",
             Serves::Rerank => "a rerank",
+            Serves::Ocr => "an OCR",
             _ => "a retrieval",
         };
         return error(

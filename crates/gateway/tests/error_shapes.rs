@@ -80,6 +80,7 @@ async fn gateway(status: u16, body: Value) -> Gateway {
             models: vec!["m".into()],
             embeddings: Vec::new(),
             rerankers: Vec::new(),
+            ocrs: Vec::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),

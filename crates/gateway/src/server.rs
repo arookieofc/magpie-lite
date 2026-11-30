@@ -87,6 +87,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // (the reference's `retrieve`, embeddings.go).
         .route("/v1/embeddings", post(crate::retrieval::embeddings))
         .route("/v1/rerank", post(crate::retrieval::rerank))
+        .route("/v1/ocr", post(crate::retrieval::ocr))
         // An Ollama-shaped server, for a client that takes a custom
         // endpoint only as one (Visual Studio's and VS Code's Copilot
         // BYOK; the reference's `ollama.go`, 94df2392).
@@ -5369,6 +5370,7 @@ mod tests {
             models: vec![model.into()],
             embeddings: Vec::new(),
             rerankers: Vec::new(),
+            ocrs: Vec::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),

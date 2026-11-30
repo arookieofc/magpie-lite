@@ -12,6 +12,8 @@ pub enum Serves {
     Embedding,
     /// `/v1/rerank`, the shape Cohere, Jina and Voyage share.
     Rerank,
+    /// `/v1/ocr`, image/document text extraction.
+    Ocr,
     /// `/v1/audio/transcriptions`, Whisper's shape.
     Transcription,
     /// `/v1/audio/speech`, OpenAI's TTS shape.
@@ -30,6 +32,8 @@ pub fn serves_of(id: &str) -> Serves {
     }
     if id.contains("rerank") {
         Serves::Rerank
+    } else if id.contains("ocr") {
+        Serves::Ocr
     } else if id.contains("embed") || id.starts_with("bge-") || id.starts_with("voyage-") {
         Serves::Embedding
     } else if id.contains("whisper") || id.contains("transcribe") {
@@ -52,6 +56,7 @@ mod tests {
         assert_eq!(serves_of("bge-m3"), Serves::Embedding);
         assert_eq!(serves_of("bge-reranker-v2-m3"), Serves::Rerank);
         assert_eq!(serves_of("cohere/rerank-3-lite"), Serves::Rerank);
+        assert_eq!(serves_of("ocr-model"), Serves::Ocr);
         assert_eq!(serves_of("whisper-1"), Serves::Transcription);
         assert_eq!(serves_of("gpt-4o-mini-tts"), Serves::Speech);
         assert_eq!(serves_of("tts-1"), Serves::Speech);

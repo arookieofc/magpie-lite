@@ -196,6 +196,9 @@ enum ProviderCommand {
         /// pickers.
         #[arg(long, num_args = 1..)]
         rerankers: Vec<String>,
+        /// OCR model ids served at `/v1/ocr`, kept out of chat pickers.
+        #[arg(long, num_args = 1..)]
+        ocrs: Vec<String>,
         /// Known context window in tokens, as model=window; repeat for each
         /// model. A group member whose window cannot hold a request is not
         /// asked it.
@@ -341,6 +344,7 @@ async fn main() -> Result<()> {
                 models,
                 embeddings,
                 rerankers,
+                ocrs,
                 contexts,
                 outputs,
                 free_models,
@@ -372,6 +376,7 @@ async fn main() -> Result<()> {
                     models,
                     embeddings,
                     rerankers,
+                    ocrs,
                     contexts: contexts.into_iter().collect(),
                     outputs: outputs.into_iter().collect(),
                     free_models,

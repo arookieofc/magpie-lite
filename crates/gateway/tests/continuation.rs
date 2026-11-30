@@ -191,6 +191,7 @@ fn provider(protocol: Protocol, url: String, model: &str) -> ProviderConfig {
         models: vec![model.into()],
         embeddings: Vec::new(),
         rerankers: Vec::new(),
+        ocrs: Vec::new(),
         contexts: BTreeMap::new(),
         outputs: Default::default(),
         free_models: Default::default(),

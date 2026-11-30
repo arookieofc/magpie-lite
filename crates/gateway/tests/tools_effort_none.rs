@@ -119,6 +119,7 @@ fn provider(id: &str, name: &str, base: &str) -> ProviderConfig {
         models: vec!["gpt-6.1-sol".into()],
         embeddings: Vec::new(),
         rerankers: Vec::new(),
+        ocrs: Vec::new(),
         contexts: Default::default(),
         outputs: Default::default(),
         free_models: Default::default(),

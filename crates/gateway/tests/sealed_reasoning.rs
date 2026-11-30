@@ -194,6 +194,7 @@ async fn fixture(protocol: Protocol, fail: bool) -> Fixture {
         models: vec!["native-model".into()],
         embeddings: Vec::new(),
         rerankers: Vec::new(),
+        ocrs: Vec::new(),
         contexts: Default::default(),
         outputs: Default::default(),
         free_models: Default::default(),

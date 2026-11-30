@@ -244,6 +244,7 @@ async fn fixture() -> Fixture {
             models: vec!["mock-model".into()],
             embeddings: Vec::new(),
             rerankers: Vec::new(),
+            ocrs: Vec::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
