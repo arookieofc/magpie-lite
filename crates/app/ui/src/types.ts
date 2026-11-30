@@ -158,6 +158,7 @@ export interface ProviderConfig {
   models: string[];
   embeddings?: string[];
   rerankers?: string[];
+  ocrs?: string[];
   contexts?: Record<string, number>;
   outputs?: Record<string, number>;
   free_models?: string[];

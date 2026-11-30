@@ -2596,17 +2596,17 @@ impl Config {
         self.provider.first().map(|p| (p, model.to_owned()))
     }
 
-    /// Resolve a retrieval model reference for `/v1/embeddings` or
-    /// `/v1/rerank`. Unlike a chat ask, a bare id only names a listed
-    /// model — embeddings or rerankers per `kind` — and never falls back
-    /// to the default provider: there is nothing to translate the call
+    /// Resolve a retrieval model reference for `/v1/embeddings`,
+    /// `/v1/rerank` or `/v1/ocr`. Unlike a chat ask, a bare id only names a
+    /// listed model — embeddings, rerankers or ocrs per `kind` — and never
+    /// falls back to the default provider: there is nothing to translate the call
     /// into when no provider claims it (the reference's
     /// `resolveRetrievalModel`). `group/<id>` tries the group's routes in
     /// order; `provider/model` names the provider's model as written.
     ///
-    /// `kind` is [`crate::serves::Serves::Embedding`] or
-    /// [`crate::serves::Serves::Rerank`]; any other variant never matches a
-    /// bare id.
+    /// `kind` is [`crate::serves::Serves::Embedding`],
+    /// [`crate::serves::Serves::Rerank`] or [`crate::serves::Serves::Ocr`];
+    /// any other variant never matches a bare id.
     pub fn resolve_retrieval(
         &self,
         model: &str,

@@ -63,7 +63,8 @@ function routingSummary(p: Provider, t: TFunc): string {
 function modelsLabel(p: Provider, t: TFunc): string {
   const n = (p.models ?? []).length;
   const base = n === 1 ? t("prov.oneModel") : n > 1 ? t("prov.nModels", { n }) : t("prov.noModels");
-  const extra = (p.embeddings ?? []).length + (p.rerankers ?? []).length;
+  const extra =
+    (p.embeddings ?? []).length + (p.rerankers ?? []).length + (p.ocrs ?? []).length;
   return extra > 0 ? `${base} · ${t("prov.nRetrieval", { n: extra })}` : base;
 }
 
@@ -120,6 +121,7 @@ interface Draft {
   models: string;
   embeddings: string;
   rerankers: string;
+  ocrs: string;
   contexts: string;
   outputs: string;
   freeModels: string;
@@ -147,7 +149,7 @@ function blankDraft(isFirst: boolean): Draft {
     id: "", name: "", protocol: "chat",
     capChat: true, capResponses: false, capAnthropic: false, capGemini: false,
     capStreaming: "", capTools: "", capVision: "",
-    baseUrl: "", models: "", embeddings: "", rerankers: "", contexts: "", outputs: "", freeModels: "", fallback: "",
+    baseUrl: "", models: "", embeddings: "", rerankers: "", ocrs: "", contexts: "", outputs: "", freeModels: "", fallback: "",
     routing: "rotate", affinity: "auto", weights: "", keyLimits: "",
     cooldown: "", maxConcurrency: "", maxRpm: "", queueLimit: "", queueWait: "",
     pinUpstream: false, makeDefault: isFirst, keyMode: "replace", keys: "", testModel: "", icon: "",
@@ -171,6 +173,7 @@ function draftFrom(p: Provider, isDefault: boolean): Draft {
     models: (p.models ?? []).join("\n"),
     embeddings: (p.embeddings ?? []).join("\n"),
     rerankers: (p.rerankers ?? []).join("\n"),
+    ocrs: (p.ocrs ?? []).join("\n"),
     contexts: Object.entries(p.contexts ?? {}).map(([m, w]) => `${m}=${w}`).join("\n"),
     outputs: Object.entries(p.outputs ?? {}).map(([m, l]) => `${m}=${l}`).join("\n"),
     freeModels: (p.free_models ?? []).join("\n"),
@@ -540,6 +543,7 @@ export default function ProviderConfig({ config, presets: propPresets, busy, set
       models: lines(draft.models),
       embeddings: lines(draft.embeddings),
       rerankers: lines(draft.rerankers),
+      ocrs: lines(draft.ocrs),
       contexts: contexts.map,
       outputs: outputs.map,
       free_models: lines(draft.freeModels),
@@ -642,12 +646,14 @@ export default function ProviderConfig({ config, presets: propPresets, busy, set
         setDraft((d) => {
           const patch: Partial<Draft> = {};
           for (const id of found) {
-            const bucket = servesOf(id) === "embedding" ? "embeddings"
-              : servesOf(id) === "rerank" ? "rerankers" : "models";
+            const kind = servesOf(id);
+            const bucket = kind === "embedding" ? "embeddings"
+              : kind === "rerank" ? "rerankers"
+              : kind === "ocr" ? "ocrs" : "models";
             const current = lines(d[bucket]);
             if (!current.includes(id)) patch[bucket] = [...current, id].join("\n");
           }
-          for (const bucket of ["models", "embeddings", "rerankers"] as const) {
+          for (const bucket of ["models", "embeddings", "rerankers", "ocrs"] as const) {
             if (patch[bucket] === undefined) patch[bucket] = lines(d[bucket]).join("\n");
           }
           return { ...d, ...patch };
@@ -825,6 +831,7 @@ export default function ProviderConfig({ config, presets: propPresets, busy, set
         models: draft.models,
         embeddings: draft.embeddings,
         rerankers: draft.rerankers,
+        ocrs: draft.ocrs,
         testModel: draft.testModel,
         icon: draft.icon,
       }}
@@ -1272,6 +1279,10 @@ export default function ProviderConfig({ config, presets: propPresets, busy, set
               <Field label={t("prov.fRerankers")} htmlFor="provider-rerankers" help={t("prov.fRerankersHelp")}>
                 <Textarea mono id="provider-rerankers" rows={2} placeholder={"bge-reranker-v2-m3\nrerank-3-lite"}
                   value={draft.rerankers} onChange={(e) => set({ rerankers: e.target.value })} />
+              </Field>
+              <Field label={t("prov.fOcrs")} htmlFor="provider-ocrs" help={t("prov.fOcrsHelp")}>
+                <Textarea mono id="provider-ocrs" rows={2} placeholder={"paddle-ocr-v4\nocr-3"}
+                  value={draft.ocrs} onChange={(e) => set({ ocrs: e.target.value })} />
               </Field>
             </div>
             <div className="form-grid">

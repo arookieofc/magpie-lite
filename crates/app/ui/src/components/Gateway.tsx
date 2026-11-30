@@ -5,7 +5,15 @@ import { Badge, Card, Empty, Segmented } from "./ui";
 import Select from "./Select";
 import { useT, type DictKey } from "../i18n";
 
-type ApiKind = "openai" | "responses" | "anthropic" | "gemini" | "ollama" | "embeddings" | "rerank";
+type ApiKind =
+  | "openai"
+  | "responses"
+  | "anthropic"
+  | "gemini"
+  | "ollama"
+  | "embeddings"
+  | "rerank"
+  | "ocr";
 type Snippet = "powershell" | "curl" | "python" | "node";
 
 interface ApiSpec {
@@ -66,6 +74,13 @@ const APIS: Record<ApiKind, ApiSpec> = {
     envBase: "",
     envKey: "OPENAI_API_KEY",
   },
+  ocr: {
+    label: "OCR",
+    path: "/v1",
+    blurb: "gw.apiOcr",
+    envBase: "",
+    envKey: "OPENAI_API_KEY",
+  },
 };
 
 function snippet(
@@ -92,10 +107,10 @@ gemini`;
         return `$env:OLLAMA_HOST = "${url}"
 ollama run ${model}`;
       }
-      if (api === "embeddings" || api === "rerank") {
+      if (api === "embeddings" || api === "rerank" || api === "ocr") {
         return `$env:OPENAI_BASE_URL = "${url}"
 $env:OPENAI_API_KEY = "${token}"
-# ${api === "embeddings" ? "POST /v1/embeddings" : "POST /v1/rerank"} — see curl/Python/Node tabs`;
+# ${api === "embeddings" ? "POST /v1/embeddings" : api === "rerank" ? "POST /v1/rerank" : "POST /v1/ocr"} — see curl/Python/Node tabs`;
       }
       return `$env:OPENAI_BASE_URL = "${url}"
 $env:OPENAI_API_KEY = "${token}"`;
@@ -133,6 +148,12 @@ $env:OPENAI_API_KEY = "${token}"`;
   -H "Authorization: Bearer ${token}" \\
   -H "content-type: application/json" \\
   -d '{"model":"${model}","query":"hi","documents":["doc one","doc two"]}'`;
+      }
+      if (api === "ocr") {
+        return `curl ${url}/ocr \\
+  -H "Authorization: Bearer ${token}" \\
+  -H "content-type: application/json" \\
+  -d '{"model":"${model}","image":"<url-or-data-url>"}'`;
       }
       return `curl ${url}/chat/completions \\
   -H "Authorization: Bearer ${token}" \\
@@ -172,6 +193,12 @@ requests.post("${url}/rerank",
     headers={"Authorization": "Bearer ${token}"},
     json={"model": "${model}", "query": "hi",
           "documents": ["doc one", "doc two"]})`;
+      }
+      if (api === "ocr") {
+        return `import requests
+requests.post("${url}/ocr",
+    headers={"Authorization": "Bearer ${token}"},
+    json={"model": "${model}", "image": "<url-or-data-url>"})`;
       }
       return `from openai import OpenAI
 client = OpenAI(base_url="${url}", api_key="${token}")
@@ -216,6 +243,19 @@ await client.embeddings.create({ model: "${model}", input: "hi" });`;
   body: JSON.stringify({
     model: "${model}", query: "hi",
     documents: ["doc one", "doc two"],
+  }),
+});`;
+      }
+      if (api === "ocr") {
+        return `await fetch("${url}/ocr", {
+  method: "POST",
+  headers: {
+    "Authorization": "Bearer ${token}",
+    "Content-Type": "application/json",
+  },
+  body: JSON.stringify({
+    model: "${model}",
+    image: "<url-or-data-url>",
   }),
 });`;
       }
@@ -283,6 +323,11 @@ export default function Gateway({
     if (api === "rerank") {
       return (config?.providers ?? []).flatMap((p) =>
         (p.rerankers ?? []).map((m) => `${p.id}/${m}`),
+      );
+    }
+    if (api === "ocr") {
+      return (config?.providers ?? []).flatMap((p) =>
+        (p.ocrs ?? []).map((m) => `${p.id}/${m}`),
       );
     }
     return modelIds;
@@ -407,7 +452,7 @@ export default function Gateway({
                 />
               </div>
               <p className="gw-hint">
-                {api === "embeddings" || api === "rerank"
+                {api === "embeddings" || api === "rerank" || api === "ocr"
                   ? t(apiModels.length ? "gw.modelHintRetrieval" : "gw.modelHintRetrievalEmpty")
                   : t("gw.modelHint")}
               </p>
