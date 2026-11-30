@@ -5,8 +5,8 @@
 //! without it. Process-local by design; the reference's is too.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Default)]
 struct UnfitFields(HashSet<String>);

@@ -1627,8 +1627,7 @@ impl PricingConfig {
                 let Some((id_provider, id_model)) = id.split_once('/') else {
                     return false;
                 };
-                id_provider.eq_ignore_ascii_case(provider)
-                    && id_model.eq_ignore_ascii_case(model)
+                id_provider.eq_ignore_ascii_case(provider) && id_model.eq_ignore_ascii_case(model)
             })
             .map(|(_, price)| price)
     }
@@ -4813,16 +4812,26 @@ mod loop_guard_config_tests {
             Some(1.0)
         );
         assert_eq!(
-            config
-                .pricing
-                .sell_cost("mock", "requested", "other", (1_000_000, 0, 0, 0), None, Some(0.5),),
+            config.pricing.sell_cost(
+                "mock",
+                "requested",
+                "other",
+                (1_000_000, 0, 0, 0),
+                None,
+                Some(0.5),
+            ),
             Some(0.5)
         );
         // A bare model entry is not a provider/model price.
         assert_eq!(
-            config
-                .pricing
-                .sell_cost("other", "requested", "model", (1_000_000, 0, 0, 0), None, Some(0.5),),
+            config.pricing.sell_cost(
+                "other",
+                "requested",
+                "model",
+                (1_000_000, 0, 0, 0),
+                None,
+                Some(0.5),
+            ),
             Some(0.5)
         );
     }

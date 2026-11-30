@@ -139,23 +139,23 @@ pub fn conversation_id_from_value(
         }
     }
     let mut gemini = false;
-    let items: &[serde_json::Value] =
-        if let Some(arr) = value.get("messages").and_then(serde_json::Value::as_array)
-            && !arr.is_empty()
-        {
-            arr.as_slice()
-        } else if let Some(arr) = value.get("contents").and_then(serde_json::Value::as_array)
-            && !arr.is_empty()
-        {
-            gemini = true;
-            arr.as_slice()
-        } else if let Some(arr) = value.get("input").and_then(serde_json::Value::as_array)
-            && !arr.is_empty()
-        {
-            arr.as_slice()
-        } else {
-            &[]
-        };
+    let items: &[serde_json::Value] = if let Some(arr) =
+        value.get("messages").and_then(serde_json::Value::as_array)
+        && !arr.is_empty()
+    {
+        arr.as_slice()
+    } else if let Some(arr) = value.get("contents").and_then(serde_json::Value::as_array)
+        && !arr.is_empty()
+    {
+        gemini = true;
+        arr.as_slice()
+    } else if let Some(arr) = value.get("input").and_then(serde_json::Value::as_array)
+        && !arr.is_empty()
+    {
+        arr.as_slice()
+    } else {
+        &[]
+    };
     let chosen = items
         .iter()
         .find(|item| {
@@ -281,8 +281,7 @@ impl Sink {
             }
             Sink::Db(store) => {
                 let (version, body) = store.get_affinity_snapshot().ok()??;
-                let saved =
-                    serde_json::from_value::<HashMap<String, SavedStick>>(body).ok()?;
+                let saved = serde_json::from_value::<HashMap<String, SavedStick>>(body).ok()?;
                 Some((version as u64, saved))
             }
         }

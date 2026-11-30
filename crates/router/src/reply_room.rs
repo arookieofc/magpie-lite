@@ -48,14 +48,12 @@ pub fn reply_left(message: &str) -> Option<u64> {
         // OpenRouter counts the reply in the window and splits the
         // prompt by kind: every "N of <kind> input" sums to the prompt.
         let window = captured(parts.get(1));
-        let prompt = parts
-            .get(2)
-            .map(|inside| {
-                router_input()
-                    .captures_iter(inside.as_str())
-                    .filter_map(|m| captured(m.get(1)))
-                    .sum()
-            });
+        let prompt = parts.get(2).map(|inside| {
+            router_input()
+                .captures_iter(inside.as_str())
+                .filter_map(|m| captured(m.get(1)))
+                .sum()
+        });
         (window, prompt)
     } else {
         let parts = input_plus_reply().captures(message)?;

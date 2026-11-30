@@ -206,8 +206,7 @@ impl PrefixCache {
                 self.entries.retain(|_, seen| *seen >= cutoff);
             }
         }
-        (matched_tokens >= PREFIX_CACHE_MIN_TOKENS)
-            .then_some((matched_tokens, fp.est_input_tokens))
+        (matched_tokens >= PREFIX_CACHE_MIN_TOKENS).then_some((matched_tokens, fp.est_input_tokens))
     }
 }
 
@@ -1421,27 +1420,25 @@ impl RequestTracker {
         }
         self.record.usage = UsageSnapshot::from(&total);
         let upstream_cost = if !self.base_url.is_empty() {
-            magpie_router::prices::price_of(&self.base_url, &self.record.upstream_model).map(
-                |p| {
-                    if let Some(raw_in) = estimated_cache_raw_input
-                        && p.cache_read == 0.0
-                    {
-                        p.cost(
-                            raw_in,
-                            total.output.unwrap_or(0),
-                            0,
-                            total.cache_write.unwrap_or(0),
-                        )
-                    } else {
-                        p.cost(
-                            total.input.unwrap_or(0),
-                            total.output.unwrap_or(0),
-                            total.cache_read.unwrap_or(0),
-                            total.cache_write.unwrap_or(0),
-                        )
-                    }
-                },
-            )
+            magpie_router::prices::price_of(&self.base_url, &self.record.upstream_model).map(|p| {
+                if let Some(raw_in) = estimated_cache_raw_input
+                    && p.cache_read == 0.0
+                {
+                    p.cost(
+                        raw_in,
+                        total.output.unwrap_or(0),
+                        0,
+                        total.cache_write.unwrap_or(0),
+                    )
+                } else {
+                    p.cost(
+                        total.input.unwrap_or(0),
+                        total.output.unwrap_or(0),
+                        total.cache_read.unwrap_or(0),
+                        total.cache_write.unwrap_or(0),
+                    )
+                }
+            })
         } else {
             None
         };
@@ -2129,14 +2126,7 @@ mod tests {
             }],
             ..CompletionRequest::default()
         };
-        let mut t1 = RequestTracker::new(
-            log.clone(),
-            "chat",
-            &req1,
-            "qwen",
-            "Qwen3.8-27B",
-            0,
-        );
+        let mut t1 = RequestTracker::new(log.clone(), "chat", &req1, "qwen", "Qwen3.8-27B", 0);
         t1.set_prompt_fingerprint(PromptFingerprint::from_request(&req1));
         t1.finish(
             "ok",
@@ -2155,14 +2145,7 @@ mod tests {
             role: Role::User,
             parts: vec![Part::text("Turn two question")],
         });
-        let mut t2 = RequestTracker::new(
-            log.clone(),
-            "chat",
-            &req1,
-            "qwen",
-            "Qwen3.8-27B",
-            0,
-        );
+        let mut t2 = RequestTracker::new(log.clone(), "chat", &req1, "qwen", "Qwen3.8-27B", 0);
         t2.set_prompt_fingerprint(PromptFingerprint::from_request(&req1));
         t2.finish(
             "ok",
@@ -2173,14 +2156,7 @@ mod tests {
             },
         );
 
-        let mut t3 = RequestTracker::new(
-            log.clone(),
-            "chat",
-            &req1,
-            "qwen",
-            "Qwen3.8-27B",
-            0,
-        );
+        let mut t3 = RequestTracker::new(log.clone(), "chat", &req1, "qwen", "Qwen3.8-27B", 0);
         t3.set_prompt_fingerprint(PromptFingerprint::from_request(&req1));
         t3.finish(
             "ok",
@@ -2194,7 +2170,10 @@ mod tests {
 
         let snap = log.lock().unwrap().snapshot();
         assert_eq!(snap.recent_requests[0].usage.cache_read, None);
-        let r2_cache = snap.recent_requests[1].usage.cache_read.expect("turn 2 estimated cache");
+        let r2_cache = snap.recent_requests[1]
+            .usage
+            .cache_read
+            .expect("turn 2 estimated cache");
         assert!(r2_cache > 0);
         assert_eq!(snap.recent_requests[1].usage.input.unwrap() + r2_cache, 420);
         assert_eq!(snap.recent_requests[2].usage.cache_read, Some(77));
@@ -2213,14 +2192,7 @@ mod tests {
             }],
             ..CompletionRequest::default()
         };
-        let mut t = RequestTracker::new(
-            log.clone(),
-            "chat",
-            &req,
-            "qwen",
-            "Qwen3.8-27B",
-            0,
-        );
+        let mut t = RequestTracker::new(log.clone(), "chat", &req, "qwen", "Qwen3.8-27B", 0);
         t.set_prompt_fingerprint(PromptFingerprint::from_request(&req));
         t.first_bytes();
         std::thread::sleep(Duration::from_millis(120));

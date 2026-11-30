@@ -2,8 +2,8 @@
 
 use std::time::{Duration, SystemTime};
 
-use httpdate::HttpDate;
 use http::HeaderMap;
+use httpdate::HttpDate;
 use serde_json::Value;
 
 /// Common headers that name how long until a quota or rate limit resets.

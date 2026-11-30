@@ -329,17 +329,16 @@ mod tests {
     #[test]
     fn cline_headers_carry_the_desktop_version() {
         let headers = cline_headers("https://api.cline.bot/api/v1").expect("cline headers");
-        let get = |name: &str| headers.iter().find(|(n, _)| *n == name).map(|(_, v)| v.as_str());
-        assert_eq!(
-            get("HTTP-Referer").expect("referer"),
-            "https://cline.bot"
-        );
+        let get = |name: &str| {
+            headers
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("HTTP-Referer").expect("referer"), "https://cline.bot");
         assert_eq!(get("X-Title").expect("title"), "Cline");
         assert_eq!(get("X-IS-MULTIROOT").expect("multiroot"), "false");
-        assert_eq!(
-            get("X-CLIENT-TYPE").expect("client type"),
-            "cline-desktop"
-        );
+        assert_eq!(get("X-CLIENT-TYPE").expect("client type"), "cline-desktop");
         assert_eq!(
             get("X-CLIENT-VERSION").expect("client version"),
             CLINE_VERSION

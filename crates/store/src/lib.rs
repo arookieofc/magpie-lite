@@ -117,8 +117,8 @@ impl Store {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("could not create {}", parent.display()))?;
         }
-        let conn = Connection::open(path)
-            .with_context(|| format!("could not open {}", path.display()))?;
+        let conn =
+            Connection::open(path).with_context(|| format!("could not open {}", path.display()))?;
         conn.busy_timeout(Duration::from_secs(5))?;
         restrict_secret_file(path)?;
         // WAL keeps readers (the console's /stats poll) from blocking on
@@ -162,7 +162,10 @@ impl Store {
         body: &serde_json::Value,
     ) -> anyhow::Result<()> {
         let body = serde_json::to_string(body)?;
-        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
         let mut stmt = conn.prepare_cached(
             "INSERT INTO requests(started_ms, provider, status, input_tokens, output_tokens, body)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -183,7 +186,10 @@ impl Store {
         if rows.is_empty() {
             return Ok(());
         }
-        let mut conn = self.conn.lock().map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
         let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached(
@@ -209,9 +215,11 @@ impl Store {
     /// so one bad write cannot break startup — same tolerance as the
     /// JSONL history file.
     pub fn load_recent(&self, limit: usize) -> anyhow::Result<Vec<serde_json::Value>> {
-        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
-        let mut stmt =
-            conn.prepare("SELECT body FROM requests ORDER BY id DESC LIMIT ?1")?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
+        let mut stmt = conn.prepare("SELECT body FROM requests ORDER BY id DESC LIMIT ?1")?;
         let rows = stmt.query_map(params![limit as i64], |row| row.get::<_, String>(0))?;
         let mut out = Vec::new();
         for body in rows {
@@ -228,7 +236,10 @@ impl Store {
     /// Drop everything but the newest `keep` rows, returning how many
     /// were removed.
     pub fn prune(&self, keep: u64) -> anyhow::Result<usize> {
-        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
         let removed = conn.execute(
             "DELETE FROM requests WHERE id NOT IN (SELECT id FROM requests ORDER BY id DESC LIMIT ?1)",
             params![keep as i64],
@@ -239,7 +250,10 @@ impl Store {
     /// Read a small piece of process state (affinity entries and similar
     /// move here next).
     pub fn kv_get(&self, key: &str) -> anyhow::Result<Option<String>> {
-        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
         let mut stmt = conn.prepare("SELECT v FROM kv WHERE k = ?1")?;
         let mut rows = stmt.query(params![key])?;
         match rows.next()? {
@@ -250,7 +264,10 @@ impl Store {
 
     /// Write a small piece of process state.
     pub fn kv_set(&self, key: &str, value: &str) -> anyhow::Result<()> {
-        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
         conn.execute(
             "INSERT INTO kv(k, v) VALUES (?1, ?2)
              ON CONFLICT(k) DO UPDATE SET v = excluded.v",
@@ -263,7 +280,10 @@ impl Store {
     /// sticks as JSON. Absent or damaged means no snapshot — the caller
     /// carries on with memory only, like a missing `affinity.json`.
     pub fn get_affinity_snapshot(&self) -> anyhow::Result<Option<(i64, serde_json::Value)>> {
-        let (updated, body) = match (self.kv_get("affinity_updated_ms")?, self.kv_get("affinity")?) {
+        let (updated, body) = match (
+            self.kv_get("affinity_updated_ms")?,
+            self.kv_get("affinity")?,
+        ) {
             (Some(updated), Some(body)) => (updated, body),
             _ => return Ok(None),
         };
@@ -285,7 +305,10 @@ impl Store {
         body: &serde_json::Value,
     ) -> anyhow::Result<()> {
         let body = serde_json::to_string(body)?;
-        let mut conn = self.conn.lock().map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
         let tx = conn.transaction()?;
         tx.execute(
             "INSERT INTO kv(k, v) VALUES ('affinity', ?1)

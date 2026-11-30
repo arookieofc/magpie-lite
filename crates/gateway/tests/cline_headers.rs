@@ -201,11 +201,7 @@ async fn cline_headers_satisfy_a_fake_cline_api() {
     for (name, value) in cline::cline_headers("https://api.cline.bot/api/v1").expect("headers") {
         headed_req = headed_req.header(name, value);
     }
-    let headed = headed_req
-    .json(&body)
-    .send()
-    .await
-    .expect("send");
+    let headed = headed_req.json(&body).send().await.expect("send");
     assert!(headed.status().is_success(), "{}", headed.status());
     let wire = headed.text().await.expect("body");
     assert!(wire.contains("Hello!"), "streams the answer, {wire}");

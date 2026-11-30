@@ -56,7 +56,10 @@ fn fell_back(why: &str) -> Response {
 }
 
 fn bad(message: &str) -> Response {
-    (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": { "message": message } })))
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({ "error": { "message": message } })),
+    )
         .into_response()
 }
 
@@ -72,10 +75,7 @@ pub fn sniff_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 6 && (bytes[..6] == *b"GIF87a" || bytes[..6] == *b"GIF89a") {
         return Some("image/gif");
     }
-    if bytes.len() >= 12
-        && bytes[..4] == *b"RIFF"
-        && bytes[8..12] == *b"WEBP"
-    {
+    if bytes.len() >= 12 && bytes[..4] == *b"RIFF" && bytes[8..12] == *b"WEBP" {
         return Some("image/webp");
     }
     if bytes.len() >= 4 && bytes[..4] == [0x00, 0x00, 0x01, 0x00] {
@@ -90,7 +90,10 @@ pub fn sniff_mime(bytes: &[u8]) -> Option<&'static str> {
 }
 
 pub fn data_url(mime: &str, bytes: &[u8]) -> String {
-    format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
+    format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )
 }
 
 fn validated(bytes: Vec<u8>) -> Result<String, &'static str> {
@@ -109,7 +112,10 @@ fn validated(bytes: Vec<u8>) -> Result<String, &'static str> {
 /// `true` for loopback hosts, where plain `http:` icon fetches are safe
 /// (Ollama, LM Studio and friends serve no TLS).
 pub fn is_loopback(host: &str) -> bool {
-    let host = host.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')).unwrap_or(host);
+    let host = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
     host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
 }
 
@@ -148,7 +154,11 @@ async fn get_bytes(http: &reqwest::Client, url: &reqwest::Url) -> Result<Vec<u8>
     }
     let mut bytes = Vec::new();
     let mut body = response;
-    while let Some(chunk) = body.chunk().await.map_err(|_| "that address could not be reached")? {
+    while let Some(chunk) = body
+        .chunk()
+        .await
+        .map_err(|_| "that address could not be reached")?
+    {
         if bytes.len() + chunk.len() > MAX_ICON_BYTES {
             return Err("the picture is larger than 200 KiB");
         }
@@ -342,7 +352,10 @@ mod tests {
             sniff_mime(b"<?xml version=\"1.0\"?><svg xmlns=\"x\"></svg>"),
             Some("image/svg+xml")
         );
-        assert_eq!(sniff_mime(b"<svg xmlns=\"x\"></svg>"), Some("image/svg+xml"));
+        assert_eq!(
+            sniff_mime(b"<svg xmlns=\"x\"></svg>"),
+            Some("image/svg+xml")
+        );
         assert_eq!(sniff_mime(b"hello"), None);
     }
 
@@ -360,7 +373,10 @@ mod tests {
 
     #[test]
     fn favicon_tries_conventional_files_then_the_page_link() {
-        let candidates = favicon_candidates("https://api.example.com", Some("https://cdn.example.com/mark.png"));
+        let candidates = favicon_candidates(
+            "https://api.example.com",
+            Some("https://cdn.example.com/mark.png"),
+        );
         assert_eq!(
             candidates,
             vec![
@@ -434,7 +450,8 @@ mod tests {
                 let (status, body) = match path.as_str() {
                     "/" => (
                         "200 OK",
-                        b"<html><head><link rel=\"icon\" href=\"/mark.png\"></head></html>".to_vec(),
+                        b"<html><head><link rel=\"icon\" href=\"/mark.png\"></head></html>"
+                            .to_vec(),
                     ),
                     "/mark.png" => ("200 OK", mark.clone()),
                     _ => ("404 Not Found", Vec::new()),
@@ -451,8 +468,7 @@ mod tests {
                 }
             }
         });
-        let payload =
-            Bytes::from(format!("{{\"url\":\"http://127.0.0.1:{port}/v1\"}}"));
+        let payload = Bytes::from(format!("{{\"url\":\"http://127.0.0.1:{port}/v1\"}}"));
         let body = axum::body::to_bytes(favicon(payload).await.into_body(), 1_000_000)
             .await
             .unwrap();

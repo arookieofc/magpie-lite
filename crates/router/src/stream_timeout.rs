@@ -103,10 +103,7 @@ impl GroupFirstToken {
         )
     }
 
-    pub async fn wait<T>(
-        &self,
-        future: impl Future<Output = T>,
-    ) -> Result<T, StreamTimeout> {
+    pub async fn wait<T>(&self, future: impl Future<Output = T>) -> Result<T, StreamTimeout> {
         let Some(deadline) = self.0 else {
             return Ok(future.await);
         };
@@ -173,17 +170,11 @@ impl StreamClock {
         }
     }
 
-    pub async fn headers<T>(
-        &self,
-        future: impl Future<Output = T>,
-    ) -> Result<T, StreamTimeout> {
+    pub async fn headers<T>(&self, future: impl Future<Output = T>) -> Result<T, StreamTimeout> {
         self.wait(future, None, None).await
     }
 
-    pub async fn chunk<T>(
-        &mut self,
-        future: impl Future<Output = T>,
-    ) -> Result<T, StreamTimeout> {
+    pub async fn chunk<T>(&mut self, future: impl Future<Output = T>) -> Result<T, StreamTimeout> {
         // Start a fresh idle interval only when actually waiting for transport.
         // Time spent yielding to a backpressured downstream does not count.
         let began = Instant::now();

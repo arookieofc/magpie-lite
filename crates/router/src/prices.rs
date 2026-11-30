@@ -113,7 +113,10 @@ fn openrouter_namespace(model_lower: &str) -> Option<&'static str> {
         Some("z-ai")
     } else if model_lower.starts_with("llama-") {
         Some("meta-llama")
-    } else if has_prefix(model_lower, &["mistral-", "mixtral-", "codestral-", "devstral-"]) {
+    } else if has_prefix(
+        model_lower,
+        &["mistral-", "mixtral-", "codestral-", "devstral-"],
+    ) {
         Some("mistralai")
     } else if model_lower.starts_with("minimax-") {
         Some("minimax")
@@ -202,15 +205,15 @@ mod tests {
     fn qwen3_models_fall_back_to_dashscope_and_openrouter() {
         let max_price = price_of("http://10.15.7.209:8008/v1", "qwen3.8-max")
             .expect("qwen3.8-max falls back to DashScope");
-        let official_max = price_of("https://dashscope.aliyuncs.com/v1", "qwen3.8-max")
-            .expect("dashscope rate");
+        let official_max =
+            price_of("https://dashscope.aliyuncs.com/v1", "qwen3.8-max").expect("dashscope rate");
         assert!((max_price.input - official_max.input).abs() < 1e-12);
         assert!((max_price.output - official_max.output).abs() < 1e-12);
 
         let open_27b = price_of("http://10.15.7.209:8008/v1", "Qwen3.8-27B")
             .expect("Qwen3.8-27B falls back to OpenRouter");
-        let or_27b = price_of("https://openrouter.ai/api/v1", "qwen/qwen3.8-27b")
-            .expect("openrouter rate");
+        let or_27b =
+            price_of("https://openrouter.ai/api/v1", "qwen/qwen3.8-27b").expect("openrouter rate");
         assert!(open_27b.input > 0.0 && open_27b.output > 0.0);
         assert!((open_27b.input - or_27b.input).abs() < 1e-12);
         assert!((open_27b.output - or_27b.output).abs() < 1e-12);

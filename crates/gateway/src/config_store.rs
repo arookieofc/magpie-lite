@@ -225,23 +225,14 @@ impl ConfigStore {
 
     /// Cheap O(1) snapshot handle for request paths without deep-cloning Config.
     pub fn load(&self) -> Arc<Config> {
-        Arc::clone(
-            &self
-                .0
-                .current
-                .read()
-                .unwrap_or_else(|p| p.into_inner()),
-        )
+        Arc::clone(&self.0.current.read().unwrap_or_else(|p| p.into_inner()))
     }
 
     /// Constant-time token comparison without cloning Config or its token string.
     pub fn check_token(&self, supplied: &str) -> bool {
         use subtle::ConstantTimeEq;
         let guard = self.0.current.read().unwrap_or_else(|p| p.into_inner());
-        supplied
-            .as_bytes()
-            .ct_eq(guard.token.as_bytes())
-            .into()
+        supplied.as_bytes().ct_eq(guard.token.as_bytes()).into()
     }
 
     /// Requests own a snapshot and never hold locks during upstream I/O.
