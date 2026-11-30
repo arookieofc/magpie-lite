@@ -822,7 +822,7 @@ async fn update_pricing(
         Err(_) => {
             return group_error(
                 StatusCode::BAD_REQUEST,
-                "expected JSON with a `markup` number and a `models` object",
+                "expected JSON with a `models` object keyed by provider/model",
             );
         }
     };

@@ -45,13 +45,11 @@ interface Props {
 
 export default function PricingSettings({ config, busy, setBusy, onChanged }: Props) {
   const t = useT();
-  const [markup, setMarkup] = useState("1");
   const [rows, setRows] = useState<PriceRow[]>([]);
   const [message, setMessage] = useState("");
   const revision = config?.revision ?? -1;
 
   useEffect(() => {
-    setMarkup(String(config?.pricing?.markup ?? 1));
     setRows(Object.entries(config?.pricing?.models ?? {}).map(([key, price]) => rowOf(key, price)));
     setMessage("");
   }, [revision]);
@@ -62,11 +60,6 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
 
   async function save() {
     if (busy) return;
-    const rate = Number(markup);
-    if (!Number.isFinite(rate) || rate < 0) {
-      setMessage(t("pricing.badMarkup"));
-      return;
-    }
     const models: Record<string, ModelPrice> = {};
     for (const row of rows) {
       const key = row.key.trim();
@@ -90,7 +83,7 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
     setBusy(true);
     setMessage(t("pricing.saving"));
     try {
-      await api.put("/config/pricing", { markup: rate, models });
+      await api.put("/config/pricing", { models });
       setMessage(t("pricing.saved"));
       onChanged();
     } catch (err) {
@@ -112,26 +105,6 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
         </button>
       }
     >
-      <div className="settings">
-        <div className="setting">
-          <div className="setting-text">
-            <label htmlFor="pricing-markup">{t("pricing.markup")}</label>
-            <p>{t("pricing.markupDesc")}</p>
-          </div>
-          <div className="setting-control">
-            <Input
-              id="pricing-markup"
-              type="number"
-              min="0"
-              step="0.01"
-              value={markup}
-              disabled={busy}
-              onChange={(e) => setMarkup(e.target.value)}
-            />
-          </div>
-        </div>
-      </div>
-
       <div className="pricing-models">
         <div className="pricing-models-head">
           <div>

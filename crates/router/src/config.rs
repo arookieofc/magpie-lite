@@ -1561,24 +1561,16 @@ fn is_false(value: &bool) -> bool {
     !value
 }
 
-fn default_pricing_markup() -> f64 {
-    1.0
-}
-
 /// Our sell prices, layered over the upstream list prices in [`crate::prices`].
 ///
-/// `markup` scales the upstream estimate; `models` names explicit sell
-/// prices in USD per million tokens and overrides the markup. The gateway
-/// records both layers: `cost` is what we bill, `upstream_cost` is the
-/// vendor's listed rate for the admin.
+/// `models` names the prices we charge, in USD per million tokens, keyed by
+/// `provider/model`. When no entry matches, the upstream list price is used
+/// as-is. The gateway records both layers: `cost` is what we bill,
+/// `upstream_cost` is the vendor's listed rate for the admin.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PricingConfig {
-    /// Multiplier over the upstream list cost when no explicit model price
-    /// matches. `1.0` sells at cost; `1.2` adds a 20% margin.
-    #[serde(default = "default_pricing_markup")]
-    pub markup: f64,
     /// Explicit sell prices by `provider/model`, USD per million tokens,
-    /// compared case-insensitively. An entry overrides `markup`.
+    /// compared case-insensitively. An entry overrides the upstream price.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, crate::prices::ModelPrice>,
 }
@@ -1586,7 +1578,6 @@ pub struct PricingConfig {
 impl Default for PricingConfig {
     fn default() -> Self {
         Self {
-            markup: default_pricing_markup(),
             models: BTreeMap::new(),
         }
     }
@@ -1595,13 +1586,10 @@ impl Default for PricingConfig {
 impl PricingConfig {
     /// Whether the layer changes nothing from the upstream list price.
     pub fn is_default(&self) -> bool {
-        self.markup == 1.0 && self.models.is_empty()
+        self.models.is_empty()
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
-        if !self.markup.is_finite() || self.markup < 0.0 {
-            anyhow::bail!("pricing markup must be a finite number at least 0");
-        }
         for (key, price) in &self.models {
             let Some((provider, model)) = key.split_once('/') else {
                 anyhow::bail!("pricing keys must be `provider/model`, got `{key}`");
@@ -1646,8 +1634,8 @@ impl PricingConfig {
     }
 
     /// What we bill for one call: an explicit `provider/model` price when
-    /// configured, otherwise the upstream estimate scaled by `markup`.
-    /// `None` when neither layer can price the call.
+    /// configured, otherwise the upstream list price as-is. `None` when
+    /// neither layer can price the call.
     pub fn sell_cost(
         &self,
         provider: &str,
@@ -1668,7 +1656,7 @@ impl PricingConfig {
             };
             return Some(price.cost(input, output, cache_read, cache_write));
         }
-        upstream_cost.map(|cost| (cost * self.markup).max(0.0))
+        upstream_cost.map(|cost| cost.max(0.0))
     }
 }
 
@@ -4809,11 +4797,10 @@ mod loop_guard_config_tests {
         let path = dir.path().join("config.toml");
         std::fs::write(
             &path,
-            "token = \"t\"\n[pricing]\nmarkup = 1.5\n[pricing.models.\"mock/model\"]\ninput = 1.0\noutput = 2.0\n",
+            "token = \"t\"\n[pricing.models.\"mock/model\"]\ninput = 1.0\noutput = 2.0\n",
         )
         .unwrap();
         let config = Config::load(&path).unwrap();
-        assert_eq!(config.pricing.markup, 1.5);
         assert_eq!(
             config.pricing.sell_cost(
                 "mock",
@@ -4829,14 +4816,14 @@ mod loop_guard_config_tests {
             config
                 .pricing
                 .sell_cost("mock", "requested", "other", (1_000_000, 0, 0, 0), None, Some(0.5),),
-            Some(0.75)
+            Some(0.5)
         );
         // A bare model entry is not a provider/model price.
         assert_eq!(
             config
                 .pricing
                 .sell_cost("other", "requested", "model", (1_000_000, 0, 0, 0), None, Some(0.5),),
-            Some(0.75)
+            Some(0.5)
         );
     }
 }

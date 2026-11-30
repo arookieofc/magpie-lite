@@ -2020,15 +2020,12 @@ mod tests {
     }
 
     #[test]
-    fn pricing_multiplier_scales_the_billed_cost_and_keeps_upstream() {
+    fn pricing_falls_back_to_upstream_when_no_explicit_price_matches() {
         let log = Arc::new(Mutex::new(RequestLog::default()));
         let mut t = tracker(log.clone());
         t.set_base_url("https://api.deepseek.com/v1");
         t.set_route("deepseek", "deepseek-v4-pro", 0);
-        t.set_pricing(&crate::config::PricingConfig {
-            markup: 2.0,
-            ..Default::default()
-        });
+        t.set_pricing(&crate::config::PricingConfig::default());
         t.observe_usage(&Usage {
             input: Some(1_000_000),
             output: Some(1_000_000),
@@ -2043,18 +2040,15 @@ mod tests {
         let billed = record.cost.expect("sell priced");
         // deepseek-v4-pro: $0.66 in, $1.98 out, $0.022 cache read / Mtok.
         assert!((upstream - (0.66 + 1.98 + 0.022)).abs() < 1e-6);
-        assert!((billed - upstream * 2.0).abs() < 1e-6);
+        assert!((billed - upstream).abs() < 1e-6);
     }
 
     #[test]
-    fn explicit_model_price_overrides_the_multiplier_without_upstream() {
+    fn explicit_provider_model_price_overrides_upstream() {
         let log = Arc::new(Mutex::new(RequestLog::default()));
         let mut t = tracker(log.clone());
         t.set_base_url("https://relay.example.com/v1");
-        let mut pricing = crate::config::PricingConfig {
-            markup: 9.0,
-            ..Default::default()
-        };
+        let mut pricing = crate::config::PricingConfig::default();
         pricing.models.insert(
             "mock/model".into(),
             magpie_router::prices::ModelPrice {
@@ -2076,7 +2070,7 @@ mod tests {
 
         let record = &log.lock().unwrap().snapshot().recent_requests[0];
         assert!(record.upstream_cost.is_none());
-        // 1 + 2 + 0.5 at the explicit sell price, not the 9x multiplier.
+        // 1 + 2 + 0.5 at the explicit provider/model sell price.
         assert!((record.cost.expect("priced") - 3.5).abs() < 1e-6);
     }
 

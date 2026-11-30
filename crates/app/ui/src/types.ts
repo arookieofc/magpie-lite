@@ -242,7 +242,6 @@ export interface ModelPrice {
 }
 
 export interface PricingConfig {
-  markup: number;
   models: Record<string, ModelPrice>;
 }
 
