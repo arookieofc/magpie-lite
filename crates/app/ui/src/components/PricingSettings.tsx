@@ -8,7 +8,7 @@ import { useT } from "../i18n";
 
 interface PriceRow {
   id: number;
-  model: string;
+  key: string;
   input: string;
   output: string;
   cacheRead: string;
@@ -17,10 +17,10 @@ interface PriceRow {
 
 let rowSeq = 0;
 
-function rowOf(model: string, price: ModelPrice): PriceRow {
+function rowOf(key: string, price: ModelPrice): PriceRow {
   return {
     id: ++rowSeq,
-    model,
+    key,
     input: String(price.input ?? 0),
     output: String(price.output ?? 0),
     cacheRead: String(price.cache_read ?? 0),
@@ -29,7 +29,7 @@ function rowOf(model: string, price: ModelPrice): PriceRow {
 }
 
 function blankRow(): PriceRow {
-  return { id: ++rowSeq, model: "", input: "0", output: "0", cacheRead: "0", cacheWrite: "0" };
+  return { id: ++rowSeq, key: "", input: "0", output: "0", cacheRead: "0", cacheWrite: "0" };
 }
 
 function priceValue(value: string): number {
@@ -52,7 +52,7 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
 
   useEffect(() => {
     setMarkup(String(config?.pricing?.markup ?? 1));
-    setRows(Object.entries(config?.pricing?.models ?? {}).map(([model, price]) => rowOf(model, price)));
+    setRows(Object.entries(config?.pricing?.models ?? {}).map(([key, price]) => rowOf(key, price)));
     setMessage("");
   }, [revision]);
 
@@ -69,14 +69,18 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
     }
     const models: Record<string, ModelPrice> = {};
     for (const row of rows) {
-      const model = row.model.trim();
-      if (!model) continue;
-      const values = [row.input, row.output, row.cacheRead, row.cacheWrite].map(priceValue);
-      if (values.some((value) => !Number.isFinite(value) || value < 0)) {
-        setMessage(t("pricing.badNumber", { model }));
+      const key = row.key.trim();
+      if (!key) continue;
+      if (!key.includes("/") || key.startsWith("/") || key.endsWith("/")) {
+        setMessage(t("pricing.badKey", { key }));
         return;
       }
-      models[model] = {
+      const values = [row.input, row.output, row.cacheRead, row.cacheWrite].map(priceValue);
+      if (values.some((value) => !Number.isFinite(value) || value < 0)) {
+        setMessage(t("pricing.badNumber", { key }));
+        return;
+      }
+      models[key] = {
         input: values[0],
         output: values[1],
         cache_read: values[2],
@@ -144,7 +148,7 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
         ) : (
           <div className="pricing-table">
             <div className="pricing-row pricing-row-head" aria-hidden="true">
-              <span>{t("pricing.model")}</span>
+              <span>{t("pricing.key")}</span>
               <span>{t("pricing.input")}</span>
               <span>{t("pricing.output")}</span>
               <span>{t("pricing.cacheRead")}</span>
@@ -156,12 +160,12 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
                 <Input
                   mono
                   size="sm"
-                  aria-label={t("pricing.model")}
-                  placeholder={t("pricing.modelPh")}
+                  aria-label={t("pricing.key")}
+                  placeholder={t("pricing.keyPh")}
                   spellCheck={false}
-                  value={row.model}
+                  value={row.key}
                   disabled={busy}
-                  onChange={(e) => patchRow(row.id, { model: e.target.value })}
+                  onChange={(e) => patchRow(row.id, { key: e.target.value })}
                 />
                 <Input
                   size="sm"

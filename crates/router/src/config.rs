@@ -1577,8 +1577,8 @@ pub struct PricingConfig {
     /// matches. `1.0` sells at cost; `1.2` adds a 20% margin.
     #[serde(default = "default_pricing_markup")]
     pub markup: f64,
-    /// Explicit sell prices by model id, USD per million tokens, compared
-    /// case-insensitively. An entry overrides `markup`.
+    /// Explicit sell prices by `provider/model`, USD per million tokens,
+    /// compared case-insensitively. An entry overrides `markup`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, crate::prices::ModelPrice>,
 }
@@ -1602,9 +1602,15 @@ impl PricingConfig {
         if !self.markup.is_finite() || self.markup < 0.0 {
             anyhow::bail!("pricing markup must be a finite number at least 0");
         }
-        for (model, price) in &self.models {
-            if model.is_empty() || model.chars().any(char::is_whitespace) {
-                anyhow::bail!("pricing model ids must be non-empty and contain no whitespace");
+        for (key, price) in &self.models {
+            let Some((provider, model)) = key.split_once('/') else {
+                anyhow::bail!("pricing keys must be `provider/model`, got `{key}`");
+            };
+            if provider.is_empty() || model.trim().is_empty() {
+                anyhow::bail!("pricing keys must name both a provider and a model, got `{key}`");
+            }
+            if key.chars().any(char::is_whitespace) {
+                anyhow::bail!("pricing keys must contain no whitespace, got `{key}`");
             }
             for (field, value) in [
                 ("input", price.input),
@@ -1613,30 +1619,38 @@ impl PricingConfig {
                 ("cache_write", price.cache_write),
             ] {
                 if !value.is_finite() || value < 0.0 {
-                    anyhow::bail!("pricing {field} for `{model}` must be finite and at least 0");
+                    anyhow::bail!("pricing {field} for `{key}` must be finite and at least 0");
                 }
             }
         }
         Ok(())
     }
 
-    /// The explicit sell price for `model`, exact first then case-insensitive.
-    fn explicit(&self, model: &str) -> Option<&crate::prices::ModelPrice> {
-        if let Some(price) = self.models.get(model) {
+    /// The explicit sell price for `provider/model`, exact first then
+    /// case-insensitive. The model side may itself contain `/`.
+    fn explicit(&self, provider: &str, model: &str) -> Option<&crate::prices::ModelPrice> {
+        let key = format!("{provider}/{model}");
+        if let Some(price) = self.models.get(&key) {
             return Some(price);
         }
-        let lower = model.to_lowercase();
         self.models
             .iter()
-            .find(|(id, _)| id.to_lowercase() == lower)
+            .find(|(id, _)| {
+                let Some((id_provider, id_model)) = id.split_once('/') else {
+                    return false;
+                };
+                id_provider.eq_ignore_ascii_case(provider)
+                    && id_model.eq_ignore_ascii_case(model)
+            })
             .map(|(_, price)| price)
     }
 
-    /// What we bill for one call: an explicit model price when configured,
-    /// otherwise the upstream estimate scaled by `markup`. `None` when
-    /// neither layer can price the call.
+    /// What we bill for one call: an explicit `provider/model` price when
+    /// configured, otherwise the upstream estimate scaled by `markup`.
+    /// `None` when neither layer can price the call.
     pub fn sell_cost(
         &self,
+        provider: &str,
         requested_model: &str,
         upstream_model: &str,
         tokens: (u64, u64, u64, u64),
@@ -1644,8 +1658,8 @@ impl PricingConfig {
         upstream_cost: Option<f64>,
     ) -> Option<f64> {
         if let Some(price) = self
-            .explicit(upstream_model)
-            .or_else(|| self.explicit(requested_model))
+            .explicit(provider, upstream_model)
+            .or_else(|| self.explicit(provider, requested_model))
         {
             let (input, output, cache_read, cache_write) = tokens;
             let (input, cache_read) = match estimated_cache_raw_input {
@@ -4795,15 +4809,16 @@ mod loop_guard_config_tests {
         let path = dir.path().join("config.toml");
         std::fs::write(
             &path,
-            "token = \"t\"\n[pricing]\nmarkup = 1.5\n[pricing.models.\"mock-model\"]\ninput = 1.0\noutput = 2.0\n",
+            "token = \"t\"\n[pricing]\nmarkup = 1.5\n[pricing.models.\"mock/model\"]\ninput = 1.0\noutput = 2.0\n",
         )
         .unwrap();
         let config = Config::load(&path).unwrap();
         assert_eq!(config.pricing.markup, 1.5);
         assert_eq!(
             config.pricing.sell_cost(
+                "mock",
                 "requested",
-                "mock-model",
+                "model",
                 (1_000_000, 0, 0, 0),
                 None,
                 Some(0.25),
@@ -4813,7 +4828,14 @@ mod loop_guard_config_tests {
         assert_eq!(
             config
                 .pricing
-                .sell_cost("requested", "other", (1_000_000, 0, 0, 0), None, Some(0.5),),
+                .sell_cost("mock", "requested", "other", (1_000_000, 0, 0, 0), None, Some(0.5),),
+            Some(0.75)
+        );
+        // A bare model entry is not a provider/model price.
+        assert_eq!(
+            config
+                .pricing
+                .sell_cost("other", "requested", "model", (1_000_000, 0, 0, 0), None, Some(0.5),),
             Some(0.75)
         );
     }

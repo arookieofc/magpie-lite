@@ -1447,6 +1447,7 @@ impl RequestTracker {
         };
         self.record.upstream_cost = upstream_cost;
         self.record.cost = self.pricing.sell_cost(
+            &self.record.provider,
             &self.record.requested_model,
             &self.record.upstream_model,
             (
@@ -2055,7 +2056,7 @@ mod tests {
             ..Default::default()
         };
         pricing.models.insert(
-            "model".into(),
+            "mock/model".into(),
             magpie_router::prices::ModelPrice {
                 input: 1.0,
                 output: 2.0,
