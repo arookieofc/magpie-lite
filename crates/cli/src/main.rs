@@ -702,9 +702,16 @@ async fn main() -> Result<()> {
         Command::Stats => {
             let cfg = load_config(&cli.config)?;
             let url = format!("http://127.0.0.1:{}/stats", cfg.port);
+            // With an admin token configured, the gateway token is the user
+            // role and would hide the admin cost layer from this report.
+            let token = if cfg.admin_token.is_empty() {
+                &cfg.token
+            } else {
+                &cfg.admin_token
+            };
             let response = magpie_gateway::upstream::http_client()?
                 .get(&url)
-                .bearer_auth(&cfg.token)
+                .bearer_auth(token)
                 .send()
                 .await
                 .with_context(|| format!("requesting {url}; is the gateway running?"))?;

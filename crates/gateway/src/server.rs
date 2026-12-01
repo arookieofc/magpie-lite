@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 
 use crate::affinity::{AffinityStore, Decision, Seat, who_of};
 use crate::config::{Affinity, Config, GroupConfig, Protocol, ProviderConfig};
-use crate::config_store::{AuthScope, ConfigStore, IdempotencyRequest};
+use crate::config_store::{ConfigStore, IdempotencyRequest, Permission, Principal};
 use crate::cooldown::quota_cooldown;
 use crate::edge_block::{BLOCKED_HINT, edge_blocked, edge_blocked_text};
 use crate::lanes;
@@ -96,6 +96,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/show", post(ollama_show))
         .route("/stats", get(stats))
         .route("/api/trace", get(trace))
+        .route("/auth/me", get(auth_me))
         .route("/config", get(config))
         .route("/config/providers", post(crate::providers::create))
         .route("/config/presets", get(crate::providers::presets))
@@ -153,9 +154,19 @@ async fn authenticate(
                 .get("x-goog-api-key")
                 .and_then(|value| value.to_str().ok())
         });
-    let scope = supplied.and_then(|value| state.config.scope_of(value));
-    if let Some(scope) = scope {
-        request.extensions_mut().insert(scope);
+    let principal = supplied.and_then(|value| state.config.principal_of(value));
+    if let Some(principal) = principal {
+        let permission = required_permission(request.method(), request.uri().path());
+        if !principal.allows(permission) {
+            return err_response(
+                StatusCode::FORBIDDEN,
+                upstream::chat_error(
+                    StatusCode::FORBIDDEN,
+                    "the token's role cannot perform this action",
+                ),
+            );
+        }
+        request.extensions_mut().insert(principal);
         next.run(request).await
     } else {
         let message = "missing or invalid gateway token";
@@ -170,6 +181,21 @@ async fn authenticate(
             _ => upstream::chat_error(StatusCode::UNAUTHORIZED, message),
         };
         err_response(StatusCode::UNAUTHORIZED, body)
+    }
+}
+
+/// What a route needs from its caller. Unknown paths need the strongest
+/// right, so a new management surface is closed until it says otherwise.
+fn required_permission(method: &axum::http::Method, path: &str) -> Permission {
+    match path {
+        "/stats" | "/api/trace" | "/auth/me" => Permission::ReadUsage,
+        "/config" | "/config/presets" if *method == axum::http::Method::GET => {
+            Permission::ReadConfig
+        }
+        path if path == "/config" || path.starts_with("/config/") => Permission::ManageConfig,
+        "/api/version" | "/api/tags" | "/api/show" => Permission::Chat,
+        path if path.starts_with("/v1/") || path.starts_with("/v1beta/") => Permission::Chat,
+        _ => Permission::ManageConfig,
     }
 }
 
@@ -382,7 +408,7 @@ struct StatsQuery {
 /// GET /stats — totals and recent request metadata, token-protected.
 async fn stats(
     State(state): State<Arc<AppState>>,
-    Extension(scope): Extension<AuthScope>,
+    Extension(principal): Extension<Principal>,
     Query(query): Query<StatsQuery>,
 ) -> Response {
     if let (Some(from), Some(to)) = (query.from, query.to)
@@ -418,10 +444,24 @@ async fn stats(
         .map(|(who, used)| crate::usage::RpmSnapshot { who, used })
         .collect();
     snapshot.classifier_status = crate::classify::failures();
-    if scope == AuthScope::User {
+    if !principal.sees_upstream_cost() {
         snapshot.hide_upstream_costs();
     }
     Json(snapshot).into_response()
+}
+
+/// GET `/auth/me` — who the presented token is and what it may do.
+async fn auth_me(Extension(principal): Extension<Principal>) -> Json<Value> {
+    Json(json!({
+        "name": principal.name,
+        "role": principal.role.as_str(),
+        "permissions": principal
+            .role
+            .permissions()
+            .into_iter()
+            .map(Permission::as_str)
+            .collect::<Vec<_>>(),
+    }))
 }
 
 /// GET `/config` — secret-free routing metadata for the console.
@@ -446,7 +486,7 @@ struct TraceQuery {
 /// process-lifetime counts.
 async fn trace(
     State(state): State<Arc<AppState>>,
-    Extension(scope): Extension<AuthScope>,
+    Extension(principal): Extension<Principal>,
     Query(query): Query<TraceQuery>,
 ) -> Response {
     const TRACE_WAIT: Duration = Duration::from_secs(25);
@@ -458,7 +498,7 @@ async fn trace(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if log.seq() > after || query.wait.is_none() {
             let (seq, routes) = log.trace_since(after);
-            let routes = mask_trace(scope, routes);
+            let routes = mask_trace(&principal, routes);
             return Json(json!({
                 "seq": seq,
                 "routes": routes,
@@ -491,7 +531,7 @@ async fn trace(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let (seq, routes) = log.trace_since(after);
-    let routes = mask_trace(scope, routes);
+    let routes = mask_trace(&principal, routes);
     let snapshot = log.snapshot();
     Json(json!({
         "seq": seq,
@@ -517,10 +557,10 @@ fn unix_ms_now() -> u64 {
 /// A user-scoped trace reply carries no upstream price; the sell cost
 /// and everything else stay as recorded.
 fn mask_trace(
-    scope: AuthScope,
+    principal: &Principal,
     mut routes: Vec<crate::usage::RequestRecord>,
 ) -> Vec<crate::usage::RequestRecord> {
-    if scope == AuthScope::User {
+    if !principal.sees_upstream_cost() {
         for route in &mut routes {
             route.upstream_cost = None;
         }
@@ -5453,6 +5493,55 @@ mod tests {
     use super::*;
     use crate::config::RoutingPolicy;
     use std::time::Duration;
+
+    #[test]
+    fn management_writes_need_the_manage_permission() {
+        use axum::http::Method;
+        assert_eq!(
+            required_permission(&Method::GET, "/config"),
+            Permission::ReadConfig
+        );
+        assert_eq!(
+            required_permission(&Method::GET, "/config/presets"),
+            Permission::ReadConfig
+        );
+        assert_eq!(
+            required_permission(&Method::POST, "/config/providers"),
+            Permission::ManageConfig
+        );
+        assert_eq!(
+            required_permission(&Method::PUT, "/config/pricing"),
+            Permission::ManageConfig
+        );
+        assert_eq!(
+            required_permission(&Method::DELETE, "/config/groups/daily"),
+            Permission::ManageConfig
+        );
+        assert_eq!(
+            required_permission(&Method::POST, "/config/not-a-route-yet"),
+            Permission::ManageConfig
+        );
+        assert_eq!(
+            required_permission(&Method::POST, "/v1/chat/completions"),
+            Permission::Chat
+        );
+        assert_eq!(
+            required_permission(&Method::GET, "/stats"),
+            Permission::ReadUsage
+        );
+        assert_eq!(
+            required_permission(&Method::GET, "/auth/me"),
+            Permission::ReadUsage
+        );
+        assert_eq!(
+            required_permission(&Method::POST, "/api/show"),
+            Permission::Chat
+        );
+        assert_eq!(
+            required_permission(&Method::GET, "/not/a/route"),
+            Permission::ManageConfig
+        );
+    }
 
     struct TestServer {
         url: String,

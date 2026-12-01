@@ -9,7 +9,7 @@ pub mod server;
 pub mod upstream;
 pub mod usage;
 
-pub use config_store::{AuthScope, ConfigStore};
+pub use config_store::{ConfigStore, Permission, Principal, Role};
 pub use server::{AppState, build_router, serve, serve_on, serve_with_config_path};
 
 // The routing core now lives in magpie-router; re-export what the CLI and

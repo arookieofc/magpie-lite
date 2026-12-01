@@ -14,15 +14,98 @@ use sha2::Sha256;
 
 use crate::config::{Config, ConfigSnapshot};
 
-/// What a presented token may see beyond the sell layer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AuthScope {
-    /// The admin token (or the gateway token while no admin token is set):
-    /// upstream cost and margin are visible.
+/// What a token's holder may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// Full management: configuration, pricing, and the audit layer.
     Admin,
-    /// The gateway token with an admin token configured: the sell layer
-    /// only.
+    /// Inference plus read-only views; no configuration changes.
     User,
+}
+
+impl Role {
+    /// The wire spelling used by `/auth/me` and the console.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::User => "user",
+        }
+    }
+
+    /// Whether this role carries `permission`.
+    pub fn allows(self, permission: Permission) -> bool {
+        match self {
+            Self::Admin => true,
+            Self::User => matches!(
+                permission,
+                Permission::Chat | Permission::ReadUsage | Permission::ReadConfig
+            ),
+        }
+    }
+
+    /// Every permission this role carries, for `/auth/me`.
+    pub fn permissions(self) -> Vec<Permission> {
+        [
+            Permission::Chat,
+            Permission::ReadUsage,
+            Permission::ReadConfig,
+            Permission::ManageConfig,
+            Permission::SeeUpstreamCost,
+        ]
+        .into_iter()
+        .filter(|permission| self.allows(*permission))
+        .collect()
+    }
+}
+
+/// One action a token may be allowed to take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Permission {
+    /// Call the inference endpoints (`/v1/*`, `/v1beta/*`, Ollama compatibility).
+    Chat,
+    /// Read `/stats`, `/api/trace`, and `/auth/me`.
+    ReadUsage,
+    /// Read the secret-free `/config` snapshot and provider presets.
+    ReadConfig,
+    /// Write configuration: providers, groups, pricing, icons, vision.
+    ManageConfig,
+    /// See the admin layer: upstream list cost, margin, and route audit.
+    SeeUpstreamCost,
+}
+
+impl Permission {
+    /// The wire spelling used by `/auth/me` and the console.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::ReadUsage => "read_usage",
+            Self::ReadConfig => "read_config",
+            Self::ManageConfig => "manage_config",
+            Self::SeeUpstreamCost => "see_upstream_cost",
+        }
+    }
+}
+
+/// The identity a request carries, derived from the token it presented.
+#[derive(Debug, Clone)]
+pub struct Principal {
+    /// A stable, secret-free name for the caller.
+    pub name: String,
+    /// What the caller may do.
+    pub role: Role,
+}
+
+impl Principal {
+    /// Whether this caller carries `permission`.
+    pub fn allows(&self, permission: Permission) -> bool {
+        self.role.allows(permission)
+    }
+
+    /// Whether the admin cost layer may be shown to this caller.
+    pub fn sees_upstream_cost(&self) -> bool {
+        self.allows(Permission::SeeUpstreamCost)
+    }
 }
 
 #[derive(Clone)]
@@ -246,26 +329,35 @@ impl ConfigStore {
         supplied.as_bytes().ct_eq(guard.token.as_bytes()).into()
     }
 
-    /// The scope `supplied` carries, `None` when it is no configured token.
-    /// With no admin token set, the gateway token keeps the admin layer as
+    /// The caller `supplied` names, `None` when it is no configured token.
+    /// With no admin token set, the gateway token keeps the admin role as
     /// it always did.
-    pub fn scope_of(&self, supplied: &str) -> Option<AuthScope> {
+    pub fn principal_of(&self, supplied: &str) -> Option<Principal> {
         use subtle::ConstantTimeEq;
         let guard = self.0.current.read().unwrap_or_else(|p| p.into_inner());
         let admin_configured = !guard.admin_token.is_empty();
         let admin =
             admin_configured && bool::from(supplied.as_bytes().ct_eq(guard.admin_token.as_bytes()));
         if admin {
-            return Some(AuthScope::Admin);
+            return Some(Principal {
+                name: "admin".to_owned(),
+                role: Role::Admin,
+            });
         }
         let gateway = bool::from(supplied.as_bytes().ct_eq(guard.token.as_bytes()));
         if !gateway {
             return None;
         }
         Some(if admin_configured {
-            AuthScope::User
+            Principal {
+                name: "gateway".to_owned(),
+                role: Role::User,
+            }
         } else {
-            AuthScope::Admin
+            Principal {
+                name: "admin".to_owned(),
+                role: Role::Admin,
+            }
         })
     }
 
@@ -628,6 +720,34 @@ mod tests {
     use super::*;
     use crate::config::{GroupConfig, RoutingPolicy};
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn legacy_tokens_map_to_roles() {
+        let mut config = Config::default();
+        config.token = "gateway-token".into();
+        let store = ConfigStore::new(config, None);
+        let admin = store.principal_of("gateway-token").expect("gateway token");
+        assert_eq!(admin.role, Role::Admin);
+        assert!(admin.sees_upstream_cost());
+        assert!(store.principal_of("wrong").is_none());
+
+        let mut config = Config::default();
+        config.token = "gateway-token".into();
+        config.admin_token = "admin-token".into();
+        let store = ConfigStore::new(config, None);
+        let admin = store.principal_of("admin-token").expect("admin token");
+        assert_eq!(admin.role, Role::Admin);
+        assert_eq!(admin.name, "admin");
+        let user = store.principal_of("gateway-token").expect("gateway token");
+        assert_eq!(user.role, Role::User);
+        assert_eq!(user.name, "gateway");
+        assert!(user.allows(Permission::Chat));
+        assert!(user.allows(Permission::ReadUsage));
+        assert!(user.allows(Permission::ReadConfig));
+        assert!(!user.allows(Permission::ManageConfig));
+        assert!(!user.allows(Permission::SeeUpstreamCost));
+        assert!(!user.sees_upstream_cost());
+    }
 
     #[tokio::test]
     async fn stale_revision_never_changes_memory_or_disk() {

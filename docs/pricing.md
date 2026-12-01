@@ -71,3 +71,7 @@ With `admin_token` set, a request carrying the gateway token gets `cost`
 `/stats` reports `"admin": false`. The admin token gets both layers and
 `"admin": true`. Leaving `admin_token` empty keeps the single-token
 behaviour where every caller sees both.
+
+The same split governs the console: only the admin role may write
+configuration (`/config/*`) and only it receives the `by_route` audit layer
+that breaks grouped calls into the `provider/model` members that served them.

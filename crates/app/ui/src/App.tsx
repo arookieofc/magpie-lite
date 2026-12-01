@@ -270,11 +270,12 @@ export default function App() {
     return [...values];
   }, [data.config]);
 
+  const admin = data.stats?.admin !== false;
   const nav: NavItem[] = useMemo(() => {
     const groups = (data.config?.groups ?? []).filter((g) => !g.hidden).length;
     const recent = data.stats?.recent_requests ?? [];
     const recentErrors = recent.filter((r) => r.status !== "ok").length;
-    return [
+    const items: NavItem[] = [
       { id: "overview", labelKey: "nav.overview" },
       {
         id: "requests",
@@ -291,7 +292,16 @@ export default function App() {
       },
       { id: "groups", labelKey: "nav.groups", badge: data.config ? String(groups) : undefined },
     ];
-  }, [data]);
+    // Management pages edit the gateway configuration; a user token can
+    // read the snapshot but not change it.
+    return admin ? items : items.filter((item) => item.id !== "providers" && item.id !== "groups");
+  }, [data, admin]);
+
+  useEffect(() => {
+    if (!admin && (view === "providers" || view === "groups")) {
+      window.location.hash = "overview";
+    }
+  }, [admin, view]);
 
   const refreshAll = () => update(false);
 

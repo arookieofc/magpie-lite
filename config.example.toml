@@ -24,9 +24,12 @@ port = 3426
 # x-goog-api-key. Replace it before serving beyond loopback.
 token = "change-me"
 
-# Optional second token. With it set, the gateway token sees only our sell
-# price; this token also sees upstream cost and margin on /stats and
-# /api/trace. Leave empty to let every gateway token see both layers.
+# Optional second token. With it set, this token carries the `admin` role:
+# configuration writes, pricing, and the upstream cost/audit layer. The
+# gateway token then carries the `user` role: every inference API plus
+# read-only console views, with management writes answered 403 and upstream
+# cost hidden. Leave empty and the gateway token keeps the admin role as
+# before. `GET /auth/me` reports the caller's role and permissions.
 admin_token = "change-me-admin"
 
 # Provider used when a bare model id is owned by several providers.

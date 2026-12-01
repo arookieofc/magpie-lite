@@ -90,7 +90,7 @@ Serving beyond loopback is opt-in and needs a real token:
 
 ```toml
 token = "a-private-token"        # the default `magpie-lite` is public
-admin_token = "a-private-admin"  # optional: upstream cost and margin
+admin_token = "a-private-admin"  # optional: admin role and upstream cost
 ```
 
 `magpie-lite serve --host 0.0.0.0` refuses to start while the token is the
@@ -98,10 +98,13 @@ default or empty, because the console, the config editor, and every upstream
 key sit behind that one token. Put a TLS-terminating reverse proxy in front of
 the port; the gateway itself speaks plain HTTP.
 
-With `admin_token` set, the gateway token still serves every API but sees only
-the prices we charge; `/stats` and `/api/trace` include `upstream_cost` and
-margin only for the admin token. Leave `admin_token` empty to keep the old
-single-token behaviour.
+With `admin_token` set, roles split into `admin` and `user`: the admin token
+may change providers, groups, pricing, and other configuration, and sees
+`upstream_cost`, margin, and the `by_route` audit layer; the gateway token
+still serves every inference API but management writes answer 403 and
+`/stats`/`/api/trace` keep only the prices we charge. `GET /auth/me` reports
+the caller's role and permissions. Leave `admin_token` empty to keep the old
+single-token behaviour, where every caller is an admin.
 
 ## Streaming timeouts
 

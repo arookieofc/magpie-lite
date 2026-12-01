@@ -77,6 +77,88 @@ async fn an_admin_token_keeps_upstream_costs_off_user_replies() {
     assert_eq!(stranger.status(), 401);
 }
 
+/// Roles gate management writes but leave inference and read-only
+/// console views open to the user token.
+#[tokio::test]
+async fn roles_gate_management_but_keep_inference_open() {
+    let (upstream, _) = spawn_mock().await;
+    let gw = spawn_gateway_with_scope(
+        vec![(upstream, Protocol::Chat)],
+        Vec::new(),
+        None,
+        "test-admin".into(),
+    )
+    .await;
+    let client = reqwest::Client::new();
+
+    let user_me: Value = client
+        .get(format!("{gw}/auth/me"))
+        .bearer_auth("magpie-lite")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(user_me["role"], "user", "{user_me}");
+    let admin_me: Value = client
+        .get(format!("{gw}/auth/me"))
+        .bearer_auth("test-admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(admin_me["role"], "admin", "{admin_me}");
+
+    // Reading the secret-free console snapshot is open to users.
+    let config = client
+        .get(format!("{gw}/config"))
+        .bearer_auth("magpie-lite")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(config.status(), StatusCode::OK);
+
+    // A management write is refused before its body is decoded.
+    let denied = client
+        .post(format!("{gw}/config/providers"))
+        .bearer_auth("magpie-lite")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    // The admin token reaches the handler (400 for the empty body, not 403).
+    let reached = client
+        .post(format!("{gw}/config/providers"))
+        .bearer_auth("test-admin")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reached.status(), StatusCode::BAD_REQUEST);
+
+    // Inference stays open to the user token.
+    let chat = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth("magpie-lite")
+        .json(&json!({
+            "model": "mock/mock-model",
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        chat.status(),
+        StatusCode::OK,
+        "{}",
+        chat.text().await.unwrap()
+    );
+}
+
 /// The retired-model store is process-global; the two tests that re-point
 /// it must not run concurrently (same pattern as retired.rs unit tests).
 static RETIRED_STORE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
