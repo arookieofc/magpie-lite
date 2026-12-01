@@ -91,7 +91,6 @@ function providerText(p: Provider): string {
     hostOf(p.base_url),
     ...(p.models ?? []),
     ...(p.free_models ?? []),
-    ...(p.fallback ?? []),
   ]
     .filter(Boolean)
     .join(" ")
@@ -125,7 +124,6 @@ interface Draft {
   contexts: string;
   outputs: string;
   freeModels: string;
-  fallback: string;
   routing: string;
   affinity: string;
   weights: string;
@@ -149,7 +147,7 @@ function blankDraft(isFirst: boolean): Draft {
     id: "", name: "", protocol: "chat",
     capChat: true, capResponses: false, capAnthropic: false, capGemini: false,
     capStreaming: "", capTools: "", capVision: "",
-    baseUrl: "", models: "", embeddings: "", rerankers: "", ocrs: "", contexts: "", outputs: "", freeModels: "", fallback: "",
+    baseUrl: "", models: "", embeddings: "", rerankers: "", ocrs: "", contexts: "", outputs: "", freeModels: "",
     routing: "rotate", affinity: "auto", weights: "", keyLimits: "",
     cooldown: "", maxConcurrency: "", maxRpm: "", queueLimit: "", queueWait: "",
     pinUpstream: false, makeDefault: isFirst, keyMode: "replace", keys: "", testModel: "", icon: "",
@@ -177,7 +175,6 @@ function draftFrom(p: Provider, isDefault: boolean): Draft {
     contexts: Object.entries(p.contexts ?? {}).map(([m, w]) => `${m}=${w}`).join("\n"),
     outputs: Object.entries(p.outputs ?? {}).map(([m, l]) => `${m}=${l}`).join("\n"),
     freeModels: (p.free_models ?? []).join("\n"),
-    fallback: (p.fallback ?? []).join("\n"),
     routing: p.routing || "rotate", affinity: p.affinity || "auto",
     weights: (p.weights ?? []).join("\n"),
     keyLimits: (p.key_limits ?? []).join("\n"),
@@ -398,7 +395,6 @@ export default function ProviderConfig({ config, presets: propPresets, busy, set
       contexts: {},
       outputs: {},
       free_models: [],
-      fallback: [],
       key_cooldown_ms: null,
       max_concurrency: null,
       max_rpm: null,
@@ -547,7 +543,6 @@ export default function ProviderConfig({ config, presets: propPresets, busy, set
       contexts: contexts.map,
       outputs: outputs.map,
       free_models: lines(draft.freeModels),
-      fallback: lines(draft.fallback),
       key_cooldown_ms: cooldown.value,
       max_concurrency: maxConcurrency.value,
       max_rpm: maxRpm.value,
@@ -728,10 +723,6 @@ export default function ProviderConfig({ config, presets: propPresets, busy, set
         <Field label={t("prov.fFree")} htmlFor="cst-free" help={t("prov.fFreeHelp")}>
           <Textarea mono id="cst-free" rows={3} placeholder={"deepseek-v4.1-flash\nglm-5.3"}
             value={draft.freeModels} onChange={(e) => set({ freeModels: e.target.value })} />
-        </Field>
-        <Field label={t("prov.fFallback")} htmlFor="cst-fallback" help={t("prov.fFallbackHelp")}>
-          <Textarea mono id="cst-fallback" rows={3} placeholder={"backup/model\ngroup/daily"}
-            value={draft.fallback} onChange={(e) => set({ fallback: e.target.value })} />
         </Field>
       </FormSection>
       <FormSection title={t("prov.secKeyRouting")} description={t("prov.secKeyRoutingDesc")}>
@@ -1297,10 +1288,6 @@ export default function ProviderConfig({ config, presets: propPresets, busy, set
               <Field label={t("prov.fFree")} htmlFor="provider-free-models" help={t("prov.fFreeHelp")}>
                 <Textarea mono id="provider-free-models" rows={3} placeholder={"deepseek-v4.1-flash\nglm-5.3"}
                   value={draft.freeModels} onChange={(e) => set({ freeModels: e.target.value })} />
-              </Field>
-              <Field label={t("prov.fFallback")} htmlFor="provider-fallback" help={t("prov.fFallbackHelp")}>
-                <Textarea mono id="provider-fallback" rows={3} placeholder={"backup/model\ngroup/daily"}
-                  value={draft.fallback} onChange={(e) => set({ fallback: e.target.value })} />
               </Field>
             </div>
             <Field label={t("prov.fTestModel")} htmlFor="provider-test-model" help={t("prov.fTestModelHelp")}>

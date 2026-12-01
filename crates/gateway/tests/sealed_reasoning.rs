@@ -198,7 +198,6 @@ async fn fixture(protocol: Protocol, fail: bool) -> Fixture {
         contexts: Default::default(),
         outputs: Default::default(),
         free_models: Default::default(),
-        fallback: vec!["backup/native-model".into()],
         key_cooldown_ms: None,
         routing: RoutingPolicy::Rotate,
         weights: Vec::new(),
@@ -214,7 +213,6 @@ async fn fixture(protocol: Protocol, fail: bool) -> Fixture {
     };
     let backup = ProviderConfig {
         id: "backup".into(),
-        fallback: vec![],
         ..provider.clone()
     };
     let config = Config {

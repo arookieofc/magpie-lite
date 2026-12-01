@@ -215,11 +215,6 @@ impl Fixture {
                 contexts: Default::default(),
                 outputs: Default::default(),
                 free_models: Default::default(),
-                fallback: if i == 0 && protocols.len() > 1 {
-                    vec!["p1/up-model".into()]
-                } else {
-                    vec![]
-                },
                 key_cooldown_ms: None,
                 routing: RoutingPolicy::Rotate,
                 weights: Vec::new(),
@@ -534,8 +529,8 @@ async fn namespaces_are_restored_after_cross_protocol_fallback() {
     for p in [Protocol::Chat, Protocol::Anthropic, Protocol::Gemini] {
         for stream in [false, true] {
             let fixture = Fixture::new(&[p, Protocol::Responses], true, true).await;
-            for model in ["p0/up-model", "group/daily"] {
-                let wire = fixture.send(request(true), model, stream).await;
+            {
+                let wire = fixture.send(request(true), "group/daily", stream).await;
                 assert_response(&wire, stream, true);
                 let seen = fixture.seen[1].lock().unwrap();
                 assert!(
@@ -547,7 +542,7 @@ async fn namespaces_are_restored_after_cross_protocol_fallback() {
                 );
             }
             assert!(!fixture.seen[0].lock().unwrap().is_empty());
-            fixture.assert_private(2);
+            fixture.assert_private(1);
         }
     }
 }

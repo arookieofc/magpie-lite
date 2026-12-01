@@ -294,11 +294,6 @@ impl Fixture {
                 contexts: Default::default(),
                 outputs: Default::default(),
                 free_models: Default::default(),
-                fallback: if index == 0 && protocols.len() > 1 {
-                    vec!["p1/up-model".into()]
-                } else {
-                    vec![]
-                },
                 key_cooldown_ms: None,
                 routing: RoutingPolicy::Rotate,
                 weights: Vec::new(),
@@ -770,7 +765,7 @@ async fn native_only_choices_skip_foreign_key_pools_and_preserve_native_fallback
         for provider in PROTOCOLS.into_iter().filter(|&p| p != client) {
             let f = Fixture::new(&[provider, client], false).await;
             let mut completed = 0;
-            for model in ["p0/up-model", "group/daily"] {
+            for model in ["group/daily"] {
                 for stream in [false, true] {
                     let (status, wire) = f.send(client, model, stream, &selector, search).await;
                     assert_reply(client, stream, status, &wire);
@@ -813,7 +808,7 @@ async fn failed_foreign_route_does_not_mutate_native_allowlist_on_fallback() {
     for provider in [Protocol::Chat, Protocol::Anthropic, Protocol::Gemini] {
         let f = Fixture::new(&[provider, Protocol::Responses], true).await;
         let mut completed = 0;
-        for model in ["p0/up-model", "group/daily"] {
+        for model in ["group/daily"] {
             for stream in [false, true] {
                 let before = f.seen.lock().unwrap().len();
                 let (status, wire) = f

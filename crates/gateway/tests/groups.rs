@@ -61,7 +61,7 @@ async fn failing(
     )
 }
 
-async fn gateway(referenced: bool) -> Gateway {
+async fn gateway() -> Gateway {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.toml");
     let last = Arc::new(Mutex::new(None));
@@ -86,11 +86,6 @@ async fn gateway(referenced: bool) -> Gateway {
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
-            fallback: if referenced {
-                vec!["group/daily".into()]
-            } else {
-                Vec::new()
-            },
             key_cooldown_ms: None,
             capabilities: Default::default(),
             routing: magpie_gateway::RoutingPolicy::Rotate,
@@ -170,7 +165,7 @@ fn weighted_group() -> Value {
 
 #[tokio::test]
 async fn idempotency_replays_group_create_without_advancing_revision() {
-    let gw = gateway(false).await;
+    let gw = gateway().await;
     let body = group("durable", "first");
     let first = edit_with_key(
         &gw,
@@ -206,7 +201,7 @@ async fn idempotency_replays_group_create_without_advancing_revision() {
 
 #[tokio::test]
 async fn group_crud_persists_and_changes_catalog_and_upstream_without_restart() {
-    let gw = gateway(false).await;
+    let gw = gateway().await;
     let response = edit(&gw, Method::POST, "/config/groups", group("daily", "first")).await;
     assert_eq!(response.status(), StatusCode::CREATED);
     let snapshot = response.text().await.unwrap();
@@ -299,7 +294,7 @@ async fn group_crud_persists_and_changes_catalog_and_upstream_without_restart() 
 
 #[tokio::test]
 async fn edits_require_token_and_reject_invalid_input_without_changing_disk() {
-    let gw = gateway(false).await;
+    let gw = gateway().await;
     let original = std::fs::read(&gw.path).unwrap();
     for (method, path) in [
         (Method::POST, "/config/groups"),
@@ -371,8 +366,8 @@ async fn edits_require_token_and_reject_invalid_input_without_changing_disk() {
 }
 
 #[tokio::test]
-async fn duplicate_and_referenced_group_are_conflicts() {
-    let gw = gateway(true).await;
+async fn duplicate_group_is_a_conflict() {
+    let gw = gateway().await;
     assert_eq!(
         edit(&gw, Method::POST, "/config/groups", group("daily", "test"))
             .await
@@ -394,17 +389,14 @@ async fn duplicate_and_referenced_group_are_conflicts() {
         edit(&gw, Method::DELETE, "/config/groups/daily", Value::Null)
             .await
             .status(),
-        StatusCode::CONFLICT
+        StatusCode::OK
     );
-    assert_eq!(
-        Config::load(&gw.path).unwrap().group[0].routes,
-        ["mock/test"]
-    );
+    assert!(Config::load(&gw.path).unwrap().group.is_empty());
 }
 
 #[tokio::test]
 async fn concurrent_edits_are_serialized_and_external_file_changes_are_preserved() {
-    let gw = gateway(false).await;
+    let gw = gateway().await;
     let (a, b) = tokio::join!(
         edit(&gw, Method::POST, "/config/groups", group("a", "a")),
         edit(&gw, Method::POST, "/config/groups", group("b", "b"))
@@ -446,7 +438,7 @@ async fn concurrent_edits_are_serialized_and_external_file_changes_are_preserved
 
 #[tokio::test]
 async fn group_first_token_budget_is_persisted_exposed_editable_and_defaults_to_zero() {
-    let gw = gateway(false).await;
+    let gw = gateway().await;
     let mut body = group("timed", "original");
     body["first_token_timeout_ms"] = json!(1234);
     let created = edit(&gw, Method::POST, "/config/groups", body.clone()).await;
@@ -505,7 +497,7 @@ async fn group_first_token_budget_is_persisted_exposed_editable_and_defaults_to_
 
 #[tokio::test]
 async fn group_affinity_round_trips_and_defaults_on_replace() {
-    let gw = gateway(false).await;
+    let gw = gateway().await;
     let mut body = group("sticky", "original");
     body["affinity"] = json!("session");
     let created = edit(&gw, Method::POST, "/config/groups", body.clone()).await;
@@ -552,7 +544,7 @@ async fn group_affinity_round_trips_and_defaults_on_replace() {
 
 #[tokio::test]
 async fn group_weights_round_trip_are_exposed_and_reject_invalid_shapes() {
-    let gw = gateway(false).await;
+    let gw = gateway().await;
     let created = edit(&gw, Method::POST, "/config/groups", weighted_group()).await;
     assert_eq!(created.status(), StatusCode::CREATED);
     let snapshot: Value = created.json().await.unwrap();
@@ -608,7 +600,7 @@ async fn group_weights_round_trip_are_exposed_and_reject_invalid_shapes() {
 
 #[tokio::test]
 async fn group_rules_round_trip_and_reject_bad_shapes() {
-    let gw = gateway(false).await;
+    let gw = gateway().await;
     let mut body = group("ruled", "first");
     body["routes"] = json!(["mock/first", "mock/second"]);
     body["rules"] = json!([
@@ -691,7 +683,6 @@ async fn gateway_with_shared_model() -> Gateway {
         contexts: Default::default(),
         outputs: Default::default(),
         free_models: Default::default(),
-        fallback: Vec::new(),
         key_cooldown_ms: None,
         capabilities: Default::default(),
         routing: magpie_gateway::RoutingPolicy::Rotate,
@@ -925,7 +916,6 @@ async fn found_groups_off_serves_the_first_seat_but_lists_nothing() {
         contexts: Default::default(),
         outputs: Default::default(),
         free_models: Default::default(),
-        fallback: Vec::new(),
         key_cooldown_ms: None,
         capabilities: Default::default(),
         routing: magpie_gateway::RoutingPolicy::Rotate,
@@ -1035,7 +1025,6 @@ async fn a_bare_model_id_reaches_its_found_group() {
         contexts: Default::default(),
         outputs: Default::default(),
         free_models: Default::default(),
-        fallback: Vec::new(),
         key_cooldown_ms: None,
         capabilities: Default::default(),
         routing: magpie_gateway::RoutingPolicy::Rotate,
@@ -1120,7 +1109,6 @@ async fn vendors_spelling_one_model_apart_share_one_served_group() {
         contexts: Default::default(),
         outputs: Default::default(),
         free_models: Default::default(),
-        fallback: Vec::new(),
         key_cooldown_ms: None,
         capabilities: Default::default(),
         routing: magpie_gateway::RoutingPolicy::Rotate,
@@ -1295,7 +1283,7 @@ async fn manual_group_sends_every_request_to_its_pick_and_rules_wait() {
             .unwrap()
             .to_owned()
     }
-    let gw = gateway(false).await;
+    let gw = gateway().await;
     let mut body = group("manual", "first");
     body["routes"] = json!(["mock/first", "mock/second"]);
     body["routing"] = json!("manual");
@@ -1361,7 +1349,7 @@ async fn a_manual_pick_can_name_a_bare_model_id() {
             .unwrap()
             .to_owned()
     }
-    let gw = gateway(false).await;
+    let gw = gateway().await;
     // A bare model id one member has names it, stored as its route.
     let mut body = group("bare", "first");
     body["routes"] = json!(["mock/first", "mock/second"]);
@@ -1419,7 +1407,7 @@ async fn recent_requests_name_the_rule_that_matched() {
             .await
             .unwrap()
     }
-    let gw = gateway(false).await;
+    let gw = gateway().await;
     // A rule on one token fires for any real message; a second group
     // names a threshold no message reaches.
     let mut matched = group("traced", "first");
@@ -1520,7 +1508,6 @@ async fn found_group_request_level_round_trip() {
         contexts: Default::default(),
         outputs: Default::default(),
         free_models: Default::default(),
-        fallback: Vec::new(),
         key_cooldown_ms: None,
         capabilities: Default::default(),
         routing: magpie_gateway::RoutingPolicy::Rotate,
@@ -1585,7 +1572,6 @@ async fn found_group_request_level_round_trip() {
         contexts: Default::default(),
         outputs: Default::default(),
         free_models: Default::default(),
-        fallback: Vec::new(),
         key_cooldown_ms: None,
         capabilities: Default::default(),
         routing: magpie_gateway::RoutingPolicy::Rotate,
@@ -1706,7 +1692,6 @@ fn patient_provider(url: String) -> ProviderConfig {
         contexts: Default::default(),
         outputs: Default::default(),
         free_models: Default::default(),
-        fallback: Vec::new(),
         key_cooldown_ms: None,
         capabilities: Default::default(),
         routing: RoutingPolicy::Order,
@@ -2176,7 +2161,6 @@ fn named_provider(id: &str, url: String, model: &str) -> ProviderConfig {
         contexts: Default::default(),
         outputs: Default::default(),
         free_models: Default::default(),
-        fallback: Vec::new(),
         key_cooldown_ms: None,
         capabilities: Default::default(),
         routing: RoutingPolicy::Order,

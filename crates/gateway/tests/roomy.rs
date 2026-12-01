@@ -105,7 +105,6 @@ fn provider(id: &str, url: String, window: u64) -> ProviderConfig {
         contexts,
         outputs: Default::default(),
         free_models: Default::default(),
-        fallback: Vec::new(),
         key_cooldown_ms: None,
         capabilities: Default::default(),
         routing: RoutingPolicy::Order,

@@ -63,7 +63,8 @@ vision = "local/qwen3-vl-8b"
 # An OpenAI-compatible chat upstream with several models, key rotation and
 # per-model context windows. `protocol` is chat | responses | anthropic |
 # gemini; `base_url` ends in /v1 for chat/responses, is the root for
-# Anthropic, and ends in /v1beta for Gemini.
+# Anthropic, and ends in /v1beta for Gemini. A single provider has no fallback
+# of its own; failover lives on a group's `routes` below.
 [[provider]]
 id = "deepseek"
 name = "DeepSeek"
@@ -73,7 +74,6 @@ api_keys = ["sk-REPLACE_ME"]
 models = ["deepseek-chat", "deepseek-reasoner"]
 contexts = { deepseek-chat = 131072, deepseek-reasoner = 131072 }
 outputs = { deepseek-chat = 8192 }
-fallback = ["kimi/moonshot-v1-128k"]
 routing = "rotate"           # order | rotate | usage | free_first | weight
 affinity = "auto"            # auto | session | turn | off
 max_concurrency = 8          # per key; omit or 0 for no limit
@@ -90,7 +90,6 @@ protocol = "chat"
 base_url = "https://api.moonshot.cn/v1"
 api_keys = ["sk-REPLACE_ME_1", "sk-REPLACE_ME_2"]
 models = ["moonshot-v1-128k"]
-fallback = []
 routing = "weight"
 weights = [3, 1]
 affinity = "auto"
@@ -125,7 +124,8 @@ ocrs = ["paddleocr-vl"]
 
 # A group is one model id agents can pick (`group/daily`) that routes across
 # several provider/model members. The first usable route serves; the rest are
-# fallbacks tried before any reply bytes stream.
+# fallbacks tried before any reply bytes stream. This is the only fallback
+# mechanism: providers themselves do not chain to other routes.
 [[group]]
 id = "daily"
 name = "Daily coding"

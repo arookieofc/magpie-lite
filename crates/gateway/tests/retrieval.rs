@@ -89,7 +89,6 @@ async fn spawn_gateway(
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Vec::new(),
-            fallback: Vec::new(),
             key_cooldown_ms: None,
             routing: RoutingPolicy::Rotate,
             weights: Vec::new(),

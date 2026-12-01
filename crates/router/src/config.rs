@@ -108,7 +108,8 @@ impl ProviderCapabilities {
     }
 }
 
-/// One configured upstream vendor.
+/// One configured upstream vendor. Providers do not fall back to one
+/// another; failover lives on a group's route list.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderConfig {
     /// Short id models are routed by: `deepseek/deepseek-chat`.
@@ -168,11 +169,6 @@ pub struct ProviderConfig {
     /// spends these seats first. A model absent here is not free.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub free_models: Vec<String>,
-    /// Where a request goes when this provider cannot take it — out of
-    /// quota, rate limited, overloaded, or down — tried in order, before
-    /// any of the reply has been sent: models as agents pick them.
-    #[serde(default)]
-    pub fallback: Vec<String>,
     /// Override the gateway-wide cooldown applied after this provider marks
     /// a key out of quota or rate limited.
     #[serde(default)]
@@ -1428,8 +1424,6 @@ pub struct ProviderConfigSnapshot {
     pub credential_count: usize,
     /// Explicit override; null means inherit the gateway default.
     pub key_cooldown_override_ms: Option<u64>,
-    /// Ordered fallback references.
-    pub fallback: Vec<String>,
     /// Effective cooldown after quota or rate-limit rejection.
     pub key_cooldown_ms: u64,
     /// How requests spread over this provider's key pool.
@@ -1963,22 +1957,6 @@ impl Config {
             Some(index) => next.provider[index] = provider,
             None => next.provider.push(provider),
         }
-        for route in &next.provider(&id).expect("just inserted").fallback {
-            if route.is_empty()
-                || route.chars().any(char::is_whitespace)
-                || next.resolve(route).is_none()
-                || (!route.contains('/') && !next.provider.iter().any(|p| p.models.contains(route)))
-            {
-                anyhow::bail!(
-                    "fallback must name an existing provider/model, group/id, or known bare model"
-                );
-            }
-            if let Some((_, model)) = route.split_once('/')
-                && model.is_empty()
-            {
-                anyhow::bail!("fallback must include a model or group id");
-            }
-        }
         if make_default || next.default_provider.is_empty() {
             next.default_provider = id;
         }
@@ -1999,14 +1977,6 @@ impl Config {
                 .any(|r| r.split_once('/').is_some_and(|(p, _)| p == id))
         }) {
             anyhow::bail!("provider is referenced by a routing group");
-        }
-        if self.provider.iter().filter(|p| p.id != id).any(|p| {
-            p.fallback.iter().any(|r| {
-                !r.starts_with("group/")
-                    && self.resolve(r).is_some_and(|(target, _)| target.id == id)
-            })
-        }) {
-            anyhow::bail!("provider is referenced by a provider fallback");
         }
         self.provider.remove(index);
         if self.default_provider == id {
@@ -2384,7 +2354,6 @@ impl Config {
                         .filter(|key| !key.is_empty())
                         .count(),
                     key_cooldown_override_ms: p.key_cooldown_ms,
-                    fallback: p.fallback.clone(),
                     key_cooldown_ms: self.key_cooldown_for(p).as_millis().min(u64::MAX as u128)
                         as u64,
                     routing: p.routing,
@@ -2834,18 +2803,6 @@ impl Config {
         None
     }
 
-    /// The fallback references that follow the provider that first resolved
-    /// `model`. A group owns its whole ordered chain; the provider fallbacks
-    /// inside that chain are deliberately not combined with it.
-    pub fn fallback_references(&self, model: &str, resolved: &ProviderConfig) -> Vec<String> {
-        if (model.starts_with("group/") || model.starts_with("auto/"))
-            && let Some(group) = self.group_by_ref(model)
-        {
-            return group.routes.clone();
-        }
-        resolved.fallback.clone()
-    }
-
     /// Every model the catalog lists, as agents pick them (`provider/model`
     /// or `group/<id>`).
     pub fn catalog(&self) -> Vec<(String, String)> {
@@ -2957,7 +2914,6 @@ base_url = "http://127.0.0.1:1/v1"
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
-            fallback: Vec::new(),
             key_cooldown_ms: None,
             capabilities: Default::default(),
             routing: RoutingPolicy::Rotate,
@@ -3000,7 +2956,6 @@ base_url = "http://127.0.0.1:1/v1"
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
-            fallback: Vec::new(),
             key_cooldown_ms: None,
             capabilities: Default::default(),
             routing: RoutingPolicy::Rotate,
@@ -3051,7 +3006,6 @@ base_url = "http://127.0.0.1:1/v1"
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
-            fallback: Vec::new(),
             key_cooldown_ms: None,
             capabilities: Default::default(),
             routing: RoutingPolicy::Rotate,
@@ -3102,7 +3056,6 @@ base_url = "http://127.0.0.1:1/v1"
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
-            fallback: Vec::new(),
             key_cooldown_ms: None,
             routing: RoutingPolicy::Rotate,
             weights: Vec::new(),
@@ -3146,7 +3099,6 @@ base_url = "http://127.0.0.1:1/v1"
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
-            fallback: Vec::new(),
             key_cooldown_ms: None,
             routing: RoutingPolicy::Rotate,
             weights: Vec::new(),
@@ -3185,7 +3137,6 @@ base_url = "http://127.0.0.1:1/v1"
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
-            fallback: Vec::new(),
             key_cooldown_ms: None,
             routing: RoutingPolicy::Rotate,
             weights: Vec::new(),
@@ -3485,7 +3436,6 @@ base_url = "http://127.0.0.1:1/v1"
                 contexts: Default::default(),
                 outputs: Default::default(),
                 free_models: Default::default(),
-                fallback: vec![],
                 key_cooldown_ms: None,
                 capabilities: Default::default(),
                 routing: RoutingPolicy::Rotate,
@@ -3534,7 +3484,6 @@ base_url = "http://127.0.0.1:1/v1"
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
-            fallback: vec!["backup/other".into()],
             key_cooldown_ms: Some(1_200),
             capabilities: Default::default(),
             routing: RoutingPolicy::Rotate,
@@ -3727,7 +3676,6 @@ affinity = "session"
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
-            fallback: Vec::new(),
             key_cooldown_ms: None,
             capabilities: Default::default(),
             routing: RoutingPolicy::Rotate,
@@ -3847,7 +3795,6 @@ affinity = "session"
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Vec::new(),
-            fallback: Vec::new(),
             key_cooldown_ms: None,
             routing: RoutingPolicy::FreeFirst,
             weights: Vec::new(),
@@ -3886,7 +3833,6 @@ affinity = "session"
                     contexts: Default::default(),
                     outputs: Default::default(),
                     free_models: Vec::new(),
-                    fallback: Vec::new(),
                     key_cooldown_ms: None,
                     routing: RoutingPolicy::Order,
                     weights: Vec::new(),
@@ -3915,7 +3861,6 @@ affinity = "session"
                     contexts: Default::default(),
                     outputs: Default::default(),
                     free_models: vec!["m".into()],
-                    fallback: Vec::new(),
                     key_cooldown_ms: None,
                     routing: RoutingPolicy::Order,
                     weights: Vec::new(),
@@ -3978,7 +3923,6 @@ affinity = "session"
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: vec!["flash-free".into()],
-            fallback: Vec::new(),
             key_cooldown_ms: None,
             routing: RoutingPolicy::Order,
             weights: Vec::new(),
@@ -4216,7 +4160,6 @@ affinity = "session"
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
-            fallback: Vec::new(),
             key_cooldown_ms: None,
             capabilities: Default::default(),
             routing: RoutingPolicy::Rotate,
@@ -4298,10 +4241,6 @@ affinity = "session"
         assert!(config.group_by_ref("solo-a").is_none());
         assert!(config.group_by_ref("auto/other").is_none());
         assert!(config.group_by_ref("daily").is_none());
-        assert_eq!(
-            config.fallback_references("auto/same", &config.provider[0]),
-            vec!["a/same".to_owned(), "b/same".to_owned()]
-        );
     }
 
     #[test]
@@ -4599,7 +4538,6 @@ affinity = "session"
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
-            fallback: Vec::new(),
             key_cooldown_ms: None,
             capabilities: Default::default(),
             routing: RoutingPolicy::Rotate,
@@ -4680,7 +4618,6 @@ mod loop_guard_config_tests {
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
-            fallback: Vec::new(),
             key_cooldown_ms: None,
             capabilities: Default::default(),
             routing: RoutingPolicy::default(),
@@ -4709,7 +4646,6 @@ mod loop_guard_config_tests {
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
-            fallback: Vec::new(),
             key_cooldown_ms: None,
             capabilities: Default::default(),
             routing: RoutingPolicy::default(),

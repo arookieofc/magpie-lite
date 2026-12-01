@@ -23,10 +23,10 @@ Zed ─────────┘   Chat + Responses +
 - **Upstream web-search results**: Anthropic hosted search, Gemini grounding and Responses search actions pass through the shared IR to Anthropic, Gemini and Responses replies, including SSE. Native Anthropic search IDs, block order, errors and encrypted results are retained; only public queries/sources cross providers. Gemini JSON replies retain results from multiple searches. Gemini SSE preserves later grounding/citation updates and deduplicates public queries/sources across cumulative updates; native-only metadata does not fabricate foreign search results. Search starts count as answer activity before arguments/results arrive, preventing unsafe replay; built-in search requests are supported separately below.
 - **Built-in web-search requests**: four client dialects can enable provider-executed search alongside function tools. Native options are retained; bare search intent translates across protocols. Incompatible configured policies fail safely or use a compatible fallback rather than silently dropping restrictions. OpenRouter Chat uses its web plugin; xAI Responses omits the OpenAI sources include.
 - **Providers** from one TOML file: Chat-compatible, Responses-compatible, Anthropic, or Gemini upstreams; console CRUD, bounded model discovery and connection checks, credential rotation and cooldown editing with immediate runtime updates
-- **Model routing**: `deepseek/deepseek-chat` by provider id, `group/daily-coding` route chains with process-local `order`, `rotate`, `usage`, or smooth weighted `weight` scheduling, bare names by provider model lists, default provider fallback, and optional conversation affinity (`auto`, `session`, `turn`, `off`); a busy patience (`--patience` seconds, unset 60, negative off, above 240 takes 240) keeps re-asking the members while every one of them is busy or transiently overloaded instead of failing the turn, with each ask-again counted on the request's record (`replans`, `replan_waited_ms`)
+- **Model routing**: `deepseek/deepseek-chat` by provider id, `group/daily-coding` route chains with process-local `order`, `rotate`, `usage`, or smooth weighted `weight` scheduling, bare names by provider model lists with a default provider as the last resort, and optional conversation affinity (`auto`, `session`, `turn`, `off`); a busy patience (`--patience` seconds, unset 60, negative off, above 240 takes 240) keeps re-asking the members while every one of them is busy or transiently overloaded instead of failing the turn, with each ask-again counted on the request's record (`replans`, `replan_waited_ms`)
 - **Multi-key pools**: repeat `--api-key`; rejected/rate-limited keys are retried before route fallback, and `402`/`429` starts a cooldown from `Retry-After`, common duration/reset headers, absolute reset timestamps, or JSON error-body retry delays (60s fallback, per-provider `key_cooldown_ms` / `--key-cooldown-ms` override; `0` disables it). A per-provider `routing` policy spreads a pool by `order`, `rotate` (default), `usage` (least-recently-served token load), or `weight` (smooth weighted round-robin over per-key `--key-weight` shares of `0`-`1000`, cooling keys skipped)
 - **Conversation affinity**: keep a conversation on the provider key slot that answered it so the vendor's prompt cache can keep hitting. `auto` follows the routing policy (`rotate` starts new turns elsewhere; other policies stick), `session` keeps every turn, `turn` keeps only while tool results are coming back, and `off` disables it. The decision is per provider key slot, persisted in `affinity.json` beside the config, and is not account/subscription affinity; see the CLI `--affinity` option and console selectors.
-- **Failover**: ordered provider fallbacks and routing-group routes, tried before any reply bytes are streamed when the active provider is rate limited, out of quota, overloaded, or unreachable
+- **Failover**: routing-group routes, tried in order before any reply bytes are streamed when the active member is rate limited, out of quota, overloaded, or unreachable. Providers have no fallback of their own; compose one into a group to fail over.
 - **Local authentication**: every non-health route requires the configured token as Bearer, Anthropic `x-api-key`, or Gemini `x-goog-api-key`; `/health` stays public
 - **Separate web frontend**: run the React console independently from the Rust gateway (`cd crates/app && npm install && npm run dev`); Vite proxies API calls to `http://127.0.0.1:3426` by default, and a production build is written to `crates/app/ui/dist` for static hosting. The browser supplies the configured gateway token; the gateway serves APIs only and no longer embeds a UI.
 - **Request statistics**: token-protected `/stats`, `/config`, and `magpie-lite stats` show provider and per-key totals, token usage, statuses, latency, active secret-free key cooldowns, and recent request metadata (including which key slot served it, never the key); `recent_usage` adds provider/model aggregates over the recent window; `/stats?from=<unix-ms>&to=<unix-ms>` can filter that recent portion (`from` inclusive, `to` exclusive), and the protected web console exposes the same local-time range controls with validation, clear, and auto-refresh preservation; optional sanitized JSONL history keeps the window across restarts while process totals stay process-local
@@ -46,7 +46,7 @@ supported modes, native-only policies, and hosted-search boundary.
 ```sh
 cargo build --release
 
-# add a fallback provider before referencing it
+# add a second provider to put in the group chain below
 magpie-lite provider add kimi \
   --base-url https://api.moonshot.cn/v1 \
   --api-key sk-kimi... --models moonshot-v1-128k
@@ -56,8 +56,7 @@ magpie-lite provider add deepseek \
   --base-url https://api.deepseek.com/v1 \
   --api-key sk-one... --api-key sk-two... \
   --routing weight --key-weight 3 --key-weight 1 --affinity auto \
-  --models deepseek-chat deepseek-reasoner --default \
-  --fallback kimi/moonshot-v1-128k
+  --models deepseek-chat deepseek-reasoner --default
 
 # known vendors (OpenAI, Anthropic, DeepSeek, Moonshot, Gemini, xAI,
 # OpenRouter, Groq, SiliconFlow, Azure OpenAI) prefill capability
@@ -151,7 +150,7 @@ keepalive. Both appear in protected GET `/config`; edit the TOML and restart to
 change them. Requests pin all streaming settings when they begin.
 
 Only `: keepalive\n` is sent (no extra blank line), not opening model/usage from
-an attempt that may still fail over. Key, provider and group fallback remain
+an attempt that may still fail over. Key retries and group fallback remain
 available before actual content, Responses opening release, or buffering safety
 bounds commit an attempt. Fast HTTP failures retain their status; once a comment has sent
 HTTP 200/SSE headers, a later HTTP failure becomes one protocol stream error,
@@ -252,16 +251,16 @@ The same API is available to other interfaces:
 |---|---|---|
 | POST | `/config/providers` | Provider JSON with id, protocol, base_url, optional capabilities, api_keys and models; 201 |
 | PUT | `/config/providers/{id}` | Same body; omit `api_keys` to preserve saved credentials, use `[]` to clear them; omit `capabilities` to preserve metadata, use `{}` to clear it; 200 |
-| DELETE | `/config/providers/{id}` | 200; deletion is rejected while a group or fallback still references the provider |
+| DELETE | `/config/providers/{id}` | 200; deletion is rejected while a group still references the provider |
 
-Optional fields include `name`, `models`, `fallback`, `key_cooldown_ms`, `make_default`, and `capabilities`. Capability metadata accepts `supported_protocols` (`chat`, `responses`, `anthropic`, `gemini`) plus nullable `streaming`, `tools`, and `vision` booleans. An empty protocol list means the configured protocol; a non-empty list must include it and contain no duplicates. `null` means unknown, not unsupported. This metadata is currently for management/UI and does not change request translation or prove a live vendor feature probe. PUT replaces metadata: omitted lists become empty and an omitted/null cooldown inherits the gateway default. Only `api_keys` and `capabilities` have preserve-on-omission semantics (null also preserves for keys; `{}` explicitly clears capabilities). `make_default: true` selects the provider; false keeps the current default. Creating the first provider selects it automatically. Deleting the default selects the first remaining provider, or clears the default when none remain.
-IDs permit ASCII letters, digits, hyphens and underscores; `group` is reserved. Base URLs require HTTP/HTTPS without embedded credentials, query strings, fragments or whitespace. Fallbacks name existing `provider/model`, `group/id`, or listed bare model IDs. CLI writes use the same validation and reference checks; adding a local provider may omit `--api-key`. As with the existing add command, CLI updates replace the supplied provider including its key pool.
+Optional fields include `name`, `models`, `embeddings`, `rerankers`, `ocrs`, `key_cooldown_ms`, `make_default`, and `capabilities`. Capability metadata accepts `supported_protocols` (`chat`, `responses`, `anthropic`, `gemini`) plus nullable `streaming`, `tools`, and `vision` booleans. An empty protocol list means the configured protocol; a non-empty list must include it and contain no duplicates. `null` means unknown, not unsupported. This metadata is currently for management/UI and does not change request translation or prove a live vendor feature probe. PUT replaces metadata: omitted lists become empty and an omitted/null cooldown inherits the gateway default. Only `api_keys` and `capabilities` have preserve-on-omission semantics (null also preserves for keys; `{}` explicitly clears capabilities). `make_default: true` selects the provider; false keeps the current default. Creating the first provider selects it automatically. Deleting the default selects the first remaining provider, or clears the default when none remain.
+IDs permit ASCII letters, digits, hyphens and underscores; `group` is reserved. Base URLs require HTTP/HTTPS without embedded credentials, query strings, fragments or whitespace. Group routes name existing `provider/model`, `group/id`, or listed bare model IDs. CLI writes use the same validation and reference checks; adding a local provider may omit `--api-key`. As with the existing add command, CLI updates replace the supplied provider including its key pool.
 
 `/config` returns `credential_count` (zero for no upstream auth), effective `key_cooldown_ms`, and nullable `key_cooldown_override_ms`. Endpoint/protocol/key-pool changes start a new process-local rotation schedule; metadata changes keep active cooldowns. A delayed quota rejection from an old request cannot cool a replacement key. Credentials remain in the local TOML file; a separate secret store is still planned.
 
 GET `/config` and successful provider/group edits return a numeric `revision` and a quoted `ETag` (for example, `"2"`). Send that ETag as `If-Match` on POST/PUT/DELETE to reject stale writes with 409 without changing memory or disk. Bare numeric revisions are also accepted; malformed values return 400. Omitting the header or using `*` keeps legacy unconditional updates. The console sends its latest loaded revision. Revisions are persisted in the atomically replaced TOML document under the reserved `__magpie_lite.revision` table, so a gateway restart cannot reset the concurrency token. Legacy files without metadata start at revision 1. Gateway writes also take a bounded lock at `<config-path>.lock`; a lock held by another gateway returns 409.
 
-Provider and group create/update/delete also accept an optional `Idempotency-Key` header (up to 200 bytes). For the same scope, key, and token-keyed HMAC-SHA256 request digest, the gateway replays the original secret-free snapshot without incrementing the revision; reusing a key with a different request returns 409. Entries are stored in `<config-path>.idempotency.json`, retaining the most recent 256 committed operations. The ledger never stores the token, provider credentials, or raw request body. A pending entry left by a crash fails closed with 409 rather than risking a duplicate write. Successful edits return the secret-free `/config` snapshot. Invalid provider IDs, protocols, URLs, models, keys, and fallback routes return 400. Duplicate providers return 409; missing providers return 404. Changes are persisted through the same atomic config update used by routing groups.
+Provider and group create/update/delete also accept an optional `Idempotency-Key` header (up to 200 bytes). For the same scope, key, and token-keyed HMAC-SHA256 request digest, the gateway replays the original secret-free snapshot without incrementing the revision; reusing a key with a different request returns 409. Entries are stored in `<config-path>.idempotency.json`, retaining the most recent 256 committed operations. The ledger never stores the token, provider credentials, or raw request body. A pending entry left by a crash fails closed with 409 rather than risking a duplicate write. Successful edits return the secret-free `/config` snapshot. Invalid provider IDs, protocols, URLs, models, and keys return 400. Duplicate providers return 409; missing providers return 404. Changes are persisted through the same atomic config update used by routing groups.
 
 ## Discovering models and testing providers
 
@@ -289,7 +288,7 @@ The draft uses the provider-edit fields above. An omitted/null `api_keys` reuses
 credentials of the saved provider with the same ID; explicit keys replace them
 for this operation only, and `[]` sends no authentication. Unknown IDs with no
 keys are unauthenticated. Checks validate the draft endpoint/keys/model without
-requiring its unsaved fallback references to resolve. They work even when the
+requiring other saved references to resolve. They work even when the
 server was started without a writable configuration path.
 
 Catalog endpoints are `/models` for Chat/Responses, `/v1/models` for Anthropic,
@@ -346,7 +345,7 @@ gateway-wide first-content/read-idle/progress limits still apply. Text, reasonin
 tool output commit the candidate. Releasing opening metadata via safety bounds
 or the Responses hold budget also commits it, preventing any subsequent replay.
 Usage, comments and empty text do not satisfy the content test. Nonstreaming
-requests, ordinary provider fallback and already-known non-2xx HTTP error bodies
+requests and already-known non-2xx HTTP error bodies
 are not governed by this group budget. Configuration is pinned per request.
 See `docs/stream-lifecycle.md` for the tested lifecycle and remaining gaps.
 
@@ -359,8 +358,7 @@ The following endpoints require the same local token as inference routes:
 | DELETE | `/config/groups/{id}` | No body; 200 |
 
 Successful edits return the secret-free `/config` snapshot. Invalid input returns
-400, missing groups 404, duplicate IDs or referenced group deletions 409. A provider
-fallback that names a group must be changed before that group can be deleted.
+400, missing groups 404, and duplicate IDs 409.
 
 Changes are written to the selected `--config` file (or the standard config path)
 using a temporary file and replacement, then become visible to new requests and

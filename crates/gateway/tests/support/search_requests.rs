@@ -242,61 +242,55 @@ async fn search_requests_untranslatable_options_return_400_without_network_or_ke
 
 #[tokio::test]
 async fn search_requests_skip_incompatible_key_pools_and_preserve_options_on_native_fallback() {
-    for grouped in [false, true] {
-        for stream in [false, true] {
-            let script = if stream {
-                search_frame(Protocol::Responses) + completion(Protocol::Responses)
-            } else {
-                search_reply(Protocol::Responses).to_string()
-            };
-            let f = Fixture::with_config(
-                Protocol::Anthropic,
-                vec![script.clone(), script],
-                Ending::Eof,
-                |config| {
-                    configure_timeout_fallback(config, grouped);
-                    config.provider[1].protocol = Protocol::Responses;
-                },
-            )
-            .await;
-            let model = if grouped {
-                "group/daily"
-            } else {
-                "mock/up-model"
-            };
-            let (path, mut body) = client_request(Protocol::Responses, model, stream);
-            let tool = json!({"type":"web_search", "filters":{"allowed_domains":["private.invalid"]},"search_context_size":"low"});
-            body["tools"] = json!([tool]);
-            let response = post(&f, &path, &body).await;
-            assert_eq!(response.status(), 200);
-            let reply = text(response).await;
-            assert_search_output(&reply, Protocol::Responses);
-            if stream {
-                assert_completed(&reply, Protocol::Responses);
-            }
-            assert_eq!(*f.attempts.lock().unwrap(), [1]);
-            assert_eq!(*f.sent_models.lock().unwrap(), ["backup-model"]);
-            assert_eq!(f.sent_bodies.lock().unwrap()[0]["tools"], json!([tool]));
-            let record = f.record().await;
-            assert_eq!(record["provider"], "spare");
-            assert_eq!(record["status"], "ok");
-            assert_eq!(record["usage"]["input"], 7);
-            assert!(
-                f.state
-                    .key_rotation
-                    .cooldown_snapshot(&f.state.config.current())
-                    .is_empty()
-            );
-            assert!(
-                !f.log
-                    .lock()
-                    .unwrap()
-                    .snapshot()
-                    .providers
-                    .contains_key("mock")
-            );
-            f.assert_released().await;
+    for stream in [false, true] {
+        let script = if stream {
+            search_frame(Protocol::Responses) + completion(Protocol::Responses)
+        } else {
+            search_reply(Protocol::Responses).to_string()
+        };
+        let f = Fixture::with_config(
+            Protocol::Anthropic,
+            vec![script.clone(), script],
+            Ending::Eof,
+            |config| {
+                configure_timeout_fallback(config, true);
+                config.provider[1].protocol = Protocol::Responses;
+            },
+        )
+        .await;
+        let model = "group/daily";
+        let (path, mut body) = client_request(Protocol::Responses, model, stream);
+        let tool = json!({"type":"web_search", "filters":{"allowed_domains":["private.invalid"]},"search_context_size":"low"});
+        body["tools"] = json!([tool]);
+        let response = post(&f, &path, &body).await;
+        assert_eq!(response.status(), 200);
+        let reply = text(response).await;
+        assert_search_output(&reply, Protocol::Responses);
+        if stream {
+            assert_completed(&reply, Protocol::Responses);
         }
+        assert_eq!(*f.attempts.lock().unwrap(), [1]);
+        assert_eq!(*f.sent_models.lock().unwrap(), ["backup-model"]);
+        assert_eq!(f.sent_bodies.lock().unwrap()[0]["tools"], json!([tool]));
+        let record = f.record().await;
+        assert_eq!(record["provider"], "spare");
+        assert_eq!(record["status"], "ok");
+        assert_eq!(record["usage"]["input"], 7);
+        assert!(
+            f.state
+                .key_rotation
+                .cooldown_snapshot(&f.state.config.current())
+                .is_empty()
+        );
+        assert!(
+            !f.log
+                .lock()
+                .unwrap()
+                .snapshot()
+                .providers
+                .contains_key("mock")
+        );
+        f.assert_released().await;
     }
 }
 

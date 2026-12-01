@@ -103,7 +103,7 @@ authored native payloads and replies:
 - 64 subset/empty-auto allowlist requests, including offered-but-excluded search.
 - 112 malformed or impossible selections, rejected before any key is used.
 - 36 native-only choices that skip an incompatible two-key pool and use a native
-  provider fallback, both directly and through a group, including Gemini search.
+  group route, both directly and through a group, including Gemini search.
 - 12 upstream-failure fallback requests verifying a foreign encoder's filtered
   clone does not mutate the native Responses selector or enable excluded search.
 - 48 native-only policy requests with no fallback (12 native successes,

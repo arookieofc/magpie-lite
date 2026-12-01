@@ -367,7 +367,6 @@ async fn spawn_gateway_with_scope(
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
-            fallback: Vec::new(),
             key_cooldown_ms: None,
             capabilities: Default::default(),
             routing: RoutingPolicy::Rotate,
@@ -1139,8 +1138,8 @@ async fn group_fails_over_a_request_shape() {
     // Alone, the shape error is the agent's, and a retry asks it again:
     // the shape failure never rests the member.
     let solo = spawn_gateway_with_group(a, b, RoutingPolicy::Order).await;
-    // Replace b's base with a's by building a one-member config: reuse
-    // the fallback helper's shape through a provider fallback chain.
+    // Ask the member directly so the shape error has no group route
+    // left to fail over to.
     let resp = client
         .post(format!("{solo}/v1/chat/completions"))
         .bearer_auth("magpie-lite")
@@ -1453,7 +1452,7 @@ async fn retired_model_falls_back_to_another_provider() {
         .post(format!("{gw}/v1/chat/completions"))
         .bearer_auth("magpie-lite")
         .json(&json!({
-            "model": "gone/mock-model",
+            "model": "group/failover",
             "stream": true,
             "messages": [{"role": "user", "content": "Weather?"}]
         }))
@@ -1504,7 +1503,7 @@ async fn retired_model_leaves_the_catalog_until_it_answers() {
         .post(format!("{gw}/v1/chat/completions"))
         .bearer_auth("magpie-lite")
         .json(&json!({
-            "model": "catalog-gone/mock-model",
+            "model": "group/failover",
             "messages": [{"role": "user", "content": "Weather?"}]
         }))
         .send()
@@ -1594,7 +1593,6 @@ async fn spawn_zen_pair(replies: Vec<(u16, Value)>) -> (String, Arc<Mutex<usize>
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
-            fallback: Vec::new(),
             key_cooldown_ms: None,
             capabilities: Default::default(),
             routing: RoutingPolicy::Order,
@@ -1730,7 +1728,7 @@ async fn edge_firewall_block_falls_back_and_says_what_happened() {
         .post(format!("{gw}/v1/chat/completions"))
         .bearer_auth("magpie-lite")
         .json(&json!({
-            "model": "primary/mock-model",
+            "model": "group/failover",
             "messages": [{"role": "user", "content": "Weather?"}]
         }))
         .send()
@@ -1993,7 +1991,7 @@ async fn spawn_forbidden_mock(message: &'static str) -> (String, Arc<Mutex<Vec<S
 }
 
 async fn spawn_gateway_with_key_pool(primary: String, backup: Option<String>) -> String {
-    let mut fallback = Vec::new();
+    let mut groups = Vec::new();
     let mut providers = vec![ProviderConfig {
         id: "primary".into(),
         name: "Primary".into(),
@@ -2008,7 +2006,6 @@ async fn spawn_gateway_with_key_pool(primary: String, backup: Option<String>) ->
         contexts: Default::default(),
         outputs: Default::default(),
         free_models: Default::default(),
-        fallback: Vec::new(),
         key_cooldown_ms: None,
         capabilities: Default::default(),
         routing: RoutingPolicy::Rotate,
@@ -2024,7 +2021,6 @@ async fn spawn_gateway_with_key_pool(primary: String, backup: Option<String>) ->
         key_limits: Vec::new(),
     }];
     if let Some(backup) = backup {
-        fallback.push("backup/mock-model".into());
         providers.push(ProviderConfig {
             id: "backup".into(),
             name: "Backup".into(),
@@ -2039,7 +2035,6 @@ async fn spawn_gateway_with_key_pool(primary: String, backup: Option<String>) ->
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
-            fallback: Vec::new(),
             key_cooldown_ms: None,
             capabilities: Default::default(),
             routing: RoutingPolicy::Rotate,
@@ -2054,8 +2049,23 @@ async fn spawn_gateway_with_key_pool(primary: String, backup: Option<String>) ->
             pin_upstream: false,
             key_limits: Vec::new(),
         });
+        groups.push(GroupConfig {
+            id: "failover".into(),
+            name: "Failover".into(),
+            routes: vec!["primary/mock-model".into(), "backup/mock-model".into()],
+            rules: Vec::new(),
+            classifier: String::new(),
+            effort: String::new(),
+            levels: Vec::new(),
+            pick: String::new(),
+            auto: false,
+            weights: Vec::new(),
+            routing: RoutingPolicy::Order,
+            first_token_timeout_ms: 0,
+            affinity: Default::default(),
+            patience_s: None,
+        });
     }
-    providers[0].fallback = fallback;
 
     let config = Config {
         port: 0,
@@ -2076,7 +2086,7 @@ async fn spawn_gateway_with_key_pool(primary: String, backup: Option<String>) ->
         no_auto_groups: false,
         vision: None,
         provider: providers,
-        group: Vec::new(),
+        group: groups,
     };
     let requests = request_log(&config);
     let state = Arc::new(AppState {
@@ -2139,7 +2149,6 @@ async fn spawn_gateway_with_fallback_named(
                 contexts: Default::default(),
                 outputs: Default::default(),
                 free_models: Default::default(),
-                fallback: vec![format!("{backup_id}/mock-model")],
                 key_cooldown_ms: None,
                 capabilities: Default::default(),
                 routing: RoutingPolicy::Rotate,
@@ -2168,7 +2177,6 @@ async fn spawn_gateway_with_fallback_named(
                 contexts: Default::default(),
                 outputs: Default::default(),
                 free_models: Default::default(),
-                fallback: Vec::new(),
                 key_cooldown_ms: None,
                 capabilities: Default::default(),
                 routing: RoutingPolicy::Rotate,
@@ -2184,7 +2192,25 @@ async fn spawn_gateway_with_fallback_named(
                 key_limits: Vec::new(),
             },
         ],
-        group: Vec::new(),
+        group: vec![GroupConfig {
+            id: "failover".into(),
+            name: "Failover".into(),
+            routes: vec![
+                format!("{primary_id}/mock-model"),
+                format!("{backup_id}/mock-model"),
+            ],
+            rules: Vec::new(),
+            classifier: String::new(),
+            effort: String::new(),
+            levels: Vec::new(),
+            pick: String::new(),
+            auto: false,
+            weights: Vec::new(),
+            routing: RoutingPolicy::Order,
+            first_token_timeout_ms: 0,
+            affinity: Default::default(),
+            patience_s: None,
+        }],
     };
     let requests = request_log(&config);
     let state = Arc::new(AppState {
@@ -2238,7 +2264,6 @@ async fn spawn_gateway_with_same_provider_group(upstream: String) -> String {
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
-            fallback: Vec::new(),
             key_cooldown_ms: None,
             capabilities: Default::default(),
             routing: RoutingPolicy::Rotate,
@@ -2352,7 +2377,6 @@ async fn spawn_gateway_with_group_routes(
                 contexts: Default::default(),
                 outputs: Default::default(),
                 free_models: Default::default(),
-                fallback: Vec::new(),
                 key_cooldown_ms: None,
                 capabilities: Default::default(),
                 routing: RoutingPolicy::Rotate,
@@ -2381,7 +2405,6 @@ async fn spawn_gateway_with_group_routes(
                 contexts: Default::default(),
                 outputs: Default::default(),
                 free_models: Default::default(),
-                fallback: Vec::new(),
                 key_cooldown_ms: None,
                 capabilities: Default::default(),
                 routing: RoutingPolicy::Rotate,
@@ -2569,7 +2592,7 @@ async fn retryable_primary_falls_back_before_streaming() {
         .post(format!("{gw}/v1/chat/completions"))
         .bearer_auth("magpie-lite")
         .json(&json!({
-            "model": "primary/mock-model",
+            "model": "group/failover",
             "stream": true,
             "messages": [{"role": "user", "content": "Weather?"}]
         }))
@@ -2940,7 +2963,7 @@ async fn provider_level_failure_skips_the_rest_of_the_key_pool() {
         .post(format!("{gw}/v1/chat/completions"))
         .bearer_auth("magpie-lite")
         .json(&json!({
-            "model": "primary/mock-model",
+            "model": "group/failover",
             "messages": [{"role": "user", "content": "Weather?"}]
         }))
         .send()
@@ -3628,7 +3651,6 @@ async fn spawn_gateway_with_models(
         contexts: Default::default(),
         outputs: outputs.into_iter().collect(),
         free_models: Vec::new(),
-        fallback: Vec::new(),
         key_cooldown_ms: None,
         capabilities: Default::default(),
         routing: RoutingPolicy::Rotate,

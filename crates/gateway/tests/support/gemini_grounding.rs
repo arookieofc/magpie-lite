@@ -215,43 +215,39 @@ async fn grounding_state_overflow_after_search_errors_once_without_retry_or_succ
 #[tokio::test]
 async fn citation_only_grounding_does_not_satisfy_first_content_or_prevent_timeout_fallback() {
     for client in PROTOCOLS {
-        for grouped in [false, true] {
-            let f = Fixture::with_config(
-                Protocol::Gemini,
-                vec![
-                    frame(&citations()),
-                    prefix(Protocol::Gemini) + completion(Protocol::Gemini),
-                ],
-                Ending::PerSlot(vec![
-                    Ending::Paced(vec![(
-                        Duration::from_millis(600),
-                        frame(&initial()) + completion(Protocol::Gemini),
-                    )]),
-                    Ending::Hold,
-                ]),
-                |config| {
-                    configure_timeout_fallback(config, grouped);
-                    config.stream_first_content_timeout_ms = 150;
-                    config.stream_idle_timeout_ms = 1500;
-                    if grouped {
-                        config.group[0].first_token_timeout_ms = 150;
-                    }
-                },
-            )
-            .await;
-            let wire = body(f.request_model(client, route(grouped)).await).await;
-            assert_completed(&wire, client);
-            assert!(wire.contains("partial"), "{wire}");
-            assert!(
-                !wire.contains(ATTRIBUTION),
-                "opening metadata from discarded attempt: {wire}"
-            );
-            assert!(!wire.contains(QUERY));
-            assert_eq!(*f.attempts.lock().unwrap(), [0, 1]);
-            assert_eq!(*f.sent_models.lock().unwrap(), ["up-model", "backup-model"]);
-            assert_eq!(f.record().await["status"], "ok");
-            f.assert_released().await;
-        }
+        let f = Fixture::with_config(
+            Protocol::Gemini,
+            vec![
+                frame(&citations()),
+                prefix(Protocol::Gemini) + completion(Protocol::Gemini),
+            ],
+            Ending::PerSlot(vec![
+                Ending::Paced(vec![(
+                    Duration::from_millis(600),
+                    frame(&initial()) + completion(Protocol::Gemini),
+                )]),
+                Ending::Hold,
+            ]),
+            |config| {
+                configure_timeout_fallback(config, true);
+                config.stream_first_content_timeout_ms = 150;
+                config.stream_idle_timeout_ms = 1500;
+                config.group[0].first_token_timeout_ms = 150;
+            },
+        )
+        .await;
+        let wire = body(f.request_model(client, route(true)).await).await;
+        assert_completed(&wire, client);
+        assert!(wire.contains("partial"), "{wire}");
+        assert!(
+            !wire.contains(ATTRIBUTION),
+            "opening metadata from discarded attempt: {wire}"
+        );
+        assert!(!wire.contains(QUERY));
+        assert_eq!(*f.attempts.lock().unwrap(), [0, 1]);
+        assert_eq!(*f.sent_models.lock().unwrap(), ["up-model", "backup-model"]);
+        assert_eq!(f.record().await["status"], "ok");
+        f.assert_released().await;
     }
 }
 

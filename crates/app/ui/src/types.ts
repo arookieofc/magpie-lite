@@ -174,7 +174,6 @@ export interface ProviderConfig {
   key_count: number;
   credential_count: number;
   key_cooldown_override_ms?: number | null;
-  fallback: string[];
   key_cooldown_ms: number;
   routing: string;
   weights?: number[];

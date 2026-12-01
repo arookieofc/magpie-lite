@@ -93,7 +93,7 @@ or installed Agent-version compatibility.
 
 Streaming fixtures are additionally compared with upstream `stream_error_open_test.go`
 and `canceled_usage_test.go`. Held-open HTTP-200 rate-limit events can now retry
-before content, across keys, fallback providers and groups; invalid requests and
+before content, across keys and group routes; invalid requests and
 committed text/reasoning/tool calls do not replay. Tests distinguish real
 after-header HTTP disconnects from explicit pending-handler task cancellation.
 Separate real HTTP/1.1 pre-header socket fixtures now prove automatic cancellation

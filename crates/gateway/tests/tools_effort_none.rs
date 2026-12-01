@@ -123,7 +123,6 @@ fn provider(id: &str, name: &str, base: &str) -> ProviderConfig {
         contexts: Default::default(),
         outputs: Default::default(),
         free_models: Default::default(),
-        fallback: Vec::new(),
         key_cooldown_ms: None,
         capabilities: Default::default(),
         routing: RoutingPolicy::Rotate,

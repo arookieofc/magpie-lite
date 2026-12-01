@@ -769,7 +769,6 @@ mod tests {
                     contexts: Default::default(),
                     outputs: Default::default(),
                     free_models: Default::default(),
-                    fallback: vec![],
                     key_cooldown_ms: None,
                     capabilities: Default::default(),
                     routing: RoutingPolicy::Rotate,
@@ -904,7 +903,6 @@ mod tests {
                             contexts: Default::default(),
                             outputs: Default::default(),
                             free_models: Default::default(),
-                            fallback: vec![],
                             key_cooldown_ms: None,
                             capabilities: Default::default(),
                             routing: RoutingPolicy::Rotate,
@@ -1033,7 +1031,6 @@ mod tests {
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
-            fallback: Vec::new(),
             key_cooldown_ms: None,
             capabilities: Default::default(),
             routing: RoutingPolicy::Rotate,
@@ -1071,7 +1068,8 @@ mod tests {
         assert_eq!(store.current().provider.len(), 2);
         assert_eq!(store.current().provider[0].name, "renamed");
         assert_eq!(
-            store.current().provider[0].key_generation, generation,
+            store.current().provider[0].key_generation,
+            generation,
             "an unchanged endpoint keeps its cooldown schedule"
         );
         assert_eq!(

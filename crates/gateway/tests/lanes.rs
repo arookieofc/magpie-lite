@@ -98,7 +98,6 @@ fn provider(id: &str, url: String) -> ProviderConfig {
         contexts: BTreeMap::new(),
         outputs: Default::default(),
         free_models: Default::default(),
-        fallback: Vec::new(),
         key_cooldown_ms: None,
         capabilities: Default::default(),
         routing: RoutingPolicy::Order,
@@ -445,81 +444,6 @@ async fn a_minutes_worth_sent_is_answered_with_retry_after() {
         headers.get("retry-after").is_some(),
         "a minute-bound refusal carries Retry-After"
     );
-}
-
-/// Waiting is not failing: a queued request on one key is never passed to a
-/// fallback for want of a slot.
-#[tokio::test]
-async fn a_queued_request_is_never_sent_to_a_fallback_for_want_of_a_slot() {
-    let slow = Member::new(Duration::from_millis(300));
-    let fast = Member::new(Duration::ZERO);
-    let mut primary = provider("primary", upstream(slow.clone()).await);
-    primary.max_concurrency = Some(1);
-    let fallback = provider("fallback", upstream(fast.clone()).await);
-    primary.fallback = vec!["fallback/mock-model".into()];
-    let (gw, _state) = gateway_with_fallback(primary, fallback).await;
-
-    let first = tokio::spawn(ask(gw.clone(), "primary/mock-model"));
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    let second = tokio::spawn(ask(gw.clone(), "primary/mock-model"));
-
-    let (s1, _h1, b1) = first.await.unwrap();
-    let (s2, _h2, b2) = second.await.unwrap();
-    assert_eq!(s1, StatusCode::OK, "{b1}");
-    assert_eq!(s2, StatusCode::OK, "{b2}");
-    assert_eq!(slow.asked(), 2);
-    assert_eq!(
-        fast.asked(),
-        0,
-        "a fallback answered a request only queued on the first"
-    );
-}
-
-/// A gateway whose first provider names `fallback/mock-model` as its
-/// fallback, separate from the group.
-async fn gateway_with_fallback(
-    primary: ProviderConfig,
-    fallback: ProviderConfig,
-) -> (String, Arc<AppState>) {
-    let config = Config {
-        port: 0,
-        token: "magpie-lite".into(),
-        admin_token: String::new(),
-        key_cooldown_ms: 60_000,
-        stream_first_content_timeout_ms: Config::default().stream_first_content_timeout_ms,
-        stream_idle_timeout_ms: Config::default().stream_idle_timeout_ms,
-        stream_progress_timeout_ms: Config::default().stream_progress_timeout_ms,
-        stream_keepalive_interval_ms: Config::default().stream_keepalive_interval_ms,
-        stream_keepalive_max_silence_ms: Config::default().stream_keepalive_max_silence_ms,
-        stream_responses_hold_timeout_ms: Config::default().stream_responses_hold_timeout_ms,
-        stream_loop_guard: Config::default().stream_loop_guard,
-        history_path: None,
-        pricing: Default::default(),
-        default_provider: primary.id.clone(),
-        hidden_auto_groups: Vec::new(),
-        no_auto_groups: false,
-        vision: None,
-        provider: vec![primary, fallback],
-        group: Vec::new(),
-    };
-    let state = Arc::new(AppState {
-        config: ConfigStore::new(config, None),
-        http: magpie_gateway::upstream::http_client().unwrap(),
-        requests: Arc::new(Mutex::new(RequestLog::default())),
-        key_rotation: KeyRotator::default(),
-        affinity: magpie_gateway::AffinityStore::default(),
-        lanes: magpie_gateway::lanes::Lanes::default(),
-        rpms: magpie_gateway::lanes::Rpms::default(),
-    });
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn({
-        let state = state.clone();
-        async move { axum::serve(listener, build_router(state)).await.unwrap() }
-    });
-    (format!("http://{addr}"), state)
 }
 
 /// Free first spends the member whose model the user declared free before

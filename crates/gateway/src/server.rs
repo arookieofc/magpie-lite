@@ -626,19 +626,8 @@ fn place_group(
 }
 
 /// Remove a group: one the user wrote is gone; one magpie found hides
-/// until brought back, unless a provider fallback still names it.
+/// until brought back.
 fn remove_group(config: &mut crate::config::Config, id: &str) -> Result<(), (StatusCode, String)> {
-    let reference = format!("group/{id}");
-    if config
-        .provider
-        .iter()
-        .any(|provider| provider.fallback.contains(&reference))
-    {
-        return Err((
-            StatusCode::CONFLICT,
-            "group is referenced by a provider fallback".to_owned(),
-        ));
-    }
     if let Some(index) = config.group.iter().position(|group| group.id == id) {
         config.group.remove(index);
     } else if config.group(id).is_some() {
@@ -1746,15 +1735,14 @@ fn prepare(
     ))
 }
 
-/// The initial provider followed by its fallback references, each resolved
-/// with the ordinary model rules. Every route carries its own rotated key
-/// pool. Chains are deliberately one level deep: `fallback` says where this
-/// model goes next, not how to build a graph.
+/// The initial provider followed by the rest of a routing group, each
+/// resolved with the ordinary model rules. Every route carries its own
+/// rotated key pool. A direct provider/model request has no chain: fallback
+/// is a group feature, not a provider one.
 fn upstream_routes(
     config: &Config,
     key_rotation: &crate::config::KeyRotator,
     initial: UpstreamRoute,
-    requested_model: &str,
     group_plan: Option<&GroupRoutePlan>,
 ) -> Vec<UpstreamRoute> {
     let initial_keys = initial
@@ -1773,12 +1761,9 @@ fn upstream_routes(
         ..initial
     };
     let mut out = vec![initial.clone()];
-    // Ordinary provider fallbacks are provider-level: once a provider has
-    // been attempted, its other fallback models must not create a loop. A
-    // routing group is different: each configured provider/model pair is an
-    // independent route, so one provider can intentionally contribute more
-    // than one model to the same group.
-    let mut seen_providers = HashSet::from([initial.provider.id.clone()]);
+    // Each configured provider/model pair is an independent route, so one
+    // provider can intentionally contribute more than one model to the same
+    // group.
     let mut seen_group_routes = HashSet::from([(
         initial.provider.id.clone(),
         initial.model.clone(),
@@ -1795,16 +1780,10 @@ fn upstream_routes(
             plan.routes
                 .iter()
                 .skip(1)
-                .map(|(index, route)| (Some(*index), route.clone()))
+                .map(|(index, route)| (*index, route.clone()))
                 .collect::<Vec<_>>()
         })
-        .unwrap_or_else(|| {
-            config
-                .fallback_references(requested_model, &initial.provider)
-                .into_iter()
-                .map(|route| (None, route))
-                .collect()
-        });
+        .unwrap_or_default();
     for (group_route_index, reference) in fallback_references.drain(..) {
         // The vendor is asked for the model's own id; a fixed effort rides
         // the route for the send, and tells same-model members apart.
@@ -1812,47 +1791,25 @@ fn upstream_routes(
             tracing::warn!("fallback `{reference}` does not resolve; skipping");
             continue;
         };
-        if let Some(route_index) = group_route_index {
-            if !seen_group_routes.insert((provider.id.clone(), model.clone(), effort.clone())) {
-                continue;
-            }
-            let api_keys = key_rotation.rotate_routed(
-                &provider.id,
-                provider.key_generation,
-                provider.routing,
-                &provider.api_key_pool(),
-                &provider.key_weights(),
-            );
-            out.push(UpstreamRoute {
-                provider: Arc::new(provider.clone()),
-                model,
-                effort,
-                levels: group_levels.clone(),
-                api_keys,
-                group_id: group_plan.map(|plan| plan.id.clone()),
-                group_route_index: Some(route_index),
-            });
-        } else {
-            if !seen_providers.insert(provider.id.clone()) {
-                continue;
-            }
-            let api_keys = key_rotation.rotate_routed(
-                &provider.id,
-                provider.key_generation,
-                provider.routing,
-                &provider.api_key_pool(),
-                &provider.key_weights(),
-            );
-            out.push(UpstreamRoute {
-                provider: Arc::new(provider.clone()),
-                model,
-                effort,
-                levels: Vec::new(),
-                api_keys,
-                group_id: None,
-                group_route_index: None,
-            });
+        if !seen_group_routes.insert((provider.id.clone(), model.clone(), effort.clone())) {
+            continue;
         }
+        let api_keys = key_rotation.rotate_routed(
+            &provider.id,
+            provider.key_generation,
+            provider.routing,
+            &provider.api_key_pool(),
+            &provider.key_weights(),
+        );
+        out.push(UpstreamRoute {
+            provider: Arc::new(provider.clone()),
+            model,
+            effort,
+            levels: group_levels.clone(),
+            api_keys,
+            group_id: group_plan.map(|plan| plan.id.clone()),
+            group_route_index: Some(group_route_index),
+        });
     }
     out
 }
@@ -2106,7 +2063,7 @@ impl From<StreamEvent> for UpstreamEvent {
     }
 }
 
-/// Send to the initial provider's key pool, then its fallback routes. All
+/// Send to the initial provider's key pool, then the rest of its group routes. All
 /// routing decisions happen before a successful response body is streamed, so
 /// an agent never receives a half-finished answer from an abandoned provider.
 /// Ask a classifier model through the gateway itself which of `intents` a
@@ -2309,21 +2266,7 @@ async fn send_with_fallback(
     affinity_scope: (String, Affinity, bool),
 ) -> Result<(UpstreamReply, UpstreamCandidate, Decision), (ProxyFailure, UpstreamCandidate, Decision)>
 {
-    // Fallback lookups route the stripped base; the usage record keeps
-    // the original `creq.model`, as the reference keeps `:level` in the
-    // canonical ref.
-    let request_base = if creq.model.starts_with("auto/") {
-        config.member_effort(&creq.model).0
-    } else {
-        creq.model.clone()
-    };
-    let mut routes = upstream_routes(
-        config,
-        &state.key_rotation,
-        initial,
-        &request_base,
-        group_plan,
-    );
+    let mut routes = upstream_routes(config, &state.key_rotation, initial, group_plan);
     // A group's rules: a pause leaves its member out for now; a matching
     // rule's member goes first, the members the rules after it also name
     // behind it, before the group's others (the reference's `ruleFor` /
@@ -2667,8 +2610,8 @@ async fn send_with_fallback(
     leave_out_routes_without_room(&mut routes, &mut decision, creq);
     // A key or account whose lane is full gives way to one with a slot
     // free now: another key of its provider, or another member of its
-    // routing group (the reference's laneMate, #892). A fallback provider
-    // is never asked for want of a slot.
+    // routing group (the reference's laneMate, #892). A route is never
+    // asked for want of a slot.
     give_way_to_free_lanes(state, &mut routes);
     let no_route = routes
         .first()
@@ -5545,7 +5488,6 @@ mod tests {
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
-            fallback: vec![],
             key_cooldown_ms: None,
             capabilities: Default::default(),
             routing: RoutingPolicy::Rotate,
@@ -5568,8 +5510,7 @@ mod tests {
     #[tokio::test]
     async fn cancelled_pending_fallback_accounts_for_last_attempt_before_headers() {
         for stream in [false, true] {
-            for grouped in [false, true] {
-                let first = test_server(Router::new().route("/v1/chat/completions", post(move || async move {
+            let first = test_server(Router::new().route("/v1/chat/completions", post(move || async move {
                     if stream {
                         let script = concat!(
                             "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":99,\"completion_tokens\":0}}\n\n",
@@ -5583,97 +5524,87 @@ mod tests {
                         err_response(StatusCode::TOO_MANY_REQUESTS, json!({"error":{"message":"rate limited"}}))
                     }
                 }))).await;
-                let notified = Arc::new(tokio::sync::Notify::new());
-                let received = Arc::new(Mutex::new(None));
-                let signal = notified.clone();
-                let captured = received.clone();
-                let second = test_server(Router::new().route(
-                    "/v1/chat/completions",
-                    post(move |Json(body): Json<Value>| {
-                        let signal = signal.clone();
-                        let captured = captured.clone();
-                        async move {
-                            *captured.lock().unwrap() = Some(body["model"].clone());
-                            signal.notify_one();
-                            std::future::pending::<Response>().await
-                        }
-                    }),
-                ))
-                .await;
-                let mut primary = provider("primary", &first.url, "first-model");
-                if !grouped {
-                    primary.fallback = vec!["spare/second-model".into()];
-                }
-                let config = Config {
-                    provider: vec![primary, provider("spare", &second.url, "second-model")],
-                    group: if grouped {
-                        vec![GroupConfig {
-                            id: "daily".into(),
-                            name: "Daily".into(),
-                            routes: vec!["primary/first-model".into(), "spare/second-model".into()],
-                            rules: Vec::new(),
-                            classifier: String::new(),
-                            effort: String::new(),
-                            levels: Vec::new(),
-                            pick: String::new(),
-                            auto: false,
-                            weights: Vec::new(),
-                            routing: RoutingPolicy::Order,
-                            first_token_timeout_ms: 0,
-                            affinity: Default::default(),
-                            patience_s: None,
-                        }]
-                    } else {
-                        vec![]
-                    },
-                    ..Config::default()
-                };
-                let directory = tempfile::tempdir().unwrap();
-                let history = directory.path().join("requests.jsonl");
-                let log = Arc::new(Mutex::new(RequestLog::open(&history).unwrap()));
-                let state = Arc::new(AppState {
-                    config: ConfigStore::new(config, None),
-                    http: upstream::http_client().unwrap(),
-                    requests: log.clone(),
-                    key_rotation: Default::default(),
-                    affinity: AffinityStore::default(),
-                    lanes: lanes::Lanes::default(),
-                    rpms: lanes::Rpms::default(),
-                });
-                let requested = if grouped {
-                    "group/daily"
-                } else {
-                    "primary/first-model"
-                };
-                let body = Bytes::from(json!({"model":requested,"stream":stream,"messages":[{"role":"user","content":"private prompt"}]}).to_string());
-                let task = tokio::spawn(proxy(
-                    state,
-                    HeaderMap::default(),
-                    body,
-                    ClientWire::Chat {
-                        include_usage: true,
-                    },
-                ));
-                tokio::time::timeout(Duration::from_secs(4), notified.notified())
-                    .await
-                    .unwrap();
-                assert_eq!(*received.lock().unwrap(), Some(json!("second-model")));
-                task.abort();
-                assert!(task.await.unwrap_err().is_cancelled());
-                let records = log.lock().unwrap().snapshot().recent_requests;
-                assert_eq!(records.len(), 1);
-                let record = serde_json::to_value(&records[0]).unwrap();
-                assert_eq!(record["status"], "client_disconnected");
-                assert_eq!(record["requested_model"], requested);
-                assert_eq!(record["provider"], "spare");
-                assert_eq!(record["upstream_model"], "second-model");
-                assert!(record["usage"]["input"].is_null());
-                assert!(record["usage"]["output"].is_null());
-                let persisted = std::fs::read_to_string(&history).unwrap();
-                assert_eq!(persisted.lines().count(), 1);
-                assert_eq!(serde_json::from_str::<Value>(&persisted).unwrap(), record);
-                assert!(!persisted.contains("private"));
-            }
+            let notified = Arc::new(tokio::sync::Notify::new());
+            let received = Arc::new(Mutex::new(None));
+            let signal = notified.clone();
+            let captured = received.clone();
+            let second = test_server(Router::new().route(
+                "/v1/chat/completions",
+                post(move |Json(body): Json<Value>| {
+                    let signal = signal.clone();
+                    let captured = captured.clone();
+                    async move {
+                        *captured.lock().unwrap() = Some(body["model"].clone());
+                        signal.notify_one();
+                        std::future::pending::<Response>().await
+                    }
+                }),
+            ))
+            .await;
+            let config = Config {
+                provider: vec![
+                    provider("primary", &first.url, "first-model"),
+                    provider("spare", &second.url, "second-model"),
+                ],
+                group: vec![GroupConfig {
+                    id: "daily".into(),
+                    name: "Daily".into(),
+                    routes: vec!["primary/first-model".into(), "spare/second-model".into()],
+                    rules: Vec::new(),
+                    classifier: String::new(),
+                    effort: String::new(),
+                    levels: Vec::new(),
+                    pick: String::new(),
+                    auto: false,
+                    weights: Vec::new(),
+                    routing: RoutingPolicy::Order,
+                    first_token_timeout_ms: 0,
+                    affinity: Default::default(),
+                    patience_s: None,
+                }],
+                ..Config::default()
+            };
+            let directory = tempfile::tempdir().unwrap();
+            let history = directory.path().join("requests.jsonl");
+            let log = Arc::new(Mutex::new(RequestLog::open(&history).unwrap()));
+            let state = Arc::new(AppState {
+                config: ConfigStore::new(config, None),
+                http: upstream::http_client().unwrap(),
+                requests: log.clone(),
+                key_rotation: Default::default(),
+                affinity: AffinityStore::default(),
+                lanes: lanes::Lanes::default(),
+                rpms: lanes::Rpms::default(),
+            });
+            let requested = "group/daily";
+            let body = Bytes::from(json!({"model":requested,"stream":stream,"messages":[{"role":"user","content":"private prompt"}]}).to_string());
+            let task = tokio::spawn(proxy(
+                state,
+                HeaderMap::default(),
+                body,
+                ClientWire::Chat {
+                    include_usage: true,
+                },
+            ));
+            tokio::time::timeout(Duration::from_secs(4), notified.notified())
+                .await
+                .unwrap();
+            assert_eq!(*received.lock().unwrap(), Some(json!("second-model")));
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            let records = log.lock().unwrap().snapshot().recent_requests;
+            assert_eq!(records.len(), 1);
+            let record = serde_json::to_value(&records[0]).unwrap();
+            assert_eq!(record["status"], "client_disconnected");
+            assert_eq!(record["requested_model"], requested);
+            assert_eq!(record["provider"], "spare");
+            assert_eq!(record["upstream_model"], "second-model");
+            assert!(record["usage"]["input"].is_null());
+            assert!(record["usage"]["output"].is_null());
+            let persisted = std::fs::read_to_string(&history).unwrap();
+            assert_eq!(persisted.lines().count(), 1);
+            assert_eq!(serde_json::from_str::<Value>(&persisted).unwrap(), record);
+            assert!(!persisted.contains("private"));
         }
     }
 

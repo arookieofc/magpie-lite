@@ -50,8 +50,6 @@ pub(crate) struct ProviderEdit {
     /// Omitted on update to preserve the existing free models; `[]` clears them.
     #[serde(default)]
     free_models: Option<Vec<String>>,
-    #[serde(default)]
-    fallback: Vec<String>,
     key_cooldown_ms: Option<u64>,
     /// Omitted on update to preserve the existing policy.
     routing: Option<RoutingPolicy>,
@@ -162,7 +160,6 @@ impl ProviderEdit {
             contexts,
             outputs,
             free_models,
-            fallback: self.fallback,
             key_cooldown_ms: self.key_cooldown_ms,
             routing,
             weights,

@@ -780,7 +780,7 @@ async fn replacing_a_smaller_key_pool_ignores_old_requests_cooldowns() {
 }
 
 #[tokio::test]
-async fn deletes_reject_group_and_fallback_references_and_reassign_default() {
+async fn deletes_reject_group_references_and_reassign_default() {
     let gw = gateway().await;
     for id in ["first", "second"] {
         let response = edit(&gw, Method::POST, "/config/providers", provider(&gw, id)).await;
@@ -809,31 +809,6 @@ async fn deletes_reject_group_and_fallback_references_and_reassign_default() {
         edit(&gw, Method::DELETE, "/config/groups/daily", Value::Null)
             .await
             .status(),
-        StatusCode::OK
-    );
-    let mut second = provider(&gw, "second");
-    second["fallback"] = json!(["first/first"]);
-    assert_eq!(
-        edit(&gw, Method::PUT, "/config/providers/second", second)
-            .await
-            .status(),
-        StatusCode::OK
-    );
-    assert_eq!(
-        edit(&gw, Method::DELETE, "/config/providers/first", Value::Null)
-            .await
-            .status(),
-        StatusCode::CONFLICT
-    );
-    assert_eq!(
-        edit(
-            &gw,
-            Method::PUT,
-            "/config/providers/second",
-            provider(&gw, "second")
-        )
-        .await
-        .status(),
         StatusCode::OK
     );
     assert_eq!(
@@ -873,8 +848,6 @@ async fn authentication_validation_conflicts_and_external_edits_leave_config_unc
         ("base_url", json!("https://user:secret@example.com/v1")),
         ("base_url", json!("https://example.com/v1?key=private-one")),
         ("api_keys", json!(["private-one\r\nheader:value"])),
-        ("fallback", json!(["missing/model"])),
-        ("fallback", json!(["unlisted-bare-model"])),
         ("models", json!(["invalid model"])),
     ] {
         let mut body = provider(&gw, "mock");

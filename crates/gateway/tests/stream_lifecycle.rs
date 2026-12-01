@@ -317,7 +317,6 @@ impl Fixture {
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
-            fallback: vec![],
             key_cooldown_ms: None,
             capabilities: Default::default(),
             routing: magpie_gateway::RoutingPolicy::Rotate,
@@ -950,77 +949,67 @@ async fn stream_rate_limit_after_text_never_retries_or_splices_answers() {
 #[tokio::test]
 async fn early_stream_errors_fall_back_across_protocols_and_groups() {
     use magpie_gateway::{GroupConfig, RoutingPolicy};
-    for grouped in [false, true] {
-        for upstream in PROTOCOLS {
-            for spare in PROTOCOLS {
-                let f = Fixture::with_config(
-                    upstream,
-                    vec![
-                        opening(upstream).to_owned() + limited(upstream),
-                        prefix(spare) + completion(spare),
-                    ],
-                    Ending::Hold,
-                    |config| {
-                        let mut backup = config.provider[0].clone();
-                        backup.id = "spare".into();
-                        backup.protocol = spare;
-                        backup.api_keys = vec!["secret-upstream-key-1".into()];
-                        backup.models = vec!["backup-model".into()];
-                        config.provider[0].api_keys = vec!["secret-upstream-key-0".into()];
-                        if grouped {
-                            config.group.push(GroupConfig {
-                                id: "daily".into(),
-                                name: "Daily".into(),
-                                routes: vec!["mock/up-model".into(), "spare/backup-model".into()],
-                                rules: Vec::new(),
-                                classifier: String::new(),
-                                effort: String::new(),
-                                levels: Vec::new(),
-                                pick: String::new(),
-                                auto: false,
-                                weights: Vec::new(),
-                                routing: RoutingPolicy::Order,
-                                first_token_timeout_ms: 0,
-                                affinity: Default::default(),
-                                patience_s: None,
-                            });
-                        } else {
-                            config.provider[0].fallback = vec!["spare/backup-model".into()];
-                        }
-                        config.provider.push(backup);
-                    },
-                )
-                .await;
-                let requested = if grouped {
-                    "group/daily"
-                } else {
-                    "mock/up-model"
-                };
-                let body = tokio::time::timeout(
-                    LIMIT,
-                    f.request_model(Protocol::Chat, requested).await.text(),
-                )
-                .await
-                .unwrap()
-                .unwrap();
-                assert_completed(&body, Protocol::Chat);
-                assert!(
-                    !body.contains("fixture rate limit") && !body.contains("abandoned-model"),
-                    "{body}"
-                );
-                assert_eq!(*f.attempts.lock().unwrap(), vec![0, 1]);
-                assert_eq!(
-                    *f.sent_models.lock().unwrap(),
-                    vec!["up-model", "backup-model"]
-                );
-                let record = f.record().await;
-                assert_eq!(record["provider"], "spare");
-                assert_eq!(record["requested_model"], requested);
-                assert_eq!(record["upstream_model"], "backup-model");
-                assert_eq!(record["key_slot"], 0);
-                assert_eq!(record["usage"]["input"], 7);
-                f.assert_released().await;
-            }
+    for upstream in PROTOCOLS {
+        for spare in PROTOCOLS {
+            let f = Fixture::with_config(
+                upstream,
+                vec![
+                    opening(upstream).to_owned() + limited(upstream),
+                    prefix(spare) + completion(spare),
+                ],
+                Ending::Hold,
+                |config| {
+                    let mut backup = config.provider[0].clone();
+                    backup.id = "spare".into();
+                    backup.protocol = spare;
+                    backup.api_keys = vec!["secret-upstream-key-1".into()];
+                    backup.models = vec!["backup-model".into()];
+                    config.provider[0].api_keys = vec!["secret-upstream-key-0".into()];
+                    config.group.push(GroupConfig {
+                        id: "daily".into(),
+                        name: "Daily".into(),
+                        routes: vec!["mock/up-model".into(), "spare/backup-model".into()],
+                        rules: Vec::new(),
+                        classifier: String::new(),
+                        effort: String::new(),
+                        levels: Vec::new(),
+                        pick: String::new(),
+                        auto: false,
+                        weights: Vec::new(),
+                        routing: RoutingPolicy::Order,
+                        first_token_timeout_ms: 0,
+                        affinity: Default::default(),
+                        patience_s: None,
+                    });
+                    config.provider.push(backup);
+                },
+            )
+            .await;
+            let requested = "group/daily";
+            let body = tokio::time::timeout(
+                LIMIT,
+                f.request_model(Protocol::Chat, requested).await.text(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_completed(&body, Protocol::Chat);
+            assert!(
+                !body.contains("fixture rate limit") && !body.contains("abandoned-model"),
+                "{body}"
+            );
+            assert_eq!(*f.attempts.lock().unwrap(), vec![0, 1]);
+            assert_eq!(
+                *f.sent_models.lock().unwrap(),
+                vec!["up-model", "backup-model"]
+            );
+            let record = f.record().await;
+            assert_eq!(record["provider"], "spare");
+            assert_eq!(record["requested_model"], requested);
+            assert_eq!(record["upstream_model"], "backup-model");
+            assert_eq!(record["key_slot"], 0);
+            assert_eq!(record["usage"]["input"], 7);
+            f.assert_released().await;
         }
     }
 }
@@ -1100,15 +1089,33 @@ async fn early_auth_errors_exhaust_keys_then_fall_back_but_do_not_cool_down() {
             backup.id = "spare".into();
             backup.api_keys = vec!["secret-upstream-key-2".into()];
             config.provider[0].api_keys.truncate(2);
-            config.provider[0].fallback = vec!["spare/up-model".into()];
+            config.group.push(magpie_gateway::GroupConfig {
+                id: "daily".into(),
+                name: String::new(),
+                routes: vec!["mock/up-model".into(), "spare/up-model".into()],
+                rules: Vec::new(),
+                classifier: String::new(),
+                effort: String::new(),
+                levels: Vec::new(),
+                pick: String::new(),
+                auto: false,
+                weights: Vec::new(),
+                routing: magpie_gateway::RoutingPolicy::Order,
+                first_token_timeout_ms: 0,
+                affinity: Default::default(),
+                patience_s: None,
+            });
             config.provider.push(backup);
         },
     )
     .await;
-    let body = tokio::time::timeout(LIMIT, f.request(Protocol::Chat).await.text())
-        .await
-        .unwrap()
-        .unwrap();
+    let body = tokio::time::timeout(
+        LIMIT,
+        f.request_model(Protocol::Chat, "group/daily").await.text(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_completed(&body, Protocol::Chat);
     assert_eq!(*f.attempts.lock().unwrap(), vec![0, 1, 2]);
     assert_eq!(f.record().await["provider"], "spare");
@@ -1123,89 +1130,79 @@ async fn early_auth_errors_exhaust_keys_then_fall_back_but_do_not_cool_down() {
 
 #[tokio::test]
 async fn cancelled_fallback_persists_only_selected_provider_and_partial_usage() {
-    for grouped in [false, true] {
-        let directory = tempfile::tempdir().unwrap();
-        let history = directory.path().join("history.jsonl");
-        let f = Fixture::with_config(
-            Protocol::Chat,
-            vec![
-                opening(Protocol::Chat).to_owned() + limited(Protocol::Chat),
-                prefix(Protocol::Anthropic),
-            ],
-            Ending::Hold,
-            |config| {
-                let mut backup = config.provider[0].clone();
-                backup.id = "spare".into();
-                backup.protocol = Protocol::Anthropic;
-                backup.api_keys = vec!["secret-upstream-key-1".into()];
-                backup.models = vec!["backup-model".into()];
-                config.provider[0].api_keys.truncate(1);
-                if grouped {
-                    config.group.push(magpie_gateway::GroupConfig {
-                        id: "daily".into(),
-                        name: "".into(),
-                        routes: vec!["mock/up-model".into(), "spare/backup-model".into()],
-                        rules: Vec::new(),
-                        classifier: String::new(),
-                        effort: String::new(),
-                        levels: Vec::new(),
-                        pick: String::new(),
-                        auto: false,
-                        weights: Vec::new(),
-                        routing: magpie_gateway::RoutingPolicy::Order,
-                        first_token_timeout_ms: 0,
-                        affinity: Default::default(),
-                        patience_s: None,
-                    });
-                } else {
-                    config.provider[0].fallback = vec!["spare/backup-model".into()];
-                }
-                config.provider.push(backup);
-            },
-        )
-        .await;
-        *f.log.lock().unwrap() = RequestLog::open(&history).unwrap();
-        let requested = if grouped {
-            "group/daily"
-        } else {
-            "mock/up-model"
-        };
-        let mut response = f.request_model(Protocol::Chat, requested).await;
-        let mut body = String::new();
-        tokio::time::timeout(LIMIT, async {
-            while !body.contains("partial") {
-                body.push_str(&String::from_utf8_lossy(
-                    &response.chunk().await.unwrap().unwrap(),
-                ));
-            }
-        })
-        .await
-        .unwrap();
-        drop(response);
-        f.assert_released().await;
-        let record = f.record().await;
-        assert_eq!(record["status"], "client_disconnected");
-        assert_eq!(record["provider"], "spare");
-        assert_eq!(record["upstream_model"], "backup-model");
-        assert_eq!(record["requested_model"], requested);
-        assert_eq!(record["usage"]["input"], 7);
-        assert_eq!(record["usage"]["output"], 0);
-        let persisted = std::fs::read_to_string(&history).unwrap();
-        assert_eq!(persisted.lines().count(), 1);
-        assert_eq!(serde_json::from_str::<Value>(&persisted).unwrap(), record);
-        let loaded = RequestLog::open(&history)
-            .unwrap()
-            .snapshot()
-            .recent_requests;
-        assert_eq!(serde_json::to_value(&loaded[0]).unwrap(), record);
-        for private in [
-            "secret-upstream",
-            "secret-local",
-            "abandoned-model",
-            "partial",
-        ] {
-            assert!(!persisted.contains(private));
+    let directory = tempfile::tempdir().unwrap();
+    let history = directory.path().join("history.jsonl");
+    let f = Fixture::with_config(
+        Protocol::Chat,
+        vec![
+            opening(Protocol::Chat).to_owned() + limited(Protocol::Chat),
+            prefix(Protocol::Anthropic),
+        ],
+        Ending::Hold,
+        |config| {
+            let mut backup = config.provider[0].clone();
+            backup.id = "spare".into();
+            backup.protocol = Protocol::Anthropic;
+            backup.api_keys = vec!["secret-upstream-key-1".into()];
+            backup.models = vec!["backup-model".into()];
+            config.provider[0].api_keys.truncate(1);
+            config.group.push(magpie_gateway::GroupConfig {
+                id: "daily".into(),
+                name: "".into(),
+                routes: vec!["mock/up-model".into(), "spare/backup-model".into()],
+                rules: Vec::new(),
+                classifier: String::new(),
+                effort: String::new(),
+                levels: Vec::new(),
+                pick: String::new(),
+                auto: false,
+                weights: Vec::new(),
+                routing: magpie_gateway::RoutingPolicy::Order,
+                first_token_timeout_ms: 0,
+                affinity: Default::default(),
+                patience_s: None,
+            });
+            config.provider.push(backup);
+        },
+    )
+    .await;
+    *f.log.lock().unwrap() = RequestLog::open(&history).unwrap();
+    let requested = "group/daily";
+    let mut response = f.request_model(Protocol::Chat, requested).await;
+    let mut body = String::new();
+    tokio::time::timeout(LIMIT, async {
+        while !body.contains("partial") {
+            body.push_str(&String::from_utf8_lossy(
+                &response.chunk().await.unwrap().unwrap(),
+            ));
         }
+    })
+    .await
+    .unwrap();
+    drop(response);
+    f.assert_released().await;
+    let record = f.record().await;
+    assert_eq!(record["status"], "client_disconnected");
+    assert_eq!(record["provider"], "spare");
+    assert_eq!(record["upstream_model"], "backup-model");
+    assert_eq!(record["requested_model"], requested);
+    assert_eq!(record["usage"]["input"], 7);
+    assert_eq!(record["usage"]["output"], 0);
+    let persisted = std::fs::read_to_string(&history).unwrap();
+    assert_eq!(persisted.lines().count(), 1);
+    assert_eq!(serde_json::from_str::<Value>(&persisted).unwrap(), record);
+    let loaded = RequestLog::open(&history)
+        .unwrap()
+        .snapshot()
+        .recent_requests;
+    assert_eq!(serde_json::to_value(&loaded[0]).unwrap(), record);
+    for private in [
+        "secret-upstream",
+        "secret-local",
+        "abandoned-model",
+        "partial",
+    ] {
+        assert!(!persisted.contains(private));
     }
 }
 
@@ -1276,66 +1273,55 @@ async fn oversized_opening_frames_fail_once_without_spending_other_keys() {
 #[tokio::test]
 async fn oversized_opening_frames_fall_back_before_content_for_routes_and_groups() {
     for upstream in PROTOCOLS {
-        for grouped in [false, true] {
-            let f = Fixture::with_chunk_size(
-                upstream,
-                vec![
-                    opening(upstream).to_owned() + &oversized_frame(),
-                    prefix(upstream) + completion(upstream),
-                ],
-                Ending::Hold,
-                16 * 1024,
-                |config| {
-                    let mut spare = config.provider[0].clone();
-                    spare.id = "spare".into();
-                    spare.api_keys = vec!["secret-upstream-key-1".into()];
-                    spare.models = vec!["backup-model".into()];
-                    config.provider[0].api_keys.truncate(1);
-                    if grouped {
-                        config.group.push(magpie_gateway::GroupConfig {
-                            id: "daily".into(),
-                            name: "".into(),
-                            routes: vec!["mock/up-model".into(), "spare/backup-model".into()],
-                            rules: Vec::new(),
-                            classifier: String::new(),
-                            effort: String::new(),
-                            levels: Vec::new(),
-                            pick: String::new(),
-                            auto: false,
-                            weights: Vec::new(),
-                            routing: magpie_gateway::RoutingPolicy::Order,
-                            first_token_timeout_ms: 0,
-                            affinity: Default::default(),
-                            patience_s: None,
-                        });
-                    } else {
-                        config.provider[0].fallback = vec!["spare/backup-model".into()];
-                    }
-                    config.provider.push(spare);
-                },
-            )
-            .await;
-            let model = if grouped {
-                "group/daily"
-            } else {
-                "mock/up-model"
-            };
-            let body =
-                tokio::time::timeout(LIMIT, f.request_model(Protocol::Chat, model).await.text())
-                    .await
-                    .unwrap()
-                    .unwrap();
-            assert_completed(&body, Protocol::Chat);
-            assert!(!body.contains("exceeds"));
-            assert_eq!(*f.attempts.lock().unwrap(), vec![0, 1]);
-            let record = f.record().await;
-            assert_eq!(record["status"], "ok");
-            assert_eq!(record["provider"], "spare");
-            assert_eq!(record["upstream_model"], "backup-model");
-            assert_eq!(record["usage"]["input"], 7);
-            assert_eq!(record["usage"]["output"], 3);
-            f.assert_released().await;
-        }
+        let f = Fixture::with_chunk_size(
+            upstream,
+            vec![
+                opening(upstream).to_owned() + &oversized_frame(),
+                prefix(upstream) + completion(upstream),
+            ],
+            Ending::Hold,
+            16 * 1024,
+            |config| {
+                let mut spare = config.provider[0].clone();
+                spare.id = "spare".into();
+                spare.api_keys = vec!["secret-upstream-key-1".into()];
+                spare.models = vec!["backup-model".into()];
+                config.provider[0].api_keys.truncate(1);
+                config.group.push(magpie_gateway::GroupConfig {
+                    id: "daily".into(),
+                    name: "".into(),
+                    routes: vec!["mock/up-model".into(), "spare/backup-model".into()],
+                    rules: Vec::new(),
+                    classifier: String::new(),
+                    effort: String::new(),
+                    levels: Vec::new(),
+                    pick: String::new(),
+                    auto: false,
+                    weights: Vec::new(),
+                    routing: magpie_gateway::RoutingPolicy::Order,
+                    first_token_timeout_ms: 0,
+                    affinity: Default::default(),
+                    patience_s: None,
+                });
+                config.provider.push(spare);
+            },
+        )
+        .await;
+        let model = "group/daily";
+        let body = tokio::time::timeout(LIMIT, f.request_model(Protocol::Chat, model).await.text())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_completed(&body, Protocol::Chat);
+        assert!(!body.contains("exceeds"));
+        assert_eq!(*f.attempts.lock().unwrap(), vec![0, 1]);
+        let record = f.record().await;
+        assert_eq!(record["status"], "ok");
+        assert_eq!(record["provider"], "spare");
+        assert_eq!(record["upstream_model"], "backup-model");
+        assert_eq!(record["usage"]["input"], 7);
+        assert_eq!(record["usage"]["output"], 3);
+        f.assert_released().await;
     }
 }
 
@@ -1350,20 +1336,14 @@ async fn oversized_frames_after_content_never_retry_and_keep_partial_usage() {
             ],
             Ending::Hold,
             16 * 1024,
-            |config| {
-                let mut spare = config.provider[0].clone();
-                spare.id = "spare".into();
-                spare.api_keys = vec!["secret-upstream-key-1".into()];
-                config.provider[0].api_keys.truncate(1);
-                config.provider[0].fallback = vec!["spare/up-model".into()];
-                config.provider.push(spare);
-            },
+            |_config| {},
         )
         .await;
-        let body = tokio::time::timeout(LIMIT, f.request(client).await.text())
-            .await
-            .unwrap()
-            .unwrap();
+        let body =
+            tokio::time::timeout(LIMIT, f.request_model(client, "mock/up-model").await.text())
+                .await
+                .unwrap()
+                .unwrap();
         assert!(body.contains("partial"));
         assert_eq!(body.matches("upstream SSE event exceeds").count(), 1);
         assert_no_success(&body);
@@ -1484,47 +1464,34 @@ async fn stalled_opening_streams_timeout_once_without_spending_other_keys() {
 #[tokio::test]
 async fn stalled_opening_streams_fall_back_before_content_for_routes_and_groups() {
     for upstream in PROTOCOLS {
-        for grouped in [false, true] {
-            let f = Fixture::with_config(
-                upstream,
-                vec![
-                    opening(upstream).into(),
-                    prefix(upstream) + completion(upstream),
-                ],
-                Ending::Hold,
-                |config| {
-                    config.stream_first_content_timeout_ms = 150;
-                    config.stream_idle_timeout_ms = 0;
-                    configure_timeout_fallback(config, grouped);
-                },
-            )
-            .await;
-            let body = tokio::time::timeout(
-                LIMIT,
-                f.request_model(
-                    upstream,
-                    if grouped {
-                        "group/daily"
-                    } else {
-                        "mock/up-model"
-                    },
-                )
+        let f = Fixture::with_config(
+            upstream,
+            vec![
+                opening(upstream).into(),
+                prefix(upstream) + completion(upstream),
+            ],
+            Ending::Hold,
+            |config| {
+                config.stream_first_content_timeout_ms = 150;
+                config.stream_idle_timeout_ms = 0;
+                configure_timeout_fallback(config, true);
+            },
+        )
+        .await;
+        let body =
+            tokio::time::timeout(LIMIT, f.request_model(upstream, "group/daily").await.text())
                 .await
-                .text(),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            assert_completed(&body, upstream);
-            assert!(!body.contains("timeout"));
-            assert_eq!(*f.attempts.lock().unwrap(), [0, 1]);
-            let record = f.record().await;
-            assert_eq!(record["status"], "ok");
-            assert_eq!(record["provider"], "spare");
-            assert_eq!(record["usage"]["input"], 7);
-            assert_eq!(record["usage"]["output"], 3);
-            f.assert_released().await;
-        }
+                .unwrap()
+                .unwrap();
+        assert_completed(&body, upstream);
+        assert!(!body.contains("timeout"));
+        assert_eq!(*f.attempts.lock().unwrap(), [0, 1]);
+        let record = f.record().await;
+        assert_eq!(record["status"], "ok");
+        assert_eq!(record["provider"], "spare");
+        assert_eq!(record["usage"]["input"], 7);
+        assert_eq!(record["usage"]["output"], 3);
+        f.assert_released().await;
     }
 }
 
@@ -1551,8 +1518,6 @@ fn configure_timeout_fallback(config: &mut Config, grouped: bool) {
             affinity: Default::default(),
             patience_s: None,
         });
-    } else {
-        config.provider[0].fallback = vec!["spare/backup-model".into()];
     }
     config.provider.push(spare);
 }
@@ -1691,12 +1656,17 @@ async fn header_and_error_body_stalls_use_504_and_skip_endpoint_keys() {
                         config.stream_first_content_timeout_ms = 150;
                         config.stream_idle_timeout_ms = 0;
                         if fallback {
-                            configure_timeout_fallback(config, false);
+                            configure_timeout_fallback(config, true);
                         }
                     },
                 )
                 .await;
-                let response = f.request_model_raw(client, "mock/up-model").await;
+                let model = if fallback {
+                    "group/daily"
+                } else {
+                    "mock/up-model"
+                };
+                let response = f.request_model_raw(client, model).await;
                 assert_eq!(response.status().as_u16(), if fallback { 200 } else { 504 });
                 let body = tokio::time::timeout(LIMIT, response.text())
                     .await
@@ -2366,7 +2336,6 @@ async fn socket_disconnect_during_error_body_does_not_start_fallback() {
                         backup.id = "spare".into();
                         backup.api_keys = vec!["secret-upstream-key-1".into()];
                         config.provider[0].api_keys = vec!["secret-upstream-key-0".into()];
-                        config.provider[0].fallback = vec!["spare/up-model".into()];
                         config.provider.push(backup);
                     },
                 )
@@ -2392,92 +2361,79 @@ async fn socket_disconnect_during_error_body_does_not_start_fallback() {
 #[tokio::test]
 async fn socket_disconnect_after_fallback_keeps_only_last_attempt_and_persists() {
     use magpie_gateway::{GroupConfig, RoutingPolicy};
-    for grouped in [false, true] {
-        for spare in PROTOCOLS {
-            for client in PROTOCOLS {
-                for stream in [false, true] {
-                    let f = Fixture::with_transport(
-                        Protocol::Chat,
-                        vec![
-                            opening(Protocol::Chat).to_owned() + limited(Protocol::Chat),
-                            prefix(spare),
-                            prefix(spare) + completion(spare),
-                        ],
-                        if stream { Ending::Hold } else { Ending::Eof },
-                        Transport {
-                            header_delay: Duration::from_secs(60),
-                            header_delay_slot: 1,
-                            status: if stream {
-                                axum::http::StatusCode::OK
-                            } else {
-                                axum::http::StatusCode::TOO_MANY_REQUESTS
-                            },
-                            ..Transport::default()
+    for spare in PROTOCOLS {
+        for client in PROTOCOLS {
+            for stream in [false, true] {
+                let f = Fixture::with_transport(
+                    Protocol::Chat,
+                    vec![
+                        opening(Protocol::Chat).to_owned() + limited(Protocol::Chat),
+                        prefix(spare),
+                        prefix(spare) + completion(spare),
+                    ],
+                    if stream { Ending::Hold } else { Ending::Eof },
+                    Transport {
+                        header_delay: Duration::from_secs(60),
+                        header_delay_slot: 1,
+                        status: if stream {
+                            axum::http::StatusCode::OK
+                        } else {
+                            axum::http::StatusCode::TOO_MANY_REQUESTS
                         },
-                        |config| {
-                            disable_stream_deadlines(config);
-                            let mut backup = config.provider[0].clone();
-                            backup.id = "spare".into();
-                            backup.protocol = spare;
-                            backup.api_keys = vec![
-                                "secret-upstream-key-1".into(),
-                                "secret-upstream-key-2".into(),
-                            ];
-                            backup.models = vec!["backup-model".into()];
-                            config.provider[0].api_keys = vec!["secret-upstream-key-0".into()];
-                            if grouped {
-                                config.group.push(GroupConfig {
-                                    id: "daily".into(),
-                                    name: "Daily".into(),
-                                    routes: vec![
-                                        "mock/up-model".into(),
-                                        "spare/backup-model".into(),
-                                    ],
-                                    rules: Vec::new(),
-                                    classifier: String::new(),
-                                    effort: String::new(),
-                                    levels: Vec::new(),
-                                    pick: String::new(),
-                                    auto: false,
-                                    weights: Vec::new(),
-                                    routing: RoutingPolicy::Order,
-                                    first_token_timeout_ms: 0,
-                                    affinity: Default::default(),
-                                    patience_s: None,
-                                });
-                            } else {
-                                config.provider[0].fallback = vec!["spare/backup-model".into()];
-                            }
-                            config.provider.push(backup);
-                        },
-                    )
-                    .await;
-                    let history = f.persistent_history();
-                    let requested = if grouped {
-                        "group/daily"
-                    } else {
-                        "mock/up-model"
-                    };
-                    let socket = f.socket_request(client, requested, stream).await;
-                    // For nonstreaming, let the first non-2xx body reach EOF so
-                    // routing can select the spare. Streaming needs no EOF.
-                    f.wait_for_attempts(&[0, 1]).await;
-                    let record = f.disconnect_before_headers(socket, history.path()).await;
-                    assert_eq!(record["requested_model"], requested);
-                    assert_eq!(record["provider"], "spare");
-                    assert_eq!(record["upstream_model"], "backup-model");
-                    assert_eq!(record["key_slot"], 0);
-                    assert_eq!(record["stream"], stream);
-                    assert!(
-                        record["usage"]["input"].is_null() && record["usage"]["output"].is_null(),
-                        "abandoned usage leaked: {record}"
-                    );
-                    assert_eq!(*f.attempts.lock().unwrap(), vec![0, 1]);
-                    assert_eq!(
-                        *f.sent_models.lock().unwrap(),
-                        vec!["up-model", "backup-model"]
-                    );
-                }
+                        ..Transport::default()
+                    },
+                    |config| {
+                        disable_stream_deadlines(config);
+                        let mut backup = config.provider[0].clone();
+                        backup.id = "spare".into();
+                        backup.protocol = spare;
+                        backup.api_keys = vec![
+                            "secret-upstream-key-1".into(),
+                            "secret-upstream-key-2".into(),
+                        ];
+                        backup.models = vec!["backup-model".into()];
+                        config.provider[0].api_keys = vec!["secret-upstream-key-0".into()];
+                        config.group.push(GroupConfig {
+                            id: "daily".into(),
+                            name: "Daily".into(),
+                            routes: vec!["mock/up-model".into(), "spare/backup-model".into()],
+                            rules: Vec::new(),
+                            classifier: String::new(),
+                            effort: String::new(),
+                            levels: Vec::new(),
+                            pick: String::new(),
+                            auto: false,
+                            weights: Vec::new(),
+                            routing: RoutingPolicy::Order,
+                            first_token_timeout_ms: 0,
+                            affinity: Default::default(),
+                            patience_s: None,
+                        });
+                        config.provider.push(backup);
+                    },
+                )
+                .await;
+                let history = f.persistent_history();
+                let requested = "group/daily";
+                let socket = f.socket_request(client, requested, stream).await;
+                // For nonstreaming, let the first non-2xx body reach EOF so
+                // routing can select the spare. Streaming needs no EOF.
+                f.wait_for_attempts(&[0, 1]).await;
+                let record = f.disconnect_before_headers(socket, history.path()).await;
+                assert_eq!(record["requested_model"], requested);
+                assert_eq!(record["provider"], "spare");
+                assert_eq!(record["upstream_model"], "backup-model");
+                assert_eq!(record["key_slot"], 0);
+                assert_eq!(record["stream"], stream);
+                assert!(
+                    record["usage"]["input"].is_null() && record["usage"]["output"].is_null(),
+                    "abandoned usage leaked: {record}"
+                );
+                assert_eq!(*f.attempts.lock().unwrap(), vec![0, 1]);
+                assert_eq!(
+                    *f.sent_models.lock().unwrap(),
+                    vec!["up-model", "backup-model"]
+                );
             }
         }
     }
@@ -2600,7 +2556,7 @@ async fn keepalive_holds_opening_metadata_until_content_without_changing_usage()
 #[tokio::test]
 async fn keepalive_does_not_commit_candidates_before_key_provider_or_group_retry() {
     // Same-key-pool retry and every protocol pair through provider/group retry.
-    for mode in 0..3 {
+    for mode in [0, 2] {
         for upstream in PROTOCOLS {
             for spare in PROTOCOLS {
                 if mode == 0 && upstream != spare {
@@ -2955,8 +2911,8 @@ async fn keepalive_socket_disconnect_cancels_owned_work_and_persists_last_attemp
     use tokio::io::AsyncReadExt;
     for upstream in PROTOCOLS {
         for client in COMMENT_CLIENTS {
-            // Pending headers, opening metadata, ordinary/group fallback headers.
-            for mode in 0..4 {
+            // Pending headers, opening metadata, group fallback headers.
+            for mode in [0, 1, 3] {
                 let fallback = mode >= 2;
                 let f = Fixture::with_transport(
                     upstream,
@@ -3054,55 +3010,48 @@ async fn keepalive_socket_disconnect_cancels_owned_work_and_persists_last_attemp
 #[tokio::test]
 async fn keepalive_preserves_http_error_and_header_timeout_fallback_after_comments() {
     for timeout in [false, true] {
-        for grouped in [false, true] {
-            for spare in PROTOCOLS {
-                for client in COMMENT_CLIENTS {
-                    let f = Fixture::with_transport(
-                        Protocol::Chat,
-                        vec![
-                            json!({"error":{"message":"abandoned HTTP failure"}}).to_string(),
-                            prefix(spare) + completion(spare),
-                        ],
-                        Ending::Eof,
-                        Transport {
-                            header_delay: if timeout {
-                                Duration::from_secs(60)
-                            } else {
-                                Duration::from_millis(180)
-                            },
-                            status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                            ..Transport::default()
+        for spare in PROTOCOLS {
+            for client in COMMENT_CLIENTS {
+                let f = Fixture::with_transport(
+                    Protocol::Chat,
+                    vec![
+                        json!({"error":{"message":"abandoned HTTP failure"}}).to_string(),
+                        prefix(spare) + completion(spare),
+                    ],
+                    Ending::Eof,
+                    Transport {
+                        header_delay: if timeout {
+                            Duration::from_secs(60)
+                        } else {
+                            Duration::from_millis(180)
                         },
-                        |config| {
-                            enable_fast_keepalive(config);
-                            configure_timeout_fallback(config, grouped);
-                            config.provider[1].protocol = spare;
-                            if timeout {
-                                config.stream_first_content_timeout_ms = 180;
-                            }
-                        },
-                    )
-                    .await;
-                    let model = if grouped {
-                        "group/daily"
-                    } else {
-                        "mock/up-model"
-                    };
-                    let mut response = f.request_model(client, model).await;
-                    first_comment(&mut response).await;
-                    let body = response.text().await.unwrap();
-                    assert!(!body.contains("abandoned HTTP failure"), "{body}");
-                    assert_completed(&body, client);
-                    assert_eq!(*f.attempts.lock().unwrap(), vec![0, 1]);
-                    let record = f.record().await;
-                    assert_eq!(record["status"], "ok");
-                    assert_eq!(record["provider"], "spare");
-                    assert_eq!(record["upstream_model"], "backup-model");
-                    assert_eq!(record["key_slot"], 0);
-                    assert_eq!(record["usage"]["input"], 7);
-                    assert_eq!(record["usage"]["output"], 3);
-                    f.assert_released().await;
-                }
+                        status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        ..Transport::default()
+                    },
+                    |config| {
+                        enable_fast_keepalive(config);
+                        configure_timeout_fallback(config, true);
+                        config.provider[1].protocol = spare;
+                        if timeout {
+                            config.stream_first_content_timeout_ms = 180;
+                        }
+                    },
+                )
+                .await;
+                let mut response = f.request_model(client, "group/daily").await;
+                first_comment(&mut response).await;
+                let body = response.text().await.unwrap();
+                assert!(!body.contains("abandoned HTTP failure"), "{body}");
+                assert_completed(&body, client);
+                assert_eq!(*f.attempts.lock().unwrap(), vec![0, 1]);
+                let record = f.record().await;
+                assert_eq!(record["status"], "ok");
+                assert_eq!(record["provider"], "spare");
+                assert_eq!(record["upstream_model"], "backup-model");
+                assert_eq!(record["key_slot"], 0);
+                assert_eq!(record["usage"]["input"], 7);
+                assert_eq!(record["usage"]["output"], 3);
+                f.assert_released().await;
             }
         }
     }
@@ -3367,7 +3316,7 @@ async fn responses_agent_event_idle_skips_replan_pause_that_would_cross_the_quie
 
 #[tokio::test]
 async fn responses_hold_budget_spans_keys_providers_and_groups_without_leaking_abandoned_opening() {
-    for mode in 0..3 {
+    for mode in [0, 2] {
         for upstream in PROTOCOLS {
             for spare in PROTOCOLS {
                 if mode == 0 && upstream != spare {
@@ -3426,38 +3375,31 @@ async fn responses_hold_budget_spans_keys_providers_and_groups_without_leaking_a
 #[tokio::test]
 async fn responses_hold_commit_prevents_late_error_retry_but_preserves_partial_usage() {
     for upstream in PROTOCOLS {
-        for grouped in [false, true] {
-            let f = Fixture::with_config(
-                upstream,
-                vec![
-                    opening(upstream).into(),
-                    prefix(upstream) + completion(upstream),
-                ],
-                Ending::Paced(vec![(Duration::from_millis(350), limited(upstream).into())]),
-                |config| {
-                    enable_fast_responses_hold(config);
-                    configure_timeout_fallback(config, grouped);
-                },
-            )
-            .await;
-            let model = if grouped {
-                "group/daily"
-            } else {
-                "mock/up-model"
-            };
-            let mut response = f.request_model(Protocol::Responses, model).await;
-            let opening = responses_opening(&mut response).await;
-            let body = opening + &response.text().await.unwrap();
-            assert_one_stream_error(&body, Protocol::Responses, "fixture rate limit");
-            assert_eq!(body.matches("event: response.created").count(), 1);
-            assert_eq!(*f.attempts.lock().unwrap(), [0]);
-            let record = f.record().await;
-            assert_eq!(record["status"], "upstream_stream_error");
-            if upstream != Protocol::Responses {
-                assert_eq!(record["usage"]["input"], 99);
-            }
-            f.assert_released().await;
+        let f = Fixture::with_config(
+            upstream,
+            vec![
+                opening(upstream).into(),
+                prefix(upstream) + completion(upstream),
+            ],
+            Ending::Paced(vec![(Duration::from_millis(350), limited(upstream).into())]),
+            |config| {
+                enable_fast_responses_hold(config);
+                configure_timeout_fallback(config, true);
+            },
+        )
+        .await;
+        let mut response = f.request_model(Protocol::Responses, "group/daily").await;
+        let opening = responses_opening(&mut response).await;
+        let body = opening + &response.text().await.unwrap();
+        assert_one_stream_error(&body, Protocol::Responses, "fixture rate limit");
+        assert_eq!(body.matches("event: response.created").count(), 1);
+        assert_eq!(*f.attempts.lock().unwrap(), [0]);
+        let record = f.record().await;
+        assert_eq!(record["status"], "upstream_stream_error");
+        if upstream != Protocol::Responses {
+            assert_eq!(record["usage"]["input"], 99);
         }
+        f.assert_released().await;
     }
 }
 
@@ -3982,7 +3924,6 @@ async fn group_first_token_zero_and_ordinary_provider_routes_are_excluded() {
                 disable_stream_deadlines(config);
                 configure_timeout_fallback(config, true);
                 config.group[0].first_token_timeout_ms = if ordinary { 100 } else { 0 };
-                config.provider[0].fallback = vec!["spare/backup-model".into()];
             },
         )
         .await;
@@ -4657,116 +4598,106 @@ fn assert_loop_history(history: &std::path::Path, record: &Value) {
 #[tokio::test]
 async fn loop_guard_after_fallback_and_keepalive_persists_only_selected_partial_usage() {
     use magpie_gateway::{GroupConfig, RoutingPolicy};
-    for grouped in [false, true] {
-        for upstream in PROTOCOLS {
-            for client in PROTOCOLS {
-                let f = Fixture::with_chunk_size(
-                    Protocol::Chat,
-                    vec![
-                        opening(Protocol::Chat).to_owned() + limited(Protocol::Chat),
-                        prefix(upstream),
-                        prefix(upstream) + completion(upstream),
-                    ],
-                    Ending::PerSlot(vec![
-                        Ending::Hold,
-                        Ending::Paced(vec![(
-                            Duration::from_millis(160),
-                            loop_delta(upstream, true, &"private repeated reply.\n".repeat(300))
-                                + &loop_delta(upstream, false, "SHOULD-NOT-LEAK")
-                                + completion(upstream),
-                        )]),
-                        Ending::Hold,
-                    ]),
-                    4096,
-                    |config| {
-                        enable_fast_keepalive(config);
-                        config.provider[0].api_keys = vec!["secret-upstream-key-0".into()];
-                        let mut spare = config.provider[0].clone();
-                        spare.id = "spare".into();
-                        spare.protocol = upstream;
-                        spare.models = vec!["backup-model".into()];
-                        spare.api_keys = vec![
-                            "secret-upstream-key-1".into(),
-                            "secret-upstream-key-2".into(),
-                        ];
-                        if grouped {
-                            config.group.push(GroupConfig {
-                                id: "daily".into(),
-                                name: "Daily".into(),
-                                routes: vec!["mock/up-model".into(), "spare/backup-model".into()],
-                                rules: Vec::new(),
-                                classifier: String::new(),
-                                effort: String::new(),
-                                levels: Vec::new(),
-                                pick: String::new(),
-                                auto: false,
-                                weights: Vec::new(),
-                                routing: RoutingPolicy::Order,
-                                first_token_timeout_ms: 0,
-                                affinity: Default::default(),
-                                patience_s: None,
-                            });
-                        } else {
-                            config.provider[0].fallback = vec!["spare/backup-model".into()];
-                        }
-                        config.provider.push(spare);
-                    },
-                )
-                .await;
-                let history = f.persistent_history();
-                let requested = if grouped {
-                    "group/daily"
-                } else {
-                    "mock/up-model"
-                };
-                let (path, mut request) = client_request(client, requested, true);
-                match client {
-                    Protocol::Responses => request["input"] = json!("private cancellation prompt"),
-                    Protocol::Gemini => {
-                        request["contents"][0]["parts"][0]["text"] =
-                            json!("private cancellation prompt")
-                    }
-                    _ => request["messages"][0]["content"] = json!("private cancellation prompt"),
+    for upstream in PROTOCOLS {
+        for client in PROTOCOLS {
+            let f = Fixture::with_chunk_size(
+                Protocol::Chat,
+                vec![
+                    opening(Protocol::Chat).to_owned() + limited(Protocol::Chat),
+                    prefix(upstream),
+                    prefix(upstream) + completion(upstream),
+                ],
+                Ending::PerSlot(vec![
+                    Ending::Hold,
+                    Ending::Paced(vec![(
+                        Duration::from_millis(160),
+                        loop_delta(upstream, true, &"private repeated reply.\n".repeat(300))
+                            + &loop_delta(upstream, false, "SHOULD-NOT-LEAK")
+                            + completion(upstream),
+                    )]),
+                    Ending::Hold,
+                ]),
+                4096,
+                |config| {
+                    enable_fast_keepalive(config);
+                    config.provider[0].api_keys = vec!["secret-upstream-key-0".into()];
+                    let mut spare = config.provider[0].clone();
+                    spare.id = "spare".into();
+                    spare.protocol = upstream;
+                    spare.models = vec!["backup-model".into()];
+                    spare.api_keys = vec![
+                        "secret-upstream-key-1".into(),
+                        "secret-upstream-key-2".into(),
+                    ];
+                    config.group.push(GroupConfig {
+                        id: "daily".into(),
+                        name: "Daily".into(),
+                        routes: vec!["mock/up-model".into(), "spare/backup-model".into()],
+                        rules: Vec::new(),
+                        classifier: String::new(),
+                        effort: String::new(),
+                        levels: Vec::new(),
+                        pick: String::new(),
+                        auto: false,
+                        weights: Vec::new(),
+                        routing: RoutingPolicy::Order,
+                        first_token_timeout_ms: 0,
+                        affinity: Default::default(),
+                        patience_s: None,
+                    });
+                    config.provider.push(spare);
+                },
+            )
+            .await;
+            let history = f.persistent_history();
+            let requested = "group/daily";
+            let (path, mut request) = client_request(client, requested, true);
+            match client {
+                Protocol::Responses => request["input"] = json!("private cancellation prompt"),
+                Protocol::Gemini => {
+                    request["contents"][0]["parts"][0]["text"] =
+                        json!("private cancellation prompt")
                 }
-                let mut response = tokio::time::timeout(
-                    LIMIT,
-                    reqwest::Client::new()
-                        .post(format!("{}{path}", f.gateway.url))
-                        .bearer_auth("secret-local-token")
-                        .json(&request)
-                        .send(),
-                )
+                _ => request["messages"][0]["content"] = json!("private cancellation prompt"),
+            }
+            let mut response = tokio::time::timeout(
+                LIMIT,
+                reqwest::Client::new()
+                    .post(format!("{}{path}", f.gateway.url))
+                    .bearer_auth("secret-local-token")
+                    .json(&request)
+                    .send(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(response.status(), 200);
+            let mut body = read_through(&mut response, "partial").await;
+            if client != Protocol::Gemini {
+                body += &read_through(&mut response, KEEPALIVE).await;
+            }
+            body += &tokio::time::timeout(LIMIT, response.text())
                 .await
                 .unwrap()
                 .unwrap();
-                assert_eq!(response.status(), 200);
-                let mut body = read_through(&mut response, "partial").await;
-                if client != Protocol::Gemini {
-                    body += &read_through(&mut response, KEEPALIVE).await;
-                }
-                body += &tokio::time::timeout(LIMIT, response.text())
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert_one_stream_error(&body, client, "model's reasoning was stuck in a loop");
-                assert!(!body.contains("SHOULD-NOT-LEAK"));
-                assert!(!body.contains("abandoned-model"));
-                assert_eq!(
-                    *f.attempts.lock().unwrap(),
-                    [0, 1],
-                    "loop cannot spend the spare key or replay the group"
-                );
-                assert_eq!(*f.sent_models.lock().unwrap(), ["up-model", "backup-model"]);
-                let record = f.record().await;
-                assert_eq!(record["requested_model"], requested);
-                assert_eq!(record["provider"], "spare");
-                assert_eq!(record["upstream_model"], "backup-model");
-                assert_eq!(record["key_slot"], 0);
-                assert_eq!(record["status"], "upstream_stream_error");
-                assert_partial_usage(&record, upstream);
-                assert_loop_history(history.path(), &record);
-                f.assert_released().await;
-            }
+            assert_one_stream_error(&body, client, "model's reasoning was stuck in a loop");
+            assert!(!body.contains("SHOULD-NOT-LEAK"));
+            assert!(!body.contains("abandoned-model"));
+            assert_eq!(
+                *f.attempts.lock().unwrap(),
+                [0, 1],
+                "loop cannot spend the spare key or replay the group"
+            );
+            assert_eq!(*f.sent_models.lock().unwrap(), ["up-model", "backup-model"]);
+            let record = f.record().await;
+            assert_eq!(record["requested_model"], requested);
+            assert_eq!(record["provider"], "spare");
+            assert_eq!(record["upstream_model"], "backup-model");
+            assert_eq!(record["key_slot"], 0);
+            assert_eq!(record["status"], "upstream_stream_error");
+            assert_partial_usage(&record, upstream);
+            assert_loop_history(history.path(), &record);
+            f.assert_released().await;
         }
     }
 }
@@ -5343,7 +5274,7 @@ async fn gemini_empty_reply_exhaustion_is_bounded_without_a_success_marker() {
 #[tokio::test]
 async fn gemini_empty_reply_can_change_keys_or_routes_only_while_held() {
     for client in PROTOCOLS {
-        for mode in 0..3 {
+        for mode in [0, 2] {
             let f = Fixture::with_config(
                 Protocol::Gemini,
                 vec![
@@ -5626,7 +5557,7 @@ async fn gemini_empty_reply_reask_headers_are_bounded_and_commit_still_prevents_
                     ..Transport::default()
                 },
                 |config| {
-                    configure_timeout_fallback(config, false);
+                    configure_timeout_fallback(config, true);
                     config.provider[0].api_keys = vec!["secret-upstream-key-0".into()];
                     enable_fast_keepalive(config);
                     config.stream_first_content_timeout_ms = 200;
@@ -5634,10 +5565,11 @@ async fn gemini_empty_reply_reask_headers_are_bounded_and_commit_still_prevents_
                 },
             )
             .await;
-            let body = tokio::time::timeout(LIMIT, f.request(client).await.text())
-                .await
-                .unwrap()
-                .unwrap();
+            let body =
+                tokio::time::timeout(LIMIT, f.request_model(client, "group/daily").await.text())
+                    .await
+                    .unwrap()
+                    .unwrap();
             let record = f.record().await;
             if committed {
                 assert_one_stream_error(&body, client, "upstream first-content timeout");
@@ -5723,7 +5655,7 @@ async fn gemini_empty_reply_retry_with_no_new_usage_keeps_prior_client_and_histo
 #[tokio::test]
 async fn gemini_empty_reply_nonstream_can_fall_back_between_keys_providers_and_groups() {
     for client in PROTOCOLS {
-        for mode in 0..3 {
+        for mode in [0, 2] {
             let empty = r#"{"modelVersion":"up-model","candidates":[{"content":{"parts":[]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":3}}"#;
             let success = r#"{"modelVersion":"backup-model","candidates":[{"content":{"parts":[{"text":"whole answer"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":3}}"#;
             let f = Fixture::with_config(
@@ -6018,41 +5950,32 @@ async fn safety_held_refusals_return_400_without_key_retry_or_cooldown() {
 
 #[tokio::test]
 async fn safety_held_refusals_skip_keys_and_use_only_configured_routes() {
-    for grouped in [false, true] {
-        for upstream in PROTOCOLS {
-            for client in PROTOCOLS {
-                let f = Fixture::with_config(
-                    upstream,
-                    vec![
-                        opening(upstream).replace("99", "7") + &filtered_completion(upstream),
-                        prefix(upstream) + completion(upstream),
-                    ],
-                    Ending::Hold,
-                    |config| configure_timeout_fallback(config, grouped),
-                )
-                .await;
-                let body = f
-                    .request_model(
-                        client,
-                        if grouped {
-                            "group/daily"
-                        } else {
-                            "mock/up-model"
-                        },
-                    )
-                    .await
-                    .text()
-                    .await
-                    .unwrap();
-                assert_completed(&body, client);
-                assert!(!body.contains("safety filter"), "{body}");
-                assert_eq!(*f.attempts.lock().unwrap(), [0, 1]);
-                assert_eq!(*f.sent_models.lock().unwrap(), ["up-model", "backup-model"]);
-                let record = f.record().await;
-                assert_eq!(record["provider"], "spare", "{record}");
-                assert_eq!(record["usage"]["input"], 7, "{record}");
-                f.assert_released().await;
-            }
+    for upstream in PROTOCOLS {
+        for client in PROTOCOLS {
+            let f = Fixture::with_config(
+                upstream,
+                vec![
+                    opening(upstream).replace("99", "7") + &filtered_completion(upstream),
+                    prefix(upstream) + completion(upstream),
+                ],
+                Ending::Hold,
+                |config| configure_timeout_fallback(config, true),
+            )
+            .await;
+            let body = f
+                .request_model(client, "group/daily")
+                .await
+                .text()
+                .await
+                .unwrap();
+            assert_completed(&body, client);
+            assert!(!body.contains("safety filter"), "{body}");
+            assert_eq!(*f.attempts.lock().unwrap(), [0, 1]);
+            assert_eq!(*f.sent_models.lock().unwrap(), ["up-model", "backup-model"]);
+            let record = f.record().await;
+            assert_eq!(record["provider"], "spare", "{record}");
+            assert_eq!(record["usage"]["input"], 7, "{record}");
+            f.assert_released().await;
         }
     }
 }
@@ -6222,10 +6145,15 @@ async fn safety_policy_error_envelopes_fall_back_without_leaking_vendor_messages
                         },
                         ..Default::default()
                     },
-                    |config| configure_timeout_fallback(config, false),
+                    |config| configure_timeout_fallback(config, true),
                 )
                 .await;
-                let body = f.request(client).await.text().await.unwrap();
+                let body = f
+                    .request_model(client, "group/daily")
+                    .await
+                    .text()
+                    .await
+                    .unwrap();
                 assert_completed(&body, client);
                 assert!(!body.contains("PRIVATE PROMPT"), "{body}");
                 assert_eq!(*f.attempts.lock().unwrap(), [0, 1]);
@@ -6288,57 +6216,46 @@ async fn safety_policy_error_exhaustion_is_sanitized_400_even_with_quota_status(
 
 #[tokio::test]
 async fn safety_nonstream_refusals_use_configured_fallback_and_reset_usage() {
-    for grouped in [false, true] {
-        for upstream in PROTOCOLS {
-            for client in PROTOCOLS {
-                let mut success: Value =
-                    serde_json::from_str(&filtered_json(upstream, true)).unwrap();
-                match upstream {
-                    Protocol::Chat => success["choices"][0]["finish_reason"] = json!("stop"),
-                    Protocol::Anthropic => success["stop_reason"] = json!("end_turn"),
-                    Protocol::Responses => {
-                        success["status"] = json!("completed");
-                        success
-                            .as_object_mut()
-                            .unwrap()
-                            .remove("incomplete_details");
-                    }
-                    Protocol::Gemini => success["candidates"][0]["finishReason"] = json!("STOP"),
+    for upstream in PROTOCOLS {
+        for client in PROTOCOLS {
+            let mut success: Value = serde_json::from_str(&filtered_json(upstream, true)).unwrap();
+            match upstream {
+                Protocol::Chat => success["choices"][0]["finish_reason"] = json!("stop"),
+                Protocol::Anthropic => success["stop_reason"] = json!("end_turn"),
+                Protocol::Responses => {
+                    success["status"] = json!("completed");
+                    success
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("incomplete_details");
                 }
-                let success = success.to_string();
-                let f = Fixture::with_config(
-                    upstream,
-                    vec![filtered_json(upstream, false), success],
-                    Ending::Eof,
-                    |config| configure_timeout_fallback(config, grouped),
-                )
-                .await;
-                let (path, body) = client_request(
-                    client,
-                    if grouped {
-                        "group/daily"
-                    } else {
-                        "mock/up-model"
-                    },
-                    false,
-                );
-                let response = reqwest::Client::new()
-                    .post(format!("{}{path}", f.gateway.url))
-                    .bearer_auth("secret-local-token")
-                    .json(&body)
-                    .send()
-                    .await
-                    .unwrap();
-                assert_eq!(response.status().as_u16(), 200);
-                let body: Value = response.json().await.unwrap();
-                assert!(body.to_string().contains("partial answer"));
-                assert_eq!(*f.attempts.lock().unwrap(), [0, 1]);
-                let record = f.record().await;
-                assert_eq!(record["provider"], "spare", "{record}");
-                assert_eq!(record["usage"]["input"], 7, "{record}");
-                assert_eq!(record["usage"]["output"], 3, "{record}");
-                f.assert_released().await;
+                Protocol::Gemini => success["candidates"][0]["finishReason"] = json!("STOP"),
             }
+            let success = success.to_string();
+            let f = Fixture::with_config(
+                upstream,
+                vec![filtered_json(upstream, false), success],
+                Ending::Eof,
+                |config| configure_timeout_fallback(config, true),
+            )
+            .await;
+            let (path, body) = client_request(client, "group/daily", false);
+            let response = reqwest::Client::new()
+                .post(format!("{}{path}", f.gateway.url))
+                .bearer_auth("secret-local-token")
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), 200);
+            let body: Value = response.json().await.unwrap();
+            assert!(body.to_string().contains("partial answer"));
+            assert_eq!(*f.attempts.lock().unwrap(), [0, 1]);
+            let record = f.record().await;
+            assert_eq!(record["provider"], "spare", "{record}");
+            assert_eq!(record["usage"]["input"], 7, "{record}");
+            assert_eq!(record["usage"]["output"], 3, "{record}");
+            f.assert_released().await;
         }
     }
 }

@@ -52,8 +52,8 @@ fn json_bytes(value: &Value) -> u64 {
 /// and its overflow reaches the agent as one, to compact.
 ///
 /// Lite's route list never names one provider/model pair twice — a group's
-/// routes are deduplicated by pair and a provider's fallbacks by provider — so
-/// the route count is the reference's distinct-pair count.
+/// routes are deduplicated by pair — so the route count is the reference's
+/// distinct-pair count.
 pub fn holds(windows: &[u64], tokens: u64) -> Option<Vec<bool>> {
     if windows.len() < 2 {
         return None;

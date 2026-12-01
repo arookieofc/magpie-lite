@@ -170,8 +170,8 @@ The last scheduled candidate (including a single-member group) is exempt from
 the group cap, even when rotate/usage places an earlier configured route last.
 Gateway-wide first-content/read-idle/progress clocks still run. Known non-2xx headers
 stop this opening policy before reading the error body; global clocks continue
-to bound that read. Ordinary provider fallback and nonstreaming requests do not
-use the group budget. In-flight requests retain their original configuration.
+to bound that read. Nonstreaming requests do not use the group budget.
+In-flight requests retain their original configuration.
 
 Prefetch returning commits the candidate: actual text/reasoning/tool output,
 terminal events, opening event/metadata byte safety bounds, or a real Responses

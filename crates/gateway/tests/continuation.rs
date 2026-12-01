@@ -195,7 +195,6 @@ fn provider(protocol: Protocol, url: String, model: &str) -> ProviderConfig {
         contexts: BTreeMap::new(),
         outputs: Default::default(),
         free_models: Default::default(),
-        fallback: Vec::new(),
         key_cooldown_ms: None,
         capabilities: Default::default(),
         routing: RoutingPolicy::Order,

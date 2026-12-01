@@ -214,9 +214,6 @@ enum ProviderCommand {
         /// routing spends these before the paid models.
         #[arg(long = "free-model", num_args = 1..)]
         free_models: Vec<String>,
-        /// Fallback routes, tried in order when this provider is rate limited, out of quota, or down.
-        #[arg(long = "fallback")]
-        fallback: Vec<String>,
         /// Cooldown in milliseconds after a key is quota-limited or rate limited.
         #[arg(long)]
         key_cooldown_ms: Option<u64>,
@@ -348,7 +345,6 @@ async fn main() -> Result<()> {
                 contexts,
                 outputs,
                 free_models,
-                fallback,
                 key_cooldown_ms,
                 routing,
                 key_weights,
@@ -380,7 +376,6 @@ async fn main() -> Result<()> {
                     contexts: contexts.into_iter().collect(),
                     outputs: outputs.into_iter().collect(),
                     free_models,
-                    fallback,
                     key_cooldown_ms,
                     routing,
                     weights: key_weights,
@@ -449,9 +444,6 @@ async fn main() -> Result<()> {
                         if p.free_model(m) {
                             println!("               ↳ free");
                         }
-                    }
-                    for route in &p.fallback {
-                        println!("               ↳ fallback {route}");
                     }
                     if p.pin_upstream {
                         println!("               ↳ pin DeepSeek and GLM models to their own API");
