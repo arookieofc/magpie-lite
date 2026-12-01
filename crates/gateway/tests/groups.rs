@@ -1452,6 +1452,12 @@ async fn recent_requests_name_the_rule_that_matched() {
         "no rule matched: {}",
         quiet["rule"]
     );
+    // Group requests bill and summarize per member, not under the alias.
+    let by_model = stats(&gw).await["recent_usage"]["by_model"].clone();
+    assert_eq!(by_model["mock/second"]["requests"], 1);
+    assert_eq!(by_model["mock/first"]["requests"], 1);
+    assert!(by_model.get("group/traced").is_none(), "{by_model}");
+    assert!(by_model.get("group/quiet").is_none(), "{by_model}");
 }
 
 #[tokio::test]

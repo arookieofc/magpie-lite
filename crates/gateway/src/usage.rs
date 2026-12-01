@@ -1,6 +1,7 @@
 //! Request accounting: enough history to see what the gateway has been doing,
 //! without persisting conversation content or credentials.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -584,7 +585,9 @@ pub struct RecentUsageSummary {
     pub totals: RecentUsageStats,
     /// Totals by provider id.
     pub by_provider: BTreeMap<String, RecentUsageStats>,
-    /// Totals by the model name the agent selected.
+    /// Totals by the route that actually served the request
+    /// (`provider/upstream_model`). A `group/x` call is therefore split
+    /// across its members instead of piling up under the group alias.
     pub by_model: BTreeMap<String, RecentUsageStats>,
 }
 
@@ -1168,7 +1171,7 @@ fn summarize_recent(records: &[RequestRecord]) -> RecentUsageSummary {
             .absorb(record);
         summary
             .by_model
-            .entry(record.requested_model.clone())
+            .entry(billed_model(record).into_owned())
             .or_default()
             .absorb(record);
     }
@@ -1180,6 +1183,17 @@ fn summarize_recent(records: &[RequestRecord]) -> RecentUsageSummary {
         stats.finish();
     }
     summary
+}
+
+/// The bucket a record bills to: the route that actually served it, so a
+/// group request is charged per member. A record that never reached a
+/// provider keeps the name the agent asked for.
+fn billed_model(record: &RequestRecord) -> Cow<'_, str> {
+    if record.provider.is_empty() || record.upstream_model.is_empty() {
+        Cow::Borrowed(record.requested_model.as_str())
+    } else {
+        Cow::Owned(format!("{}/{}", record.provider, record.upstream_model))
+    }
 }
 
 /// Tracks one request from routing until its reply or stream finishes.
@@ -1732,7 +1746,44 @@ mod tests {
         assert_eq!(backup.requests, 1);
         assert_eq!(backup.input_tokens, 20);
         assert_eq!(backup.cache_read_tokens, 5);
+        // The group request is billed to the member that served it.
+        assert_eq!(summary.by_model["backup/model-20"].requests, 1);
+        assert!(!summary.by_model.contains_key("group/daily-coding"));
+        assert_eq!(summary.by_model["mock/model-1"].requests, 1);
+        assert_eq!(summary.by_model["mock/model-2"].errors, 1);
+    }
+
+    #[test]
+    fn group_requests_are_summarized_per_served_member() {
+        let mut log = RequestLog::default();
+        let mut kin = record(1, "ok");
+        kin.requested_model = "group/daily-coding".into();
+        kin.provider = "kin".into();
+        kin.upstream_model = "gpt-6.1-terra:medium".into();
+        let mut local = record(2, "ok");
+        local.requested_model = "group/daily-coding".into();
+        local.provider = "toubiaoling".into();
+        local.upstream_model = "Qwen3.8-27B:medium".into();
+        log.record(kin);
+        log.record(local);
+
+        let summary = log.snapshot().recent_usage;
+        assert_eq!(summary.by_model.len(), 2);
+        assert_eq!(summary.by_model["kin/gpt-6.1-terra:medium"].requests, 1);
+        assert_eq!(
+            summary.by_model["toubiaoling/Qwen3.8-27B:medium"].requests,
+            1
+        );
+        assert!(!summary.by_model.contains_key("group/daily-coding"));
+        // A record that never reached a provider falls back to what was asked.
+        let mut rejected = record(3, "rejected");
+        rejected.requested_model = "group/daily-coding".into();
+        rejected.provider = String::new();
+        rejected.upstream_model = String::new();
+        log.record(rejected);
+        let summary = log.snapshot().recent_usage;
         assert_eq!(summary.by_model["group/daily-coding"].requests, 1);
+        assert_eq!(summary.by_model["group/daily-coding"].errors, 1);
     }
     #[test]
     fn history_round_trips_recent_metadata_only() {

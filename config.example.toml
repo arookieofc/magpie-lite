@@ -167,7 +167,9 @@ useEffort = "high"
 # Prices are USD per million tokens, keyed by `provider/model`. A matching
 # entry is what we charge; when none matches, the upstream list price is
 # used as-is. The console shows our price to users and the upstream price
-# plus margin only to the admin token.
+# plus margin only to the admin token. Keys name concrete routes, so every
+# member of a group is priced and billed on its own: give `a/one` and `b/two`
+# separate entries even when both are reached through `group/daily`.
 [pricing.models."deepseek/deepseek-chat"]
 input = 0.27
 output = 1.10

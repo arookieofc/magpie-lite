@@ -4994,6 +4994,41 @@ mod loop_guard_config_tests {
     }
 
     #[test]
+    fn group_members_are_priced_individually() {
+        let mut pricing = PricingConfig::default();
+        pricing.models.insert(
+            "a/one".into(),
+            crate::prices::ModelPrice {
+                input: 1.0,
+                output: 2.0,
+                ..Default::default()
+            },
+        );
+        pricing.models.insert(
+            "b/two".into(),
+            crate::prices::ModelPrice {
+                input: 4.0,
+                output: 8.0,
+                ..Default::default()
+            },
+        );
+        let ask = |provider: &str, model: &str| {
+            pricing.sell_cost(
+                provider,
+                "group/daily",
+                model,
+                (1_000_000, 1_000_000, 0, 0),
+                None,
+                Some(0.01),
+            )
+        };
+        assert_eq!(ask("a", "one"), Some(3.0));
+        assert_eq!(ask("b", "two"), Some(12.0));
+        // A member without its own entry falls back to the upstream cost.
+        assert_eq!(ask("c", "three"), Some(0.01));
+    }
+
+    #[test]
     fn the_shipped_example_parses_and_matches_the_documented_shape() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")

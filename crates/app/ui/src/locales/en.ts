@@ -205,7 +205,7 @@ export const en = {
   "health.cooling": "Key slot {slot} cooling down · {dur}",
 
   "usage.title": "Usage by model",
-  "usage.desc": "Recent-history window",
+  "usage.desc": "Recent-history window, billed per served provider/model",
   "usage.emptyTitle": "No model usage yet",
   "usage.emptyCopy": "No model usage is in the recent-history window yet.",
   "usage.model": "Model",

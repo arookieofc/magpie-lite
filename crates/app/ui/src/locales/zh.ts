@@ -205,7 +205,7 @@ export const zh = {
   "health.cooling": "密钥槽 {slot} 冷却中 · {dur}",
 
   "usage.title": "按模型用量",
-  "usage.desc": "近期历史窗口",
+  "usage.desc": "近期历史窗口，按实际服务的提供方/模型计费",
   "usage.emptyTitle": "暂无模型用量",
   "usage.emptyCopy": "近期历史窗口内暂无模型用量。",
   "usage.model": "模型",
