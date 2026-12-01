@@ -281,6 +281,57 @@ impl ConfigStore {
         config.snapshot_with_revision(revision)
     }
 
+    /// Publish an edit made to the config file outside the console.
+    /// Returns true when the disk copy differs from the running one and was
+    /// published. The same update lock serializes this with management
+    /// writes, so a save and a reload cannot interleave, and unchanged
+    /// files are a no-op even when the writer was this gateway.
+    pub fn reload_from_disk(&self) -> Result<bool, ConfigError> {
+        let Some(path) = self.0.path.clone() else {
+            return Ok(false);
+        };
+        let _guard = self.0.updates.lock().unwrap_or_else(|p| p.into_inner());
+        let disk = Config::load_merged(&path).map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("could not reload {}: {error}", path.display()),
+            )
+        })?;
+        let current = self.current();
+        let (disk_metadata, disk_secrets) = disk.split_secrets();
+        let (current_metadata, current_secrets) = current.split_secrets();
+        if toml::to_string(&disk_metadata).ok() == toml::to_string(&current_metadata).ok()
+            && disk_secrets == current_secrets
+        {
+            return Ok(false);
+        }
+        let mut next = disk;
+        let current_revision = self.0.revision.load(Ordering::Acquire);
+        // A hand edit keeps the file's revision; bump past the running one so
+        // console editors holding an old revision get a conflict, not a
+        // silent overwrite. A CLI save already advanced it.
+        let disk_revision = Config::persisted_revision(&path).unwrap_or(0);
+        let revision = disk_revision.max(current_revision.saturating_add(1));
+        // Keep cooldowns for endpoints and credentials the edit left alone;
+        // a changed base URL or key pool starts a fresh schedule.
+        for provider in &mut next.provider {
+            provider.key_generation = match current.provider(&provider.id) {
+                Some(old)
+                    if old.protocol == provider.protocol
+                        && old.base_url == provider.base_url
+                        && old.api_key_pool() == provider.api_key_pool() =>
+                {
+                    old.key_generation
+                }
+                _ => self.0.next_key_generation.fetch_add(1, Ordering::Relaxed),
+            };
+        }
+        let mut published = self.0.current.write().unwrap_or_else(|p| p.into_inner());
+        self.0.revision.store(revision, Ordering::Release);
+        *published = Arc::new(next);
+        Ok(true)
+    }
+
     /// Saving and publishing happen together even if the HTTP caller disconnects.
     pub async fn update<F>(&self, change: F) -> Result<ConfigSnapshot, ConfigError>
     where
@@ -965,5 +1016,87 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.0, StatusCode::CONFLICT);
         assert_eq!(store.snapshot().revision, 1);
+    }
+
+    fn reload_provider(id: &str) -> crate::config::ProviderConfig {
+        crate::config::ProviderConfig {
+            id: id.into(),
+            name: id.into(),
+            protocol: crate::config::Protocol::Chat,
+            base_url: format!("http://{id}.example/v1"),
+            api_key: String::new(),
+            api_keys: Vec::new(),
+            models: vec!["model".into()],
+            embeddings: Vec::new(),
+            rerankers: Vec::new(),
+            ocrs: Vec::new(),
+            contexts: Default::default(),
+            outputs: Default::default(),
+            free_models: Default::default(),
+            fallback: Vec::new(),
+            key_cooldown_ms: None,
+            capabilities: Default::default(),
+            routing: RoutingPolicy::Rotate,
+            weights: Vec::new(),
+            affinity: Default::default(),
+            max_concurrency: None,
+            max_rpm: None,
+            queue_limit: None,
+            queue_wait_s: None,
+            icon: String::new(),
+            key_generation: 0,
+            pin_upstream: false,
+            key_limits: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn reload_publishes_a_hand_edit_and_keeps_unchanged_key_generations() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let mut initial = Config::default();
+        initial.provider.push(reload_provider("a"));
+        initial.save_merged(&path, 1).unwrap();
+        let store = ConfigStore::new(initial, Some(path.clone()));
+        let generation = store.current().provider[0].key_generation;
+        assert_eq!(store.snapshot().revision, 1);
+
+        let mut edited = store.current();
+        edited.provider[0].name = "renamed".into();
+        edited.provider.push(reload_provider("b"));
+        // An editor keeps the revision it found.
+        edited.save_merged(&path, 1).unwrap();
+
+        assert!(store.reload_from_disk().unwrap());
+        assert_eq!(store.current().provider.len(), 2);
+        assert_eq!(store.current().provider[0].name, "renamed");
+        assert_eq!(
+            store.current().provider[0].key_generation, generation,
+            "an unchanged endpoint keeps its cooldown schedule"
+        );
+        assert_eq!(
+            store.snapshot().revision,
+            2,
+            "a hand edit moves past the running revision"
+        );
+        assert!(
+            !store.reload_from_disk().unwrap(),
+            "re-reading unchanged files publishes nothing"
+        );
+    }
+
+    #[test]
+    fn a_broken_edit_keeps_the_running_configuration() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let mut initial = Config::default();
+        initial.provider.push(reload_provider("a"));
+        initial.save_merged(&path, 1).unwrap();
+        let store = ConfigStore::new(initial, Some(path.clone()));
+
+        std::fs::write(&path, "[[provider]\nbroken").unwrap();
+        assert!(store.reload_from_disk().is_err());
+        assert_eq!(store.current().provider.len(), 1);
+        assert_eq!(store.current().provider[0].id, "a");
     }
 }

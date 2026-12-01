@@ -367,9 +367,12 @@ using a temporary file and replacement, then become visible to new requests and
 model catalogs immediately. In-flight requests keep their original routing snapshot.
 A failed save leaves the active configuration unchanged. Edits are serialized within
 one gateway process. External file changes are detected before saving and return
-409; restart the gateway to load CLI or manual config edits. Run one gateway process
-per config file: the external-change check does not lock out simultaneous writes
-from other processes. Comments and formatting are rewritten when saving TOML.
+409. The gateway also polls the config file and its sibling `secrets.enc` once a
+second, so CLI or editor edits are published without a restart; in-flight requests
+keep their original routing snapshot, and an invalid edit leaves the running
+configuration in place. Run one gateway process per config file: the external-change
+check does not lock out simultaneous writes from other processes. Comments and
+formatting are rewritten when saving TOML.
 
 `serve --host` (default `127.0.0.1`), `serve --port`, and `serve --history-file`
 remain runtime overrides and are not persisted by provider or group edits.

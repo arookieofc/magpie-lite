@@ -268,6 +268,7 @@ pub async fn serve_on(
         Some(store) => AffinityStore::open_db(store),
         None => AffinityStore::beside(Some(agent_config.as_path())),
     };
+    let watch_path = config_path.clone();
     let state = Arc::new(AppState {
         config: ConfigStore::new(config, config_path),
         http,
@@ -277,6 +278,9 @@ pub async fn serve_on(
         lanes: lanes::Lanes::default(),
         rpms: lanes::Rpms::default(),
     });
+    if let Some(path) = watch_path {
+        spawn_config_watcher(Arc::clone(&state), path);
+    }
     let app = build_router(Arc::clone(&state));
 
     tracing::info!("magpie-lite gateway listening on http://{addr}");
@@ -296,6 +300,70 @@ pub async fn serve_on(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .flush();
     Ok(())
+}
+
+/// How often the gateway checks the config files for outside edits.
+const CONFIG_WATCH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Hash the TOML and its sibling encrypted secrets blob. Missing files hash
+/// as absent, so creating or deleting one is a change too; an unreadable
+/// file returns `None` and is retried on the next tick.
+fn config_file_fingerprint(path: &std::path::Path) -> Option<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    for source in [
+        path.to_path_buf(),
+        magpie_router::secrets::secrets_path_for(path),
+    ] {
+        match std::fs::read(&source) {
+            Ok(bytes) => {
+                hasher.update([1u8]);
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(&bytes);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => hasher.update([0u8]),
+            Err(error) => {
+                tracing::debug!(%error, path = %source.display(), "config watch cannot read file");
+                return None;
+            }
+        }
+    }
+    Some(hasher.finalize().into())
+}
+
+/// Publish edits made to `config.toml` (or its secrets blob) by an editor or
+/// the CLI. A broken edit keeps the running configuration; the next change
+/// is picked up on a later tick.
+fn spawn_config_watcher(state: Arc<AppState>, path: std::path::PathBuf) {
+    tokio::spawn(async move {
+        let mut fingerprint = config_file_fingerprint(&path);
+        let mut ticker = tokio::time::interval(CONFIG_WATCH_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            let Some(next) = config_file_fingerprint(&path) else {
+                continue;
+            };
+            if fingerprint == Some(next) {
+                continue;
+            }
+            fingerprint = Some(next);
+            let store = state.config.clone();
+            match tokio::task::spawn_blocking(move || store.reload_from_disk()).await {
+                Ok(Ok(true)) => {
+                    println!("magpie-lite configuration reloaded from {}", path.display());
+                }
+                Ok(Ok(false)) => {}
+                Ok(Err((_, message))) => eprintln!(
+                    "configuration reload failed for {}: {message}; keeping the running configuration",
+                    path.display()
+                ),
+                Err(error) => eprintln!(
+                    "configuration reload task failed for {}: {error}; keeping the running configuration",
+                    path.display()
+                ),
+            }
+        }
+    });
 }
 
 async fn health() -> Json<Value> {
