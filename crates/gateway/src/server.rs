@@ -73,6 +73,11 @@ pub struct AppState {
     pub rpms: lanes::Rpms,
 }
 
+/// The session token that authenticated the current request, when the
+/// caller signed in with an account instead of a static token.
+#[derive(Debug, Clone)]
+struct SessionCredential(String);
+
 /// Build the router around a state; what `serve` runs and tests drive.
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
@@ -97,6 +102,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/stats", get(stats))
         .route("/api/trace", get(trace))
         .route("/auth/me", get(auth_me))
+        .route("/auth/login", post(login))
+        .route("/auth/logout", post(logout))
         .route("/config", get(config))
         .route("/config/providers", post(crate::providers::create))
         .route("/config/presets", get(crate::providers::presets))
@@ -128,6 +135,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/config/tokens/{name}",
             put(update_token).delete(delete_token),
         )
+        .route("/config/accounts", get(list_accounts).post(create_account))
+        .route(
+            "/config/accounts/{name}",
+            put(update_account).delete(delete_account),
+        )
         .route("/health", get(health))
         .layer(middleware::from_fn_with_state(state.clone(), authenticate))
         .with_state(state)
@@ -138,7 +150,7 @@ async fn authenticate(
     mut request: axum::http::Request<Body>,
     next: Next,
 ) -> Response {
-    if matches!(request.uri().path(), "/health") {
+    if matches!(request.uri().path(), "/health" | "/auth/login") {
         return next.run(request).await;
     }
 
@@ -159,8 +171,9 @@ async fn authenticate(
                 .get("x-goog-api-key")
                 .and_then(|value| value.to_str().ok())
         });
-    let principal = supplied.and_then(|value| state.config.principal_of(value));
-    if let Some(principal) = principal {
+    let authenticated = supplied.and_then(|value| state.config.authenticate(value));
+    if let Some(authenticated) = authenticated {
+        let principal = authenticated.principal;
         let permission = required_permission(request.method(), request.uri().path());
         if !principal.allows(permission) {
             return err_response(
@@ -172,6 +185,9 @@ async fn authenticate(
             );
         }
         request.extensions_mut().insert(principal);
+        if let Some(session) = authenticated.session {
+            request.extensions_mut().insert(SessionCredential(session));
+        }
         next.run(request).await
     } else {
         let message = "missing or invalid gateway token";
@@ -193,7 +209,7 @@ async fn authenticate(
 /// right, so a new management surface is closed until it says otherwise.
 fn required_permission(method: &axum::http::Method, path: &str) -> Permission {
     match path {
-        "/stats" | "/api/trace" | "/auth/me" => Permission::ReadUsage,
+        "/stats" | "/api/trace" | "/auth/me" | "/auth/logout" => Permission::ReadUsage,
         "/config" | "/config/presets" if *method == axum::http::Method::GET => {
             Permission::ReadConfig
         }
@@ -470,6 +486,110 @@ async fn auth_me(Extension(principal): Extension<Principal>) -> Json<Value> {
     }))
 }
 
+/// Body for `POST /auth/login`.
+#[derive(Debug, serde::Deserialize)]
+struct LoginBody {
+    name: String,
+    password: String,
+}
+
+fn login_rejected() -> Response {
+    err_response(
+        StatusCode::UNAUTHORIZED,
+        upstream::chat_error(StatusCode::UNAUTHORIZED, "invalid account name or password"),
+    )
+}
+
+/// Verify against a fixed dummy hash when the account is absent, so a wrong
+/// name and a wrong password take the same path.
+fn dummy_password_hash() -> String {
+    static DUMMY: OnceLock<String> = OnceLock::new();
+    DUMMY
+        .get_or_init(|| {
+            crate::password::hash("magpie-lite invalid-login placeholder").unwrap_or_default()
+        })
+        .clone()
+}
+
+/// POST /auth/login — exchange an account password for a session token.
+async fn login(State(state): State<Arc<AppState>>, Json(body): Json<LoginBody>) -> Response {
+    let name = body.name.trim().to_owned();
+    if name.is_empty()
+        || body.password.is_empty()
+        || body.password.chars().count() > crate::password::MAX_PASSWORD_CHARS
+    {
+        return login_rejected();
+    }
+    let password_hash = {
+        let config = state.config.load();
+        config
+            .accounts
+            .iter()
+            .find(|account| account.name == name)
+            .map(|account| account.password_hash.clone())
+            .unwrap_or_else(dummy_password_hash)
+    };
+    let password = body.password;
+    let verified =
+        tokio::task::spawn_blocking(move || crate::password::verify(&password_hash, &password))
+            .await
+            .unwrap_or(false);
+    if !verified {
+        return login_rejected();
+    }
+    // Read the role after verification so an account changed between the
+    // lookup and the hash check cannot receive a stale role.
+    let Some(account) = state
+        .config
+        .load()
+        .accounts
+        .iter()
+        .find(|account| account.name == name)
+        .cloned()
+    else {
+        return login_rejected();
+    };
+    let session = match state.config.issue_session(&account.name) {
+        Ok(session) => session,
+        Err(error) => {
+            tracing::error!(%error, "could not issue an account session");
+            return err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                upstream::chat_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not create a login session",
+                ),
+            );
+        }
+    };
+    Json(json!({
+        "token": session.token,
+        "name": account.name,
+        "role": account.role.as_str(),
+        "permissions": account
+            .role
+            .permissions()
+            .into_iter()
+            .map(Permission::as_str)
+            .collect::<Vec<_>>(),
+        "expires_at": session.expires_unix_ms,
+    }))
+    .into_response()
+}
+
+/// POST /auth/logout — revoke the current browser session. Static-token
+/// callers have nothing to revoke and get the same success response.
+async fn logout(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    session: Option<Extension<SessionCredential>>,
+) -> Json<Value> {
+    if let Some(Extension(session)) = session {
+        state.config.revoke_session(&session.0);
+    }
+    Json(json!({"ok": true, "name": principal.name}))
+}
+
 /// GET `/config` — secret-free routing metadata for the console.
 async fn config(
     State(state): State<Arc<AppState>>,
@@ -480,6 +600,7 @@ async fn config(
     // of the user view.
     if !principal.sees_upstream_cost() {
         snapshot.tokens.clear();
+        snapshot.accounts.clear();
     }
     config_response(StatusCode::OK, snapshot)
 }
@@ -1005,6 +1126,227 @@ async fn update_pricing(
             })
             .await
     };
+    group_update_response(result, StatusCode::OK)
+}
+
+/// Body for creating a password account.
+#[derive(Debug, serde::Deserialize)]
+struct CreateAccountBody {
+    name: String,
+    password: String,
+    #[serde(default)]
+    role: crate::auth::Role,
+}
+
+/// Body for updating a password account: reset its password, change its
+/// role, or both.
+#[derive(Debug, serde::Deserialize)]
+struct UpdateAccountBody {
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    role: Option<crate::auth::Role>,
+}
+
+fn decode_account_body<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, &'static str> {
+    serde_json::from_slice(bytes)
+        .map_err(|_| "expected JSON with an account `name`, `password`, and optional `role`")
+}
+
+async fn password_hash_for(password: String) -> Result<String, (StatusCode, String)> {
+    crate::password::validate(&password).map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    tokio::task::spawn_blocking(move || crate::password::hash(&password))
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "password hashing task failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not hash the password; no changes applied".to_owned(),
+            )
+        })?
+        .map_err(|error| {
+            tracing::error!(%error, "could not hash a password");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not hash the password; no changes applied".to_owned(),
+            )
+        })
+}
+
+/// GET /config/accounts — the secret-free password-account list.
+async fn list_accounts(State(state): State<Arc<AppState>>) -> Response {
+    let snapshot = state.config.snapshot();
+    Json(json!({
+        "revision": snapshot.revision,
+        "accounts": snapshot.accounts,
+    }))
+    .into_response()
+}
+
+/// POST /config/accounts — create a password account.
+async fn create_account(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let expected = match expected_config_revision(&headers) {
+        Ok(value) => value,
+        Err(message) => return group_error(StatusCode::BAD_REQUEST, message),
+    };
+    let request = match idempotency_request(&state.config, &headers, "account.create", &bytes) {
+        Ok(value) => value,
+        Err(message) => return group_error(StatusCode::BAD_REQUEST, message),
+    };
+    let body: CreateAccountBody = match decode_account_body(&bytes) {
+        Ok(value) => value,
+        Err(message) => return group_error(StatusCode::BAD_REQUEST, message),
+    };
+    let name = body.name.trim().to_owned();
+    if name.is_empty() {
+        return group_error(
+            StatusCode::BAD_REQUEST,
+            "an account needs a non-empty `name`",
+        );
+    }
+    let password_hash = match password_hash_for(body.password).await {
+        Ok(hash) => hash,
+        Err((status, message)) => return group_error(status, &message),
+    };
+    let account = crate::auth::AccountConfig {
+        name,
+        password_hash,
+        role: body.role,
+    };
+    let change = move |config: &mut Config| {
+        if config
+            .accounts
+            .iter()
+            .any(|existing| existing.name == account.name)
+        {
+            return Err((StatusCode::CONFLICT, "account already exists".to_owned()));
+        }
+        config.accounts.push(account);
+        config
+            .validate_accounts_complete()
+            .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))
+    };
+    let result = if let Some(request) = request {
+        state
+            .config
+            .update_idempotent(expected, request, change)
+            .await
+            .map(|(snapshot, _)| snapshot)
+    } else {
+        state.config.update_if_revision(expected, change).await
+    };
+    group_update_response(result, StatusCode::CREATED)
+}
+
+/// PUT /config/accounts/{name} — reset an account password or change its role.
+async fn update_account(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let expected = match expected_config_revision(&headers) {
+        Ok(value) => value,
+        Err(message) => return group_error(StatusCode::BAD_REQUEST, message),
+    };
+    let scope = format!("account.update:{name}");
+    let request = match idempotency_request(&state.config, &headers, &scope, &bytes) {
+        Ok(value) => value,
+        Err(message) => return group_error(StatusCode::BAD_REQUEST, message),
+    };
+    let body: UpdateAccountBody = match decode_account_body(&bytes) {
+        Ok(value) => value,
+        Err(message) => return group_error(StatusCode::BAD_REQUEST, message),
+    };
+    if body.password.is_none() && body.role.is_none() {
+        return group_error(
+            StatusCode::BAD_REQUEST,
+            "nothing to update: give a `password`, a `role`, or both",
+        );
+    }
+    let password_hash = match body.password {
+        Some(password) => match password_hash_for(password).await {
+            Ok(hash) => Some(hash),
+            Err((status, message)) => return group_error(status, &message),
+        },
+        None => None,
+    };
+    let password_changed = password_hash.is_some();
+    let target = name.clone();
+    let change = move |config: &mut Config| {
+        let Some(account) = config
+            .accounts
+            .iter_mut()
+            .find(|account| account.name == target)
+        else {
+            return Err((StatusCode::NOT_FOUND, "account not found".to_owned()));
+        };
+        if let Some(hash) = password_hash {
+            account.password_hash = hash;
+        }
+        if let Some(role) = body.role {
+            account.role = role;
+        }
+        config
+            .validate_accounts_complete()
+            .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))
+    };
+    let result = if let Some(request) = request {
+        state
+            .config
+            .update_idempotent(expected, request, change)
+            .await
+            .map(|(snapshot, _)| snapshot)
+    } else {
+        state.config.update_if_revision(expected, change).await
+    };
+    if result.is_ok() && password_changed {
+        state.config.revoke_account_sessions(&name);
+    }
+    group_update_response(result, StatusCode::OK)
+}
+
+/// DELETE /config/accounts/{name} — remove an account and its sessions.
+async fn delete_account(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let expected = match expected_config_revision(&headers) {
+        Ok(value) => value,
+        Err(message) => return group_error(StatusCode::BAD_REQUEST, message),
+    };
+    let scope = format!("account.delete:{name}");
+    let request = match idempotency_request(&state.config, &headers, &scope, &[]) {
+        Ok(value) => value,
+        Err(message) => return group_error(StatusCode::BAD_REQUEST, message),
+    };
+    let target = name.clone();
+    let change = move |config: &mut Config| {
+        let index = config
+            .accounts
+            .iter()
+            .position(|account| account.name == target)
+            .ok_or((StatusCode::NOT_FOUND, "account not found".to_owned()))?;
+        config.accounts.remove(index);
+        Ok(())
+    };
+    let result = if let Some(request) = request {
+        state
+            .config
+            .update_idempotent(expected, request, change)
+            .await
+            .map(|(snapshot, _)| snapshot)
+    } else {
+        state.config.update_if_revision(expected, change).await
+    };
+    if result.is_ok() {
+        state.config.revoke_account_sessions(&name);
+    }
     group_update_response(result, StatusCode::OK)
 }
 

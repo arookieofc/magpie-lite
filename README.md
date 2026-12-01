@@ -126,6 +126,27 @@ contains that caller's own requests. Secrets move into `secrets.enc` like
 provider keys; the console's Groups page can also issue, rotate, and revoke
 tokens (`/config/tokens`).
 
+### Password accounts
+
+The console also supports ordinary account/password logins. Sign in once with
+the gateway or admin token, open **Groups → Password accounts**, and create an
+account with a role. The account can then use the **Account** tab on the login
+screen, or exchange its password for a session token:
+
+```http
+POST /auth/login
+{"name": "alice", "password": "a long account password"}
+```
+
+The response carries an opaque bearer session token plus the account's role
+and permissions. Sessions last 12 hours and live in memory, so restarting the
+gateway signs everyone out; accounts and Argon2id password hashes survive in
+`config.toml` plus the encrypted `secrets.enc`. Admins manage accounts at
+`/config/accounts`; neither passwords nor hashes appear in `/config`, `/stats`,
+or any account-management response. Static gateway/admin tokens and named
+`[[tokens]]` keep working unchanged, which leaves a bootstrap path if every
+account password is lost.
+
 ## Streaming timeouts
 
 The root of `config.toml` accepts three gateway-wide streaming safety limits:

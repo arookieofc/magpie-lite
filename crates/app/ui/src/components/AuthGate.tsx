@@ -90,18 +90,22 @@ export function AccessDenied({
 }
 
 export default function AuthGate({
-  onSubmit,
+  onPasswordSubmit,
+  onTokenSubmit,
   authError,
   theme,
   setTheme,
 }: {
-  onSubmit: (token: string) => void;
+  onPasswordSubmit: (name: string, password: string) => Promise<void>;
+  onTokenSubmit: (token: string) => void;
   authError: boolean;
   theme: ThemeChoice;
   setTheme: (theme: ThemeChoice) => void;
 }) {
   const t = useT();
   const [show, setShow] = useState(false);
+  const [mode, setMode] = useState<"account" | "token">("account");
+  const [submitting, setSubmitting] = useState(false);
 
   return (
     <main className="auth-screen">
@@ -109,10 +113,23 @@ export default function AuthGate({
       <AuthControls theme={theme} setTheme={setTheme} />
       <form
         className="auth-card"
-        onSubmit={(event) => {
+        onSubmit={async (event) => {
           event.preventDefault();
-          const value = String(new FormData(event.currentTarget).get("token") ?? "").trim();
-          if (value) onSubmit(value);
+          const data = new FormData(event.currentTarget);
+          if (mode === "account") {
+            const name = String(data.get("name") ?? "").trim();
+            const password = String(data.get("password") ?? "");
+            if (!name || !password) return;
+            setSubmitting(true);
+            try {
+              await onPasswordSubmit(name, password);
+            } finally {
+              setSubmitting(false);
+            }
+            return;
+          }
+          const value = String(data.get("token") ?? "").trim();
+          if (value) onTokenSubmit(value);
         }}
       >
         <div className="auth-brand">
@@ -131,39 +148,100 @@ export default function AuthGate({
         </div>
         <p className="auth-copy">{t("auth.copy")}</p>
 
+        <div className="auth-switch" role="tablist" aria-label={t("auth.method")}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === "account"}
+            className={mode === "account" ? "active" : ""}
+            onClick={() => setMode("account")}
+          >
+            {t("auth.accountTab")}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === "token"}
+            className={mode === "token" ? "active" : ""}
+            onClick={() => setMode("token")}
+          >
+            {t("auth.tokenTab")}
+          </button>
+        </div>
+
         {authError ? (
           <Notice tone="bad" icon={<ShieldAlert size={16} />} live>
             {t("auth.invalid")}
           </Notice>
         ) : null}
 
-        <div className="auth-field">
-          <label htmlFor="gateway-token">{t("auth.tokenLabel")}</label>
-          <div className="auth-input-wrap">
-            <input
-              id="gateway-token"
-              name="token"
-              className="input mono"
-              type={show ? "text" : "password"}
-              autoComplete="current-password"
-              autoFocus
-              required
-              placeholder={t("auth.tokenPh")}
-            />
-            <button
-              type="button"
-              className="auth-eye"
-              aria-label={show ? t("prov.hide") : t("prov.show")}
-              onClick={() => setShow((v) => !v)}
-            >
-              {show ? <EyeOff size={15} /> : <Eye size={15} />}
-            </button>
+        {mode === "account" ? (
+          <>
+            <div className="auth-field">
+              <label htmlFor="account-name">{t("auth.nameLabel")}</label>
+              <input
+                id="account-name"
+                name="name"
+                className="input mono"
+                type="text"
+                autoComplete="username"
+                autoFocus
+                required
+                placeholder={t("auth.namePh")}
+              />
+            </div>
+            <div className="auth-field">
+              <label htmlFor="account-password">{t("auth.passwordLabel")}</label>
+              <div className="auth-input-wrap">
+                <input
+                  id="account-password"
+                  name="password"
+                  className="input mono"
+                  type={show ? "text" : "password"}
+                  autoComplete="current-password"
+                  required
+                  placeholder={t("auth.passwordPh")}
+                />
+                <button
+                  type="button"
+                  className="auth-eye"
+                  aria-label={show ? t("prov.hide") : t("prov.show")}
+                  onClick={() => setShow((v) => !v)}
+                >
+                  {show ? <EyeOff size={15} /> : <Eye size={15} />}
+                </button>
+              </div>
+            </div>
+          </>
+        ) : (
+          <div className="auth-field">
+            <label htmlFor="gateway-token">{t("auth.tokenLabel")}</label>
+            <div className="auth-input-wrap">
+              <input
+                id="gateway-token"
+                name="token"
+                className="input mono"
+                type={show ? "text" : "password"}
+                autoComplete="current-password"
+                autoFocus
+                required
+                placeholder={t("auth.tokenPh")}
+              />
+              <button
+                type="button"
+                className="auth-eye"
+                aria-label={show ? t("prov.hide") : t("prov.show")}
+                onClick={() => setShow((v) => !v)}
+              >
+                {show ? <EyeOff size={15} /> : <Eye size={15} />}
+              </button>
+            </div>
           </div>
-        </div>
+        )}
 
-        <button type="submit" className="btn primary auth-submit">
+        <button type="submit" className="btn primary auth-submit" disabled={submitting}>
           <LockKeyhole size={15} aria-hidden="true" />
-          {t("auth.open")}
+          {submitting ? t("auth.signingIn") : t("auth.open")}
         </button>
 
         <p className="auth-foot">

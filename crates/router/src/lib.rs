@@ -51,7 +51,7 @@ pub mod kimi_schema;
 pub mod oneof_schema;
 
 pub use affinity::AffinityStore;
-pub use auth::{Permission, Role, TokenConfig};
+pub use auth::{AccountConfig, Permission, Role, TokenConfig};
 pub use config::{
     Affinity, Config, GroupConfig, KeyRotator, Protocol, ProviderCapabilities, ProviderConfig,
     RoutingPolicy, config_path,

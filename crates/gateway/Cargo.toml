@@ -9,6 +9,7 @@ magpie-core = { path = "../core" }
 magpie-router = { path = "../router" }
 magpie-store = { path = "../store" }
 anyhow.workspace = true
+argon2.workspace = true
 async-stream.workspace = true
 axum.workspace = true
 base64.workspace = true
@@ -28,6 +29,7 @@ toml.workspace = true
 tracing.workspace = true
 dirs.workspace = true
 fs2.workspace = true
+getrandom.workspace = true
 tempfile = "3"
 
 [dev-dependencies]

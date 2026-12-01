@@ -24,6 +24,7 @@ import Select from "./Select";
 import { Input, Textarea } from "./Input";
 import PricingSettings from "./PricingSettings";
 import TokenSettings from "./TokenSettings";
+import AccountSettings from "./AccountSettings";
 import { useT, type TFunc } from "../i18n";
 
 type GroupTab = "routes" | "rules" | "timing";
@@ -774,6 +775,7 @@ export default function Groups({ config, stats, busy, setBusy, onChanged }: Prop
 
       <PricingSettings config={config} busy={busy} setBusy={setBusy} onChanged={onChanged} />
       <TokenSettings config={config} busy={busy} setBusy={setBusy} onChanged={onChanged} />
+      <AccountSettings config={config} busy={busy} setBusy={setBusy} onChanged={onChanged} />
 
       {!editing && message ? (
         <Notice tone="accent" icon={<Info size={16} />} live>

@@ -37,6 +37,9 @@ pub struct SecretsFile {
     /// Named token -> its secret, parallel to `[[tokens]]` in the TOML.
     #[serde(default)]
     pub named_tokens: BTreeMap<String, String>,
+    /// Account name -> its Argon2id password hash, parallel to `[[accounts]]`.
+    #[serde(default)]
+    pub password_hashes: BTreeMap<String, String>,
     /// Provider id -> API keys in slot order.
     #[serde(default)]
     pub api_keys: BTreeMap<String, Vec<String>>,
@@ -269,6 +272,7 @@ mod tests {
             token: "test-token".into(),
             admin_token: String::new(),
             named_tokens: BTreeMap::new(),
+            password_hashes: BTreeMap::new(),
             api_keys: BTreeMap::from([
                 (
                     "acme".into(),

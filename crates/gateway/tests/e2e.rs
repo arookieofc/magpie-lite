@@ -353,6 +353,209 @@ async fn named_tokens_carry_roles_and_split_usage() {
     assert!(!text.contains("tablet-secret"), "{text}");
 }
 
+/// Password accounts can be created by an admin, log in with a session,
+/// and keep both the password and its hash out of config responses and TOML.
+#[tokio::test]
+async fn password_accounts_login_and_keep_hashes_private() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.toml");
+    let admin_token = "magpie-lite".to_owned();
+    let config = Config {
+        port: 0,
+        token: admin_token.clone(),
+        ..Config::default()
+    };
+    config.save_merged(&path, 1).unwrap();
+    let loaded = Config::load_merged(&path).unwrap();
+    let state = Arc::new(AppState {
+        config: ConfigStore::new(loaded, Some(path.clone())),
+        http: magpie_gateway::upstream::http_client().unwrap(),
+        requests: request_log(&config),
+        key_rotation: Default::default(),
+        affinity: Default::default(),
+        lanes: Default::default(),
+        rpms: Default::default(),
+    });
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let gw = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    let password = "correct horse battery staple";
+
+    let created = client
+        .post(format!("{gw}/config/accounts"))
+        .bearer_auth(&admin_token)
+        .json(&json!({"name": "alice", "password": password, "role": "user"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        created.status(),
+        StatusCode::CREATED,
+        "{}",
+        created.text().await.unwrap()
+    );
+
+    let wrong = client
+        .post(format!("{gw}/auth/login"))
+        .json(&json!({"name": "alice", "password": "this is not the password"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+
+    let login: Value = client
+        .post(format!("{gw}/auth/login"))
+        .json(&json!({"name": "alice", "password": password}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session = login["token"].as_str().unwrap().to_owned();
+    assert!(session.starts_with("mps_"), "{login}");
+    assert_ne!(session, password);
+
+    let me: Value = client
+        .get(format!("{gw}/auth/me"))
+        .bearer_auth(&session)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me["name"], "alice", "{me}");
+    assert_eq!(me["role"], "user", "{me}");
+
+    let denied = client
+        .post(format!("{gw}/config/tokens"))
+        .bearer_auth(&session)
+        .json(&json!({"name": "tablet", "token": "{{SECRET_e2t3w9ps}}"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    let user_config: Value = client
+        .get(format!("{gw}/config"))
+        .bearer_auth(&session)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        user_config.get("accounts").is_none(),
+        "user config leaked accounts: {user_config}"
+    );
+    assert!(user_config.get("tokens").is_none(), "{user_config}");
+
+    let admin_config: Value = client
+        .get(format!("{gw}/config"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(admin_config["accounts"][0]["name"], "alice");
+    assert_eq!(admin_config["accounts"][0]["role"], "user");
+    let admin_text = admin_config.to_string();
+    assert!(!admin_text.contains(password), "{admin_text}");
+    assert!(!admin_text.contains("argon2"), "{admin_text}");
+    let toml = std::fs::read_to_string(&path).unwrap();
+    assert!(!toml.contains(password), "{toml}");
+    assert!(!toml.contains("argon2"), "{toml}");
+
+    let promoted = client
+        .put(format!("{gw}/config/accounts/alice"))
+        .bearer_auth(&admin_token)
+        .json(&json!({"role": "admin"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        promoted.status(),
+        StatusCode::OK,
+        "{}",
+        promoted.text().await.unwrap()
+    );
+    let promoted_me = client
+        .get(format!("{gw}/auth/me"))
+        .bearer_auth(&session)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        promoted_me.status(),
+        StatusCode::OK,
+        "role changes should apply to live sessions"
+    );
+    let promoted_me: Value = promoted_me.json().await.unwrap();
+    assert_eq!(promoted_me["role"], "admin", "{promoted_me}");
+
+    let reset = client
+        .put(format!("{gw}/config/accounts/alice"))
+        .bearer_auth(&admin_token)
+        .json(&json!({"password": "a newer account password"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        reset.status(),
+        StatusCode::OK,
+        "{}",
+        reset.text().await.unwrap()
+    );
+    let stale = client
+        .get(format!("{gw}/auth/me"))
+        .bearer_auth(&session)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::UNAUTHORIZED);
+
+    let old_password = client
+        .post(format!("{gw}/auth/login"))
+        .json(&json!({"name": "alice", "password": password}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old_password.status(), StatusCode::UNAUTHORIZED);
+    let relogin: Value = client
+        .post(format!("{gw}/auth/login"))
+        .json(&json!({"name": "alice", "password": "a newer account password"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let new_session = relogin["token"].as_str().unwrap().to_owned();
+    let logged_out = client
+        .post(format!("{gw}/auth/logout"))
+        .bearer_auth(&new_session)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logged_out.status(), StatusCode::OK);
+    let stale = client
+        .get(format!("{gw}/auth/me"))
+        .bearer_auth(&new_session)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::UNAUTHORIZED);
+}
+
 /// The retired-model store is process-global; the two tests that re-point
 /// it must not run concurrently (same pattern as retired.rs unit tests).
 static RETIRED_STORE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -663,6 +866,7 @@ async fn spawn_gateway_with_scope(
         token: "magpie-lite".into(),
         admin_token,
         tokens: Vec::new(),
+        accounts: Vec::new(),
         key_cooldown_ms: 60_000,
         stream_first_content_timeout_ms: Config::default().stream_first_content_timeout_ms,
         stream_idle_timeout_ms: Config::default().stream_idle_timeout_ms,
@@ -1843,6 +2047,7 @@ async fn spawn_zen_pair(replies: Vec<(u16, Value)>) -> (String, Arc<Mutex<usize>
         token: "magpie-lite".into(),
         admin_token: String::new(),
         tokens: Vec::new(),
+        accounts: Vec::new(),
         key_cooldown_ms: 60_000,
         stream_first_content_timeout_ms: Config::default().stream_first_content_timeout_ms,
         stream_idle_timeout_ms: Config::default().stream_idle_timeout_ms,
@@ -2350,6 +2555,7 @@ async fn spawn_gateway_with_key_pool(primary: String, backup: Option<String>) ->
         token: "magpie-lite".into(),
         admin_token: String::new(),
         tokens: Vec::new(),
+        accounts: Vec::new(),
         key_cooldown_ms: 60_000,
         stream_first_content_timeout_ms: Config::default().stream_first_content_timeout_ms,
         stream_idle_timeout_ms: Config::default().stream_idle_timeout_ms,
@@ -2400,6 +2606,7 @@ async fn spawn_gateway_with_fallback_named(
         token: "magpie-lite".into(),
         admin_token: String::new(),
         tokens: Vec::new(),
+        accounts: Vec::new(),
         key_cooldown_ms: 60_000,
         stream_first_content_timeout_ms: Config::default().stream_first_content_timeout_ms,
         stream_idle_timeout_ms: Config::default().stream_idle_timeout_ms,
@@ -2517,6 +2724,7 @@ async fn spawn_gateway_with_same_provider_group(upstream: String) -> String {
         token: "magpie-lite".into(),
         admin_token: String::new(),
         tokens: Vec::new(),
+        accounts: Vec::new(),
         key_cooldown_ms: 60_000,
         stream_first_content_timeout_ms: Config::default().stream_first_content_timeout_ms,
         stream_idle_timeout_ms: Config::default().stream_idle_timeout_ms,
@@ -2630,6 +2838,7 @@ async fn spawn_gateway_with_group_routes(
         token: "magpie-lite".into(),
         admin_token: String::new(),
         tokens: Vec::new(),
+        accounts: Vec::new(),
         key_cooldown_ms: 60_000,
         stream_first_content_timeout_ms: Config::default().stream_first_content_timeout_ms,
         stream_idle_timeout_ms: Config::default().stream_idle_timeout_ms,
@@ -3952,6 +4161,7 @@ async fn spawn_gateway_with_models(
         token: "magpie-lite".into(),
         admin_token: String::new(),
         tokens: Vec::new(),
+        accounts: Vec::new(),
         key_cooldown_ms: 60_000,
         stream_first_content_timeout_ms: Config::default().stream_first_content_timeout_ms,
         stream_idle_timeout_ms: Config::default().stream_idle_timeout_ms,

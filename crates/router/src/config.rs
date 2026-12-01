@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{Role, TokenConfig};
+use crate::auth::{AccountConfig, Role, TokenConfig};
 use crate::secrets::SecretsFile;
 
 impl std::str::FromStr for Protocol {
@@ -1569,6 +1569,9 @@ pub struct ConfigSnapshot {
     /// Named tokens without their secrets, so the console can manage them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tokens: Vec<TokenSnapshot>,
+    /// Password accounts without their password hashes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<AccountSnapshot>,
 }
 
 /// One named token as the console sees it: identity and role, no secret.
@@ -1577,6 +1580,15 @@ pub struct TokenSnapshot {
     /// Stable, secret-free identity used by usage records.
     pub name: String,
     /// What the holder may do.
+    pub role: Role,
+}
+
+/// One password account as the console sees it: identity and role, no hash.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountSnapshot {
+    /// Stable, secret-free identity used by sessions and usage records.
+    pub name: String,
+    /// What the signed-in account may do.
     pub role: Role,
 }
 
@@ -1724,6 +1736,10 @@ pub struct Config {
     /// usage records; the secret itself never reaches a snapshot.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tokens: Vec<TokenConfig>,
+    /// Password accounts. The Argon2id hash moves into the encrypted
+    /// secrets blob and never reaches a snapshot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<AccountConfig>,
     /// Provider id used when a model names none.
     #[serde(default)]
     pub default_provider: String,
@@ -1947,6 +1963,7 @@ impl Default for Config {
             token: default_token(),
             admin_token: String::new(),
             tokens: Vec::new(),
+            accounts: Vec::new(),
             default_provider: String::new(),
             key_cooldown_ms: default_key_cooldown_ms(),
             stream_first_content_timeout_ms: default_stream_first_content_timeout_ms(),
@@ -2022,6 +2039,7 @@ impl Config {
         let cfg: Config = toml::from_str(&text)?;
         cfg.pricing.validate()?;
         cfg.validate_tokens()?;
+        cfg.validate_accounts()?;
         Ok(cfg)
     }
 
@@ -2040,6 +2058,11 @@ impl Config {
                 anyhow::bail!("admin_token cannot contain whitespace or control characters");
             }
         }
+        let account_names: std::collections::HashSet<&str> = self
+            .accounts
+            .iter()
+            .map(|account| account.name.as_str())
+            .collect();
         let mut names = std::collections::HashSet::new();
         let mut secrets = std::collections::HashSet::new();
         for token in &self.tokens {
@@ -2062,6 +2085,12 @@ impl Config {
             }
             if !names.insert(token.name.as_str()) {
                 anyhow::bail!("duplicate token name `{}`", token.name);
+            }
+            if account_names.contains(token.name.as_str()) {
+                anyhow::bail!(
+                    "token name `{}` is already used by a password account",
+                    token.name
+                );
             }
             if token.token.is_empty() {
                 // Secrets move to the encrypted sibling file, so a stripped
@@ -2088,6 +2117,69 @@ impl Config {
             }
             if !secrets.insert(token.token.as_str()) {
                 anyhow::bail!("two tokens share the same secret");
+            }
+        }
+        Ok(())
+    }
+
+    /// Password account names and hashes must be well-formed, unique, and
+    /// distinct from named tokens. Empty hashes are allowed in the plaintext
+    /// TOML because the real value lives in the encrypted sibling blob.
+    pub fn validate_accounts(&self) -> anyhow::Result<()> {
+        let token_names: std::collections::HashSet<&str> = self
+            .tokens
+            .iter()
+            .map(|token| token.name.as_str())
+            .collect();
+        let mut names = std::collections::HashSet::new();
+        for account in &self.accounts {
+            let reserved = matches!(
+                account.name.as_str(),
+                "admin" | "gateway" | "unknown" | "magpie"
+            );
+            if account.name.is_empty()
+                || reserved
+                || account.name.len() > 40
+                || account
+                    .name
+                    .chars()
+                    .any(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            {
+                anyhow::bail!(
+                    "account names must be 1-40 ASCII letters, digits, '-', or '_'; \
+                     `admin`, `gateway`, `unknown`, and `magpie` are reserved"
+                );
+            }
+            if !names.insert(account.name.as_str()) {
+                anyhow::bail!("duplicate account name `{}`", account.name);
+            }
+            if token_names.contains(account.name.as_str()) {
+                anyhow::bail!(
+                    "account name `{}` is already used by a named token",
+                    account.name
+                );
+            }
+            if !account.password_hash.is_empty()
+                && account
+                    .password_hash
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control())
+            {
+                anyhow::bail!("account `{}` has a malformed password hash", account.name);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether every password account has its hash after secrets overlay.
+    pub fn validate_accounts_complete(&self) -> anyhow::Result<()> {
+        self.validate_accounts()?;
+        for account in &self.accounts {
+            if account.password_hash.is_empty() {
+                anyhow::bail!(
+                    "account `{}` has no password hash; reset its password in the console",
+                    account.name
+                );
             }
         }
         Ok(())
@@ -2188,6 +2280,15 @@ impl Config {
                 .insert(token.name.clone(), token.token.clone());
             token.token.clear();
         }
+        for account in &mut metadata.accounts {
+            if account.password_hash.is_empty() {
+                continue;
+            }
+            secrets
+                .password_hashes
+                .insert(account.name.clone(), account.password_hash.clone());
+            account.password_hash.clear();
+        }
         for (stripped, full) in metadata.provider.iter_mut().zip(self.provider.iter()) {
             let keys: Vec<String> = if full.api_keys.is_empty() {
                 vec![full.api_key.clone()]
@@ -2222,6 +2323,11 @@ impl Config {
                 token.token = secret.clone();
             }
         }
+        for account in &mut self.accounts {
+            if let Some(hash) = secrets.password_hashes.get(&account.name) {
+                account.password_hash = hash.clone();
+            }
+        }
         for provider in &mut self.provider {
             if let Some(keys) = secrets.api_keys.get(&provider.id) {
                 provider.api_keys = keys.clone();
@@ -2240,6 +2346,13 @@ impl Config {
             return true;
         }
         if self.tokens.iter().any(|token| !token.token.is_empty()) {
+            return true;
+        }
+        if self
+            .accounts
+            .iter()
+            .any(|account| !account.password_hash.is_empty())
+        {
             return true;
         }
         self.provider.iter().any(|provider| {
@@ -2296,10 +2409,12 @@ impl Config {
             // The admin token lives in the blob, so the TOML check cannot
             // see it; the merged pair is what runs.
             merged.validate_tokens_complete()?;
+            merged.validate_accounts_complete()?;
             return Ok(merged);
         }
         if !path.exists() || !config.has_secrets() {
             config.validate_tokens_complete()?;
+            config.validate_accounts_complete()?;
             return Ok(config);
         }
         let machine = crate::secrets::machine_id().map_err(|error| {
@@ -2339,6 +2454,7 @@ impl Config {
             && secrets.admin_token.is_empty()
             && secrets.api_keys.is_empty()
             && secrets.named_tokens.is_empty()
+            && secrets.password_hashes.is_empty()
         {
             stripped.save_with_revision(path, revision)?;
             return Ok(());
@@ -2441,6 +2557,14 @@ impl Config {
                 .map(|token| TokenSnapshot {
                     name: token.name.clone(),
                     role: token.role,
+                })
+                .collect(),
+            accounts: self
+                .accounts
+                .iter()
+                .map(|account| AccountSnapshot {
+                    name: account.name.clone(),
+                    role: account.role,
                 })
                 .collect(),
             providers: self
@@ -5069,6 +5193,87 @@ mod loop_guard_config_tests {
         stripped.tokens[0].token.clear();
         assert!(stripped.validate_tokens().is_ok());
         assert!(stripped.validate_tokens_complete().is_err());
+    }
+
+    #[test]
+    fn accounts_split_hashes_and_stay_secret_free_in_snapshots() {
+        let mut config = Config::default();
+        config.accounts = vec![AccountConfig {
+            name: "ops".into(),
+            password_hash: "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA".into(),
+            role: Role::Admin,
+        }];
+        config.validate_accounts_complete().unwrap();
+        assert!(config.has_secrets());
+
+        let (stripped, secrets) = config.split_secrets();
+        assert_eq!(
+            secrets.password_hashes.get("ops").unwrap(),
+            "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA"
+        );
+        assert!(stripped.accounts[0].password_hash.is_empty());
+        assert!(stripped.validate_accounts().is_ok());
+        assert!(stripped.validate_accounts_complete().is_err());
+
+        let mut merged = stripped;
+        merged.overlay_secrets(&secrets);
+        assert_eq!(
+            merged.accounts[0].password_hash,
+            "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA"
+        );
+
+        let snapshot = config.snapshot();
+        assert_eq!(snapshot.accounts.len(), 1);
+        assert_eq!(snapshot.accounts[0].name, "ops");
+        assert_eq!(snapshot.accounts[0].role, Role::Admin);
+        let json = serde_json::to_string(&snapshot).unwrap();
+        assert!(!json.contains("argon2id"));
+
+        // Account and token names share one namespace, and reserved names
+        // stay unavailable to both.
+        let mut token_conflict = config.clone();
+        token_conflict.tokens.push(TokenConfig {
+            name: "ops".into(),
+            token: "ops-secret".into(),
+            role: Role::User,
+        });
+        assert!(token_conflict.validate_tokens().is_err());
+        let mut account_conflict = config.clone();
+        account_conflict.tokens.push(TokenConfig {
+            name: "laptop".into(),
+            token: "laptop-secret".into(),
+            role: Role::User,
+        });
+        account_conflict.accounts[0].name = "laptop".into();
+        assert!(account_conflict.validate_accounts().is_err());
+        let mut reserved = config.clone();
+        reserved.accounts[0].name = "admin".into();
+        assert!(reserved.validate_accounts().is_err());
+    }
+
+    #[test]
+    fn account_hashes_round_trip_through_the_secrets_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut config = Config::default();
+        config.accounts = vec![AccountConfig {
+            name: "alice".into(),
+            password_hash: "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA".into(),
+            role: Role::User,
+        }];
+        config.save_merged(&path, 4).unwrap();
+
+        let stripped = Config::load(&path).unwrap();
+        assert!(stripped.accounts[0].password_hash.is_empty());
+        assert!(!stripped.has_secrets());
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("argon2id"));
+
+        let merged = Config::load_merged(&path).unwrap();
+        assert_eq!(merged.accounts[0].name, "alice");
+        assert_eq!(
+            merged.accounts[0].password_hash,
+            "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA"
+        );
     }
 
     #[test]

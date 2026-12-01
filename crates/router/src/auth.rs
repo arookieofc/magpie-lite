@@ -93,3 +93,20 @@ pub struct TokenConfig {
     #[serde(default)]
     pub role: Role,
 }
+
+/// A password account in `config.toml`.
+///
+/// The password itself is never stored: this record carries an Argon2id PHC
+/// hash, which lives in the encrypted secrets blob beside the config. The
+/// secret-free snapshot exposes only the name and role.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountConfig {
+    /// Stable identity used by sessions and usage records.
+    pub name: String,
+    /// Argon2id PHC string; empty in plaintext TOML once secrets are split.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password_hash: String,
+    /// What the signed-in account may do; defaults to `user`.
+    #[serde(default)]
+    pub role: Role,
+}

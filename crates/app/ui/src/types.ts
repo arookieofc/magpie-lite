@@ -245,10 +245,17 @@ export interface Config {
   vision?: string | null;
   pricing?: PricingConfig;
   tokens?: TokenEntry[];
+  accounts?: AccountEntry[];
 }
 
 // One named caller the admin can hand out: identity and role, no secret.
 export interface TokenEntry {
+  name: string;
+  role: "admin" | "user";
+}
+
+// A password login account: identity and role, never a password or hash.
+export interface AccountEntry {
   name: string;
   role: "admin" | "user";
 }

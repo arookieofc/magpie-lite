@@ -324,13 +324,26 @@ export default function App() {
     });
   }, []);
 
+  async function loginWithPassword(name: string, password: string) {
+    setAuthError(false);
+    try {
+      const reply = await api.post<{ token: string }>("/auth/login", { name, password });
+      if (!reply.token) throw new Error("The gateway did not return a session token.");
+      api.setLocalToken(reply.token);
+      setLocalToken(reply.token);
+    } catch {
+      setAuthError(true);
+    }
+  }
+
   if (!localToken) {
     return (
       <AuthGate
         authError={authError}
         theme={theme}
         setTheme={setTheme}
-        onSubmit={(token) => {
+        onPasswordSubmit={loginWithPassword}
+        onTokenSubmit={(token) => {
           setAuthError(false);
           api.setLocalToken(token);
           setLocalToken(token);
@@ -353,6 +366,7 @@ export default function App() {
           collapsed={collapsed}
           onToggleCollapse={() => setCollapsed((c) => !c)}
           onSignOut={() => {
+            void api.post("/auth/logout").catch(() => undefined);
             setAuthError(false);
             setLocalToken("");
           }}

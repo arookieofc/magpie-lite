@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
 use crate::config::{Config, ConfigSnapshot};
+use crate::session::{IssuedSession, SessionStore};
 
 pub use magpie_router::auth::{Permission, Role};
 
@@ -23,6 +24,14 @@ pub struct Principal {
     pub name: String,
     /// What the caller may do.
     pub role: Role,
+}
+
+/// A caller resolved from either a static token or an account session.
+#[derive(Debug, Clone)]
+pub struct Authenticated {
+    pub principal: Principal,
+    /// The session token, when the caller signed in with an account.
+    pub session: Option<String>,
 }
 
 impl Principal {
@@ -46,6 +55,7 @@ struct Inner {
     updates: Mutex<()>,
     path: Option<PathBuf>,
     next_key_generation: AtomicU64,
+    sessions: SessionStore,
 }
 
 pub type ConfigError = (StatusCode, String);
@@ -243,6 +253,7 @@ impl ConfigStore {
             updates: Mutex::new(()),
             path,
             next_key_generation,
+            sessions: SessionStore::default(),
         }))
     }
 
@@ -302,6 +313,52 @@ impl ConfigStore {
                 role: Role::Admin,
             }
         })
+    }
+
+    /// Resolve a static token first, then an account session. Account roles
+    /// are read from the current configuration on every request, so a role
+    /// change applies without waiting for the session to expire.
+    pub fn authenticate(&self, supplied: &str) -> Option<Authenticated> {
+        if let Some(principal) = self.principal_of(supplied) {
+            return Some(Authenticated {
+                principal,
+                session: None,
+            });
+        }
+        let name = self.0.sessions.lookup(supplied)?;
+        let principal = self.account_principal(&name)?;
+        Some(Authenticated {
+            principal,
+            session: Some(supplied.to_owned()),
+        })
+    }
+
+    /// The current identity of a configured password account.
+    pub fn account_principal(&self, name: &str) -> Option<Principal> {
+        let guard = self.0.current.read().unwrap_or_else(|p| p.into_inner());
+        guard
+            .accounts
+            .iter()
+            .find(|account| account.name == name)
+            .map(|account| Principal {
+                name: account.name.clone(),
+                role: account.role,
+            })
+    }
+
+    /// Issue a browser session for a successfully authenticated account.
+    pub fn issue_session(&self, name: &str) -> anyhow::Result<IssuedSession> {
+        self.0.sessions.issue(name)
+    }
+
+    /// Revoke one session token.
+    pub fn revoke_session(&self, token: &str) -> bool {
+        self.0.sessions.revoke(token)
+    }
+
+    /// Revoke every session belonging to one account.
+    pub fn revoke_account_sessions(&self, name: &str) {
+        self.0.sessions.revoke_account(name);
     }
 
     /// Requests own a snapshot and never hold locks during upstream I/O.

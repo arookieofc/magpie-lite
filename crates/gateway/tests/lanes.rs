@@ -135,6 +135,7 @@ async fn gateway_routed(
         token: "magpie-lite".into(),
         admin_token: String::new(),
         tokens: Vec::new(),
+        accounts: Vec::new(),
         key_cooldown_ms: 60_000,
         stream_first_content_timeout_ms: Config::default().stream_first_content_timeout_ms,
         stream_idle_timeout_ms: Config::default().stream_idle_timeout_ms,
