@@ -23,6 +23,7 @@ import { Badge, Card, Empty, Field, FormSection, Notice, PageHeader, Sheet, Swit
 import Select from "./Select";
 import { Input, Textarea } from "./Input";
 import PricingSettings from "./PricingSettings";
+import TokenSettings from "./TokenSettings";
 import { useT, type TFunc } from "../i18n";
 
 type GroupTab = "routes" | "rules" | "timing";
@@ -772,6 +773,7 @@ export default function Groups({ config, stats, busy, setBusy, onChanged }: Prop
       </Card>
 
       <PricingSettings config={config} busy={busy} setBusy={setBusy} onChanged={onChanged} />
+      <TokenSettings config={config} busy={busy} setBusy={setBusy} onChanged={onChanged} />
 
       {!editing && message ? (
         <Notice tone="accent" icon={<Info size={16} />} live>

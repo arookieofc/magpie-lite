@@ -254,6 +254,10 @@ pub struct RequestRecord {
     pub started_unix_ms: u64,
     /// The protocol the agent used.
     pub client_protocol: String,
+    /// The named token that sent the request, when the gateway knows it.
+    /// The admin console groups usage by it; a user sees only their own.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub principal: String,
     /// The model as the agent named it.
     pub requested_model: String,
     /// The provider id that served (or last tried) the request.
@@ -592,6 +596,10 @@ pub struct RecentUsageSummary {
     /// across its members. Cleared from user-scoped replies.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub by_route: BTreeMap<String, RecentUsageStats>,
+    /// Admin audit layer: totals by the named token that sent the request.
+    /// Cleared from user-scoped replies.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_principal: BTreeMap<String, RecentUsageStats>,
 }
 
 impl RecentUsageSummary {
@@ -605,6 +613,7 @@ impl RecentUsageSummary {
             stats.hide_upstream();
         }
         self.by_route.clear();
+        self.by_principal.clear();
     }
 }
 
@@ -680,6 +689,13 @@ pub struct StatsSnapshot {
 }
 
 impl StatsSnapshot {
+    /// Narrow the recent window to one caller's records.
+    pub fn retain_principal(&mut self, name: &str) {
+        self.recent_requests
+            .retain(|record| record.principal == name);
+        self.recent_usage = summarize_recent(&self.recent_requests);
+    }
+
     /// A user-scoped reply keeps the sell layer only: the upstream price
     /// and the margin come off the totals and every recent record.
     pub fn hide_upstream_costs(&mut self) {
@@ -1183,6 +1199,13 @@ fn summarize_recent(records: &[RequestRecord]) -> RecentUsageSummary {
             .entry(served_route(record).into_owned())
             .or_default()
             .absorb(record);
+        if !record.principal.is_empty() {
+            summary
+                .by_principal
+                .entry(record.principal.clone())
+                .or_default()
+                .absorb(record);
+        }
     }
     summary.totals.finish();
     for stats in summary.by_provider.values_mut() {
@@ -1192,6 +1215,9 @@ fn summarize_recent(records: &[RequestRecord]) -> RecentUsageSummary {
         stats.finish();
     }
     for stats in summary.by_route.values_mut() {
+        stats.finish();
+    }
+    for stats in summary.by_principal.values_mut() {
         stats.finish();
     }
     summary
@@ -1244,6 +1270,7 @@ impl RequestTracker {
     pub fn new(
         log: Arc<Mutex<RequestLog>>,
         client_protocol: &str,
+        principal: &str,
         request: &CompletionRequest,
         provider: &str,
         upstream_model: &str,
@@ -1256,6 +1283,7 @@ impl RequestTracker {
                 seq: 0,
                 started_unix_ms: unix_ms(),
                 client_protocol: client_protocol.to_owned(),
+                principal: principal.to_owned(),
                 requested_model: request.model.clone(),
                 provider: provider.to_owned(),
                 upstream_model: upstream_model.to_owned(),
@@ -1674,6 +1702,7 @@ mod tests {
             seq: 0,
             started_unix_ms: index,
             client_protocol: "chat".into(),
+            principal: "tester".into(),
             requested_model: format!("mock/model-{index}"),
             provider: "mock".into(),
             upstream_model: format!("model-{index}"),
@@ -1730,6 +1759,29 @@ mod tests {
             "the raw snapshot keeps the admin layer"
         );
         assert!(!log.snapshot().recent_usage.by_route.is_empty());
+    }
+
+    #[test]
+    fn a_user_scope_snapshot_keeps_only_its_own_records() {
+        let mut log = RequestLog::default();
+        let mut laptop = record(1, "ok");
+        laptop.principal = "laptop".into();
+        log.record(laptop);
+        let mut phone = record(2, "ok");
+        phone.principal = "phone".into();
+        log.record(phone);
+
+        let mut view = log.snapshot();
+        assert_eq!(view.recent_usage.by_principal.len(), 2);
+        assert_eq!(view.recent_usage.by_principal["laptop"].requests, 1);
+        assert_eq!(view.recent_usage.by_principal["phone"].requests, 1);
+
+        view.retain_principal("laptop");
+        view.hide_upstream_costs();
+        assert_eq!(view.recent_requests.len(), 1);
+        assert_eq!(view.recent_requests[0].principal, "laptop");
+        assert!(view.recent_usage.by_principal.is_empty());
+        assert_eq!(view.recent_usage.totals.requests, 1);
     }
 
     #[test]
@@ -1838,6 +1890,7 @@ mod tests {
                 "seq",
                 "started_unix_ms",
                 "client_protocol",
+                "principal",
                 "requested_model",
                 "provider",
                 "upstream_model",
@@ -1957,6 +2010,7 @@ mod tests {
         RequestTracker::new(
             log,
             "chat",
+            "tester",
             &CompletionRequest {
                 model: "mock/requested".into(),
                 stream: true,
@@ -2100,7 +2154,7 @@ mod tests {
             model: "mock/model".into(),
             ..CompletionRequest::default()
         };
-        let mut tracker = RequestTracker::new(log, "chat", &request, "mock", "model", 0);
+        let mut tracker = RequestTracker::new(log, "chat", "tester", &request, "mock", "model", 0);
         tracker.note_replan(2000);
         tracker.note_replan(4000);
         assert_eq!(tracker.record.replans, 2);
@@ -2110,7 +2164,7 @@ mod tests {
         assert_eq!(value["replan_waited_ms"], 6000);
         // A request whose first round served or stood keeps no trace.
         let log = Arc::new(Mutex::new(RequestLog::default()));
-        let fresh = RequestTracker::new(log, "chat", &request, "mock", "model", 0);
+        let fresh = RequestTracker::new(log, "chat", "tester", &request, "mock", "model", 0);
         let value = serde_json::to_value(&fresh.record).unwrap();
         assert!(value.get("replans").is_none());
         assert!(value.get("replan_waited_ms").is_none());
@@ -2399,7 +2453,15 @@ mod tests {
             }],
             ..CompletionRequest::default()
         };
-        let mut t1 = RequestTracker::new(log.clone(), "chat", &req1, "qwen", "Qwen3.8-27B", 0);
+        let mut t1 = RequestTracker::new(
+            log.clone(),
+            "chat",
+            "tester",
+            &req1,
+            "qwen",
+            "Qwen3.8-27B",
+            0,
+        );
         t1.set_prompt_fingerprint(PromptFingerprint::from_request(&req1));
         t1.finish(
             "ok",
@@ -2418,7 +2480,15 @@ mod tests {
             role: Role::User,
             parts: vec![Part::text("Turn two question")],
         });
-        let mut t2 = RequestTracker::new(log.clone(), "chat", &req1, "qwen", "Qwen3.8-27B", 0);
+        let mut t2 = RequestTracker::new(
+            log.clone(),
+            "chat",
+            "tester",
+            &req1,
+            "qwen",
+            "Qwen3.8-27B",
+            0,
+        );
         t2.set_prompt_fingerprint(PromptFingerprint::from_request(&req1));
         t2.finish(
             "ok",
@@ -2429,7 +2499,15 @@ mod tests {
             },
         );
 
-        let mut t3 = RequestTracker::new(log.clone(), "chat", &req1, "qwen", "Qwen3.8-27B", 0);
+        let mut t3 = RequestTracker::new(
+            log.clone(),
+            "chat",
+            "tester",
+            &req1,
+            "qwen",
+            "Qwen3.8-27B",
+            0,
+        );
         t3.set_prompt_fingerprint(PromptFingerprint::from_request(&req1));
         t3.finish(
             "ok",
@@ -2465,7 +2543,15 @@ mod tests {
             }],
             ..CompletionRequest::default()
         };
-        let mut t = RequestTracker::new(log.clone(), "chat", &req, "qwen", "Qwen3.8-27B", 0);
+        let mut t = RequestTracker::new(
+            log.clone(),
+            "chat",
+            "tester",
+            &req,
+            "qwen",
+            "Qwen3.8-27B",
+            0,
+        );
         t.set_prompt_fingerprint(PromptFingerprint::from_request(&req));
         t.first_bytes();
         std::thread::sleep(Duration::from_millis(120));

@@ -34,6 +34,9 @@ pub struct SecretsFile {
     /// Token that unlocks the admin-only upstream cost layer.
     #[serde(default)]
     pub admin_token: String,
+    /// Named token -> its secret, parallel to `[[tokens]]` in the TOML.
+    #[serde(default)]
+    pub named_tokens: BTreeMap<String, String>,
     /// Provider id -> API keys in slot order.
     #[serde(default)]
     pub api_keys: BTreeMap<String, Vec<String>>,
@@ -265,6 +268,7 @@ mod tests {
         SecretsFile {
             token: "test-token".into(),
             admin_token: String::new(),
+            named_tokens: BTreeMap::new(),
             api_keys: BTreeMap::from([
                 (
                     "acme".into(),

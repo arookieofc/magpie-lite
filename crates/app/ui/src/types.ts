@@ -42,6 +42,8 @@ export interface RequestRecord {
   seq?: number;
   started_unix_ms: number;
   client_protocol: string;
+  /** The named token that sent the request, when known. */
+  principal?: string;
   requested_model: string;
   provider: string;
   upstream_model: string;
@@ -101,6 +103,8 @@ export interface RecentUsageSummary {
   by_model: Record<string, RecentUsageStats>;
   /** Admin audit layer: the route that actually served, `provider/model`. */
   by_route?: Record<string, RecentUsageStats>;
+  /** Admin audit layer: usage per named token. */
+  by_principal?: Record<string, RecentUsageStats>;
 }
 
 export interface ProviderStats {
@@ -240,6 +244,13 @@ export interface Config {
   no_auto_groups: boolean;
   vision?: string | null;
   pricing?: PricingConfig;
+  tokens?: TokenEntry[];
+}
+
+// One named caller the admin can hand out: identity and role, no secret.
+export interface TokenEntry {
+  name: string;
+  role: "admin" | "user";
 }
 
 export interface ModelPrice {

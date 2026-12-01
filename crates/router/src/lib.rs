@@ -8,6 +8,7 @@
 //! `magpie-gateway`, which builds on top.
 
 pub mod affinity;
+pub mod auth;
 pub mod billing;
 pub mod classify;
 pub mod cline;
@@ -50,6 +51,7 @@ pub mod kimi_schema;
 pub mod oneof_schema;
 
 pub use affinity::AffinityStore;
+pub use auth::{Permission, Role, TokenConfig};
 pub use config::{
     Affinity, Config, GroupConfig, KeyRotator, Protocol, ProviderCapabilities, ProviderConfig,
     RoutingPolicy, config_path,

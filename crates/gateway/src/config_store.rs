@@ -14,78 +14,7 @@ use sha2::Sha256;
 
 use crate::config::{Config, ConfigSnapshot};
 
-/// What a token's holder may do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Role {
-    /// Full management: configuration, pricing, and the audit layer.
-    Admin,
-    /// Inference plus read-only views; no configuration changes.
-    User,
-}
-
-impl Role {
-    /// The wire spelling used by `/auth/me` and the console.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Admin => "admin",
-            Self::User => "user",
-        }
-    }
-
-    /// Whether this role carries `permission`.
-    pub fn allows(self, permission: Permission) -> bool {
-        match self {
-            Self::Admin => true,
-            Self::User => matches!(
-                permission,
-                Permission::Chat | Permission::ReadUsage | Permission::ReadConfig
-            ),
-        }
-    }
-
-    /// Every permission this role carries, for `/auth/me`.
-    pub fn permissions(self) -> Vec<Permission> {
-        [
-            Permission::Chat,
-            Permission::ReadUsage,
-            Permission::ReadConfig,
-            Permission::ManageConfig,
-            Permission::SeeUpstreamCost,
-        ]
-        .into_iter()
-        .filter(|permission| self.allows(*permission))
-        .collect()
-    }
-}
-
-/// One action a token may be allowed to take.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Permission {
-    /// Call the inference endpoints (`/v1/*`, `/v1beta/*`, Ollama compatibility).
-    Chat,
-    /// Read `/stats`, `/api/trace`, and `/auth/me`.
-    ReadUsage,
-    /// Read the secret-free `/config` snapshot and provider presets.
-    ReadConfig,
-    /// Write configuration: providers, groups, pricing, icons, vision.
-    ManageConfig,
-    /// See the admin layer: upstream list cost, margin, and route audit.
-    SeeUpstreamCost,
-}
-
-impl Permission {
-    /// The wire spelling used by `/auth/me` and the console.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Chat => "chat",
-            Self::ReadUsage => "read_usage",
-            Self::ReadConfig => "read_config",
-            Self::ManageConfig => "manage_config",
-            Self::SeeUpstreamCost => "see_upstream_cost",
-        }
-    }
-}
+pub use magpie_router::auth::{Permission, Role};
 
 /// The identity a request carries, derived from the token it presented.
 #[derive(Debug, Clone)]
@@ -331,9 +260,12 @@ impl ConfigStore {
 
     /// The caller `supplied` names, `None` when it is no configured token.
     /// With no admin token set, the gateway token keeps the admin role as
-    /// it always did.
+    /// it always did. Named tokens carry their configured name and role.
     pub fn principal_of(&self, supplied: &str) -> Option<Principal> {
         use subtle::ConstantTimeEq;
+        if supplied.is_empty() {
+            return None;
+        }
         let guard = self.0.current.read().unwrap_or_else(|p| p.into_inner());
         let admin_configured = !guard.admin_token.is_empty();
         let admin =
@@ -343,6 +275,17 @@ impl ConfigStore {
                 name: "admin".to_owned(),
                 role: Role::Admin,
             });
+        }
+        for token in &guard.tokens {
+            if token.token.is_empty() {
+                continue;
+            }
+            if bool::from(supplied.as_bytes().ct_eq(token.token.as_bytes())) {
+                return Some(Principal {
+                    name: token.name.clone(),
+                    role: token.role,
+                });
+            }
         }
         let gateway = bool::from(supplied.as_bytes().ct_eq(guard.token.as_bytes()));
         if !gateway {
@@ -718,6 +661,7 @@ impl ConfigStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TokenConfig;
     use crate::config::{GroupConfig, RoutingPolicy};
     use std::sync::atomic::AtomicBool;
 
@@ -747,6 +691,51 @@ mod tests {
         assert!(!user.allows(Permission::ManageConfig));
         assert!(!user.allows(Permission::SeeUpstreamCost));
         assert!(!user.sees_upstream_cost());
+    }
+
+    #[test]
+    fn named_tokens_map_to_principals() {
+        let mut config = Config::default();
+        config.token = "gateway-token".into();
+        config.admin_token = "admin-token".into();
+        config.tokens = vec![
+            TokenConfig {
+                name: "laptop".into(),
+                token: "laptop-secret".into(),
+                role: Role::User,
+            },
+            TokenConfig {
+                name: "ops".into(),
+                token: "ops-secret".into(),
+                role: Role::Admin,
+            },
+            TokenConfig {
+                name: "blank".into(),
+                token: String::new(),
+                role: Role::Admin,
+            },
+        ];
+        let store = ConfigStore::new(config, None);
+
+        let laptop = store
+            .principal_of("laptop-secret")
+            .expect("named user token");
+        assert_eq!(laptop.name, "laptop");
+        assert_eq!(laptop.role, Role::User);
+        assert!(!laptop.sees_upstream_cost());
+
+        let ops = store.principal_of("ops-secret").expect("named admin token");
+        assert_eq!(ops.name, "ops");
+        assert_eq!(ops.role, Role::Admin);
+        assert!(ops.sees_upstream_cost());
+
+        // An empty secret never matches, not even the empty bearer value.
+        assert!(store.principal_of("").is_none());
+        assert!(store.principal_of("blank").is_none());
+
+        // The built-in tokens keep their precedence and names.
+        assert_eq!(store.principal_of("admin-token").unwrap().name, "admin");
+        assert_eq!(store.principal_of("gateway-token").unwrap().name, "gateway");
     }
 
     #[tokio::test]

@@ -14,6 +14,7 @@ function Details({ r }: { r: RequestRecord }) {
   const tries = r.tries ?? [];
   const facts: [string, string][] = [];
   facts.push([t("req.dProtocol"), r.client_protocol || "—"]);
+  if (r.principal) facts.push([t("req.dPrincipal"), r.principal]);
   facts.push([t("req.dStream"), r.stream ? t("req.yes") : t("req.no")]);
   facts.push([t("req.dKeySlot"), r.key_slot === undefined ? "—" : t("req.dKeySlotV", { n: r.key_slot })]);
   if (r.classified?.intent) facts.push([t("req.dIntent"), r.classified.intent]);

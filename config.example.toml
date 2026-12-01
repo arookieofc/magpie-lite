@@ -32,6 +32,24 @@ token = "change-me"
 # before. `GET /auth/me` reports the caller's role and permissions.
 admin_token = "change-me-admin"
 
+# Named tokens: one per device or person, each with a role. Every token may
+# call the inference APIs; the role decides whether the holder can change
+# configuration and see the upstream cost/audit layer. Names are 1-40 ASCII
+# letters, digits, '-', or '_'; `admin`, `gateway`, `unknown`, and `magpie`
+# are reserved. A secret written here moves into `secrets.enc` on first load,
+# like provider keys. The console (Groups page) can also issue and revoke
+# them. `GET /auth/me` reports a caller's name, role, and permissions.
+#
+# [[tokens]]
+# name = "laptop"
+# token = "REPLACE_ME"
+# role = "user"      # user (default) | admin
+#
+# [[tokens]]
+# name = "ops"
+# token = "REPLACE_ME_TOO"
+# role = "admin"
+
 # Provider used when a bare model id is owned by several providers.
 default_provider = "deepseek"
 

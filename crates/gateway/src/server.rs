@@ -123,6 +123,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/config/found-groups", put(update_found_groups))
         .route("/config/vision", put(update_vision))
         .route("/config/pricing", put(update_pricing))
+        .route("/config/tokens", get(list_tokens).post(create_token))
+        .route(
+            "/config/tokens/{name}",
+            put(update_token).delete(delete_token),
+        )
         .route("/health", get(health))
         .layer(middleware::from_fn_with_state(state.clone(), authenticate))
         .with_state(state)
@@ -445,6 +450,7 @@ async fn stats(
         .collect();
     snapshot.classifier_status = crate::classify::failures();
     if !principal.sees_upstream_cost() {
+        snapshot.retain_principal(&principal.name);
         snapshot.hide_upstream_costs();
     }
     Json(snapshot).into_response()
@@ -465,8 +471,17 @@ async fn auth_me(Extension(principal): Extension<Principal>) -> Json<Value> {
 }
 
 /// GET `/config` — secret-free routing metadata for the console.
-async fn config(State(state): State<Arc<AppState>>) -> Response {
-    config_response(StatusCode::OK, state.config.snapshot())
+async fn config(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    let mut snapshot = state.config.snapshot();
+    // Token names and roles are the admin's management surface, not part
+    // of the user view.
+    if !principal.sees_upstream_cost() {
+        snapshot.tokens.clear();
+    }
+    config_response(StatusCode::OK, snapshot)
 }
 
 /// Query string for `GET /api/trace`: the last seq the caller holds and
@@ -561,6 +576,7 @@ fn mask_trace(
     mut routes: Vec<crate::usage::RequestRecord>,
 ) -> Vec<crate::usage::RequestRecord> {
     if !principal.sees_upstream_cost() {
+        routes.retain(|route| route.principal == principal.name);
         for route in &mut routes {
             route.upstream_cost = None;
         }
@@ -988,6 +1004,199 @@ async fn update_pricing(
                 Ok::<(), (StatusCode, String)>(())
             })
             .await
+    };
+    group_update_response(result, StatusCode::OK)
+}
+
+/// Body for creating a named token.
+#[derive(Debug, serde::Deserialize)]
+struct CreateTokenBody {
+    name: String,
+    #[serde(default)]
+    token: String,
+    #[serde(default)]
+    role: crate::auth::Role,
+}
+
+/// Body for updating a named token: rotate its secret, change its role, or both.
+#[derive(Debug, serde::Deserialize)]
+struct UpdateTokenBody {
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    role: Option<crate::auth::Role>,
+}
+
+fn decode_token_body<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, &'static str> {
+    serde_json::from_slice(bytes)
+        .map_err(|_| "expected JSON with a token `name`, its `token`, and an optional `role`")
+}
+
+/// GET /config/tokens — the secret-free named-token list.
+async fn list_tokens(State(state): State<Arc<AppState>>) -> Response {
+    let snapshot = state.config.snapshot();
+    Json(json!({
+        "revision": snapshot.revision,
+        "tokens": snapshot.tokens,
+    }))
+    .into_response()
+}
+
+/// POST /config/tokens — create a named token with its role.
+async fn create_token(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let expected = match expected_config_revision(&headers) {
+        Ok(value) => value,
+        Err(message) => return group_error(StatusCode::BAD_REQUEST, message),
+    };
+    let request = match idempotency_request(&state.config, &headers, "token.create", &bytes) {
+        Ok(value) => value,
+        Err(message) => return group_error(StatusCode::BAD_REQUEST, message),
+    };
+    let body: CreateTokenBody = match decode_token_body(&bytes) {
+        Ok(value) => value,
+        Err(message) => return group_error(StatusCode::BAD_REQUEST, message),
+    };
+    if body.name.trim().is_empty() || body.token.is_empty() {
+        return group_error(
+            StatusCode::BAD_REQUEST,
+            "a token needs a non-empty `name` and `token`",
+        );
+    }
+    let token = crate::auth::TokenConfig {
+        name: body.name.trim().to_owned(),
+        token: body.token,
+        role: body.role,
+    };
+    let result = if let Some(request) = request {
+        state
+            .config
+            .update_idempotent(expected, request, move |config| {
+                if config
+                    .tokens
+                    .iter()
+                    .any(|existing| existing.name == token.name)
+                {
+                    return Err((StatusCode::CONFLICT, "token already exists".to_owned()));
+                }
+                config.tokens.push(token);
+                config
+                    .validate_tokens_complete()
+                    .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))
+            })
+            .await
+            .map(|(snapshot, _)| snapshot)
+    } else {
+        state
+            .config
+            .update_if_revision(expected, move |config| {
+                if config
+                    .tokens
+                    .iter()
+                    .any(|existing| existing.name == token.name)
+                {
+                    return Err((StatusCode::CONFLICT, "token already exists".to_owned()));
+                }
+                config.tokens.push(token);
+                config
+                    .validate_tokens_complete()
+                    .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))
+            })
+            .await
+    };
+    group_update_response(result, StatusCode::CREATED)
+}
+
+/// PUT /config/tokens/{name} — rotate a secret or change a role.
+async fn update_token(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let expected = match expected_config_revision(&headers) {
+        Ok(value) => value,
+        Err(message) => return group_error(StatusCode::BAD_REQUEST, message),
+    };
+    let scope = format!("token.update:{name}");
+    let request = match idempotency_request(&state.config, &headers, &scope, &bytes) {
+        Ok(value) => value,
+        Err(message) => return group_error(StatusCode::BAD_REQUEST, message),
+    };
+    let body: UpdateTokenBody = match decode_token_body(&bytes) {
+        Ok(value) => value,
+        Err(message) => return group_error(StatusCode::BAD_REQUEST, message),
+    };
+    if body.token.is_none() && body.role.is_none() {
+        return group_error(
+            StatusCode::BAD_REQUEST,
+            "nothing to update: give a `token`, a `role`, or both",
+        );
+    }
+    if body.token.as_deref() == Some("") {
+        return group_error(StatusCode::BAD_REQUEST, "a token secret cannot be empty");
+    }
+    let change = move |config: &mut Config| {
+        let Some(token) = config.tokens.iter_mut().find(|token| token.name == name) else {
+            return Err((StatusCode::NOT_FOUND, "token not found".to_owned()));
+        };
+        if let Some(secret) = body.token {
+            token.token = secret;
+        }
+        if let Some(role) = body.role {
+            token.role = role;
+        }
+        config
+            .validate_tokens_complete()
+            .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))
+    };
+    let result = if let Some(request) = request {
+        state
+            .config
+            .update_idempotent(expected, request, change)
+            .await
+            .map(|(snapshot, _)| snapshot)
+    } else {
+        state.config.update_if_revision(expected, change).await
+    };
+    group_update_response(result, StatusCode::OK)
+}
+
+/// DELETE /config/tokens/{name} — revoke a named token.
+async fn delete_token(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let expected = match expected_config_revision(&headers) {
+        Ok(value) => value,
+        Err(message) => return group_error(StatusCode::BAD_REQUEST, message),
+    };
+    let scope = format!("token.delete:{name}");
+    let request = match idempotency_request(&state.config, &headers, &scope, &[]) {
+        Ok(value) => value,
+        Err(message) => return group_error(StatusCode::BAD_REQUEST, message),
+    };
+    let change = move |config: &mut Config| {
+        let index = config
+            .tokens
+            .iter()
+            .position(|token| token.name == name)
+            .ok_or((StatusCode::NOT_FOUND, "token not found".to_owned()))?;
+        config.tokens.remove(index);
+        Ok(())
+    };
+    let result = if let Some(request) = request {
+        state
+            .config
+            .update_idempotent(expected, request, change)
+            .await
+            .map(|(snapshot, _)| snapshot)
+    } else {
+        state.config.update_if_revision(expected, change).await
     };
     group_update_response(result, StatusCode::OK)
 }
@@ -2141,7 +2350,14 @@ impl SelfCall for GatewayCaller {
         bytes: Bytes,
         wire: ClientWire,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send + '_>> {
-        Box::pin(proxy_parsed(self.state.clone(), headers, body, bytes, wire))
+        Box::pin(proxy_parsed(
+            self.state.clone(),
+            headers,
+            body,
+            bytes,
+            wire,
+            "magpie",
+        ))
     }
 }
 async fn ask_classifier(
@@ -4327,9 +4543,10 @@ async fn proxy(
     headers: HeaderMap,
     bytes: Bytes,
     wire: ClientWire,
+    principal: &str,
 ) -> Response {
     match decode_client_body(&bytes) {
-        Ok(body) => proxy_parsed(state, headers, body, bytes, wire).await,
+        Ok(body) => proxy_parsed(state, headers, body, bytes, wire, principal).await,
         Err(e) => {
             let message = format!("invalid JSON: {e}");
             err_response(
@@ -4351,7 +4568,10 @@ pub(crate) async fn proxy_parsed(
     body: Value,
     bytes: Bytes,
     wire: ClientWire,
+    principal: &str,
 ) -> Response {
+    // Own the name: the streaming body's future outlives this borrow.
+    let principal = principal.to_owned();
     let config = state.config.load();
     let creq = match wire.decode_request(&body) {
         Ok(request) => request,
@@ -4408,6 +4628,7 @@ pub(crate) async fn proxy_parsed(
         let mut tracker = RequestTracker::new(
             state.requests.clone(),
             wire.name(),
+            &principal,
             &creq,
             &initial.provider.id,
             &initial.model,
@@ -4856,6 +5077,7 @@ fn local_tool_loop_response(
     let mut tracker = RequestTracker::new(
         state.requests.clone(),
         wire.name(),
+        "magpie",
         request,
         "magpie",
         &request.model,
@@ -5384,6 +5606,7 @@ fn upstream_events(
 /// POST /v1/chat/completions — the OpenAI Chat dialect.
 async fn chat_completions(
     State(state): State<Arc<AppState>>,
+    principal: Option<Extension<Principal>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -5410,6 +5633,7 @@ async fn chat_completions(
         value,
         body,
         ClientWire::Chat { include_usage },
+        principal_name(&principal),
     )
     .await
 }
@@ -5417,19 +5641,35 @@ async fn chat_completions(
 /// POST /v1/messages — the Anthropic Messages dialect.
 async fn anthropic_messages(
     State(state): State<Arc<AppState>>,
+    principal: Option<Extension<Principal>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    proxy(state, headers, body, ClientWire::Anthropic).await
+    proxy(
+        state,
+        headers,
+        body,
+        ClientWire::Anthropic,
+        principal_name(&principal),
+    )
+    .await
 }
 
 /// POST /v1/responses — the OpenAI Responses dialect Codex speaks.
 async fn responses_api(
     State(state): State<Arc<AppState>>,
+    principal: Option<Extension<Principal>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    proxy(state, headers, body, ClientWire::Responses).await
+    proxy(
+        state,
+        headers,
+        body,
+        ClientWire::Responses,
+        principal_name(&principal),
+    )
+    .await
 }
 
 /// POST /v1beta/models/{model}:generateContent and its streaming sibling.
@@ -5437,6 +5677,7 @@ async fn responses_api(
 async fn gemini_generate(
     State(state): State<Arc<AppState>>,
     Path(raw): Path<String>,
+    principal: Option<Extension<Principal>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -5485,7 +5726,24 @@ async fn gemini_generate(
     // The proxy no longer re-encodes the decoded body; serialize the edited
     // value once for conversation affinity.
     let bytes = Bytes::from(serde_json::to_vec(&value).expect("JSON values always serialize"));
-    proxy_parsed(state, headers, value, bytes, wire).await
+    proxy_parsed(
+        state,
+        headers,
+        value,
+        bytes,
+        wire,
+        principal_name(&principal),
+    )
+    .await
+}
+
+/// The caller's stable name, or an empty string when an extractor ran
+/// without the authentication layer (tests, or a future local call).
+fn principal_name(principal: &Option<Extension<Principal>>) -> &str {
+    principal
+        .as_ref()
+        .map(|Extension(principal)| principal.name.as_str())
+        .unwrap_or("")
 }
 
 #[cfg(test)]
@@ -5674,6 +5932,7 @@ mod tests {
                 ClientWire::Chat {
                     include_usage: true,
                 },
+                "tester",
             ));
             tokio::time::timeout(Duration::from_secs(4), notified.notified())
                 .await
@@ -5739,11 +5998,24 @@ mod tests {
             include_usage: true,
         };
         // One request consumes the minute at once.
-        proxy(state.clone(), HeaderMap::default(), body(), wire()).await;
+        proxy(
+            state.clone(),
+            HeaderMap::default(),
+            body(),
+            wire(),
+            "tester",
+        )
+        .await;
         let who = crate::affinity::who_of("solo", "private-test-key");
         assert_eq!(state.rpms.used(&who), 1);
         // A second parks for the room; aborting it is its agent going.
-        let parked = tokio::spawn(proxy(state.clone(), HeaderMap::default(), body(), wire()));
+        let parked = tokio::spawn(proxy(
+            state.clone(),
+            HeaderMap::default(),
+            body(),
+            wire(),
+            "tester",
+        ));
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while state.rpms.used(&who) != 2 && std::time::Instant::now() < deadline {
             tokio::task::yield_now().await;
@@ -5779,6 +6051,7 @@ mod tests {
         reset_client_body_decodes();
         let chat = chat_completions(
             State(state.clone()),
+            None,
             HeaderMap::default(),
             Bytes::from_static(
                 br#"{"model":"missing/model","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}"#,
@@ -5796,6 +6069,7 @@ mod tests {
         let gemini = gemini_generate(
             State(state),
             Path("missing/model:generateContent".to_owned()),
+            None,
             HeaderMap::default(),
             Bytes::from_static(br#"{"contents":[{"parts":[{"text":"hi"}]}]}"#),
         )
@@ -5816,6 +6090,7 @@ mod tests {
 
         let chat = chat_completions(
             State(state.clone()),
+            None,
             HeaderMap::default(),
             Bytes::from_static(b"{"),
         )
@@ -5834,6 +6109,7 @@ mod tests {
         let gemini = gemini_generate(
             State(state),
             Path("mock/mock-model:generateContent".to_owned()),
+            None,
             HeaderMap::default(),
             Bytes::from_static(b"{"),
         )

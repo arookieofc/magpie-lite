@@ -9,8 +9,8 @@ use axum::extract::{Path, State};
 use axum::routing::post;
 use axum::{Json, Router};
 use magpie_gateway::{
-    AppState, Config, GroupConfig, Protocol, ProviderConfig, RoutingPolicy, build_router,
-    init_retired_store, model_is_retired,
+    AppState, Config, ConfigStore, GroupConfig, Protocol, ProviderConfig, Role, RoutingPolicy,
+    TokenConfig, build_router, init_retired_store, model_is_retired,
 };
 use serde_json::{Value, json};
 
@@ -157,6 +157,200 @@ async fn roles_gate_management_but_keep_inference_open() {
         "{}",
         chat.text().await.unwrap()
     );
+}
+
+/// Named tokens each carry a role, record their own usage, and keep their
+/// secrets out of both the snapshot and the plaintext TOML.
+#[tokio::test]
+async fn named_tokens_carry_roles_and_split_usage() {
+    let (upstream, _) = spawn_mock().await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.toml");
+    let config = Config {
+        port: 0,
+        token: "magpie-lite".into(),
+        admin_token: "test-admin".into(),
+        tokens: vec![
+            TokenConfig {
+                name: "laptop".into(),
+                token: "laptop-secret".into(),
+                role: Role::User,
+            },
+            TokenConfig {
+                name: "ops".into(),
+                token: "ops-secret".into(),
+                role: Role::Admin,
+            },
+        ],
+        provider: vec![ProviderConfig {
+            id: "mock".into(),
+            name: "Mock".into(),
+            protocol: Protocol::Chat,
+            base_url: format!("{upstream}/v1"),
+            api_key: "test-key".into(),
+            api_keys: Vec::new(),
+            models: vec!["mock-model".into()],
+            embeddings: Vec::new(),
+            rerankers: Vec::new(),
+            ocrs: Vec::new(),
+            contexts: Default::default(),
+            outputs: Default::default(),
+            free_models: Default::default(),
+            key_cooldown_ms: None,
+            capabilities: Default::default(),
+            routing: RoutingPolicy::Rotate,
+            weights: Vec::new(),
+            affinity: Default::default(),
+            max_concurrency: None,
+            max_rpm: None,
+            queue_limit: None,
+            queue_wait_s: None,
+            icon: String::new(),
+            key_generation: 0,
+            pin_upstream: false,
+            key_limits: Vec::new(),
+        }],
+        default_provider: "mock".into(),
+        ..Config::default()
+    };
+    config.save_merged(&path, 1).unwrap();
+    let loaded = Config::load_merged(&path).unwrap();
+    let state = Arc::new(AppState {
+        config: ConfigStore::new(loaded, Some(path.clone())),
+        http: magpie_gateway::upstream::http_client().unwrap(),
+        requests: request_log(&config),
+        key_rotation: Default::default(),
+        affinity: Default::default(),
+        lanes: Default::default(),
+        rpms: Default::default(),
+    });
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let gw = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    let me: Value = client
+        .get(format!("{gw}/auth/me"))
+        .bearer_auth("laptop-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me["name"], "laptop", "{me}");
+    assert_eq!(me["role"], "user", "{me}");
+
+    let denied = client
+        .post(format!("{gw}/config/tokens"))
+        .bearer_auth("laptop-secret")
+        .json(&json!({"name": "tablet", "token": "tablet-secret"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    let created = client
+        .post(format!("{gw}/config/tokens"))
+        .bearer_auth("test-admin")
+        .json(&json!({"name": "tablet", "token": "tablet-secret", "role": "user"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        created.status(),
+        StatusCode::CREATED,
+        "{}",
+        created.text().await.unwrap()
+    );
+
+    let chat = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth("laptop-secret")
+        .json(&json!({
+            "model": "mock/mock-model",
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        chat.status(),
+        StatusCode::OK,
+        "{}",
+        chat.text().await.unwrap()
+    );
+
+    let user_stats: Value = client
+        .get(format!("{gw}/stats"))
+        .bearer_auth("laptop-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(user_stats["admin"], false, "{user_stats}");
+    let records = user_stats["recent_requests"].as_array().unwrap();
+    assert_eq!(records.len(), 1, "{user_stats}");
+    assert_eq!(records[0]["principal"], "laptop");
+    assert!(
+        user_stats["recent_usage"].get("by_principal").is_none(),
+        "{user_stats}"
+    );
+
+    let admin_stats: Value = client
+        .get(format!("{gw}/stats"))
+        .bearer_auth("test-admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        admin_stats["recent_usage"]["by_principal"]["laptop"]["requests"], 1,
+        "{admin_stats}"
+    );
+
+    // The user view carries no token list; the admin's lists names and
+    // roles but never a secret.
+    let user_config: Value = client
+        .get(format!("{gw}/config"))
+        .bearer_auth("laptop-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        user_config.get("tokens").is_none(),
+        "user config leaked tokens: {user_config}"
+    );
+    let admin_config: Value = client
+        .get(format!("{gw}/config"))
+        .bearer_auth("test-admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tokens = admin_config["tokens"].as_array().unwrap();
+    assert!(tokens.iter().any(|token| token["name"] == "laptop"));
+    assert!(!admin_config.to_string().contains("laptop-secret"));
+
+    // The TOML keeps every token's name and role, and no secret.
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("name = \"laptop\""), "{text}");
+    assert!(text.contains("name = \"tablet\""), "{text}");
+    assert!(!text.contains("laptop-secret"), "{text}");
+    assert!(!text.contains("tablet-secret"), "{text}");
 }
 
 /// The retired-model store is process-global; the two tests that re-point
@@ -468,6 +662,7 @@ async fn spawn_gateway_with_scope(
         port: 0,
         token: "magpie-lite".into(),
         admin_token,
+        tokens: Vec::new(),
         key_cooldown_ms: 60_000,
         stream_first_content_timeout_ms: Config::default().stream_first_content_timeout_ms,
         stream_idle_timeout_ms: Config::default().stream_idle_timeout_ms,
@@ -1647,6 +1842,7 @@ async fn spawn_zen_pair(replies: Vec<(u16, Value)>) -> (String, Arc<Mutex<usize>
         port: 0,
         token: "magpie-lite".into(),
         admin_token: String::new(),
+        tokens: Vec::new(),
         key_cooldown_ms: 60_000,
         stream_first_content_timeout_ms: Config::default().stream_first_content_timeout_ms,
         stream_idle_timeout_ms: Config::default().stream_idle_timeout_ms,
@@ -2153,6 +2349,7 @@ async fn spawn_gateway_with_key_pool(primary: String, backup: Option<String>) ->
         port: 0,
         token: "magpie-lite".into(),
         admin_token: String::new(),
+        tokens: Vec::new(),
         key_cooldown_ms: 60_000,
         stream_first_content_timeout_ms: Config::default().stream_first_content_timeout_ms,
         stream_idle_timeout_ms: Config::default().stream_idle_timeout_ms,
@@ -2202,6 +2399,7 @@ async fn spawn_gateway_with_fallback_named(
         port: 0,
         token: "magpie-lite".into(),
         admin_token: String::new(),
+        tokens: Vec::new(),
         key_cooldown_ms: 60_000,
         stream_first_content_timeout_ms: Config::default().stream_first_content_timeout_ms,
         stream_idle_timeout_ms: Config::default().stream_idle_timeout_ms,
@@ -2318,6 +2516,7 @@ async fn spawn_gateway_with_same_provider_group(upstream: String) -> String {
         port: 0,
         token: "magpie-lite".into(),
         admin_token: String::new(),
+        tokens: Vec::new(),
         key_cooldown_ms: 60_000,
         stream_first_content_timeout_ms: Config::default().stream_first_content_timeout_ms,
         stream_idle_timeout_ms: Config::default().stream_idle_timeout_ms,
@@ -2430,6 +2629,7 @@ async fn spawn_gateway_with_group_routes(
         port: 0,
         token: "magpie-lite".into(),
         admin_token: String::new(),
+        tokens: Vec::new(),
         key_cooldown_ms: 60_000,
         stream_first_content_timeout_ms: Config::default().stream_first_content_timeout_ms,
         stream_idle_timeout_ms: Config::default().stream_idle_timeout_ms,
@@ -3751,6 +3951,7 @@ async fn spawn_gateway_with_models(
         port: 0,
         token: "magpie-lite".into(),
         admin_token: String::new(),
+        tokens: Vec::new(),
         key_cooldown_ms: 60_000,
         stream_first_content_timeout_ms: Config::default().stream_first_content_timeout_ms,
         stream_idle_timeout_ms: Config::default().stream_idle_timeout_ms,

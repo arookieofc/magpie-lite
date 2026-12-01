@@ -1,0 +1,95 @@
+//! Token roles, shared by the configuration file and the gateway.
+
+use serde::{Deserialize, Serialize};
+
+/// One action a token may be allowed to take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Permission {
+    /// Call the inference endpoints (`/v1/*`, `/v1beta/*`, Ollama compatibility).
+    Chat,
+    /// Read `/stats`, `/api/trace`, and `/auth/me`.
+    ReadUsage,
+    /// Read the secret-free `/config` snapshot and provider presets.
+    ReadConfig,
+    /// Write configuration: providers, groups, pricing, icons, vision.
+    ManageConfig,
+    /// See the admin layer: upstream list cost, margin, and route audit.
+    SeeUpstreamCost,
+}
+
+impl Permission {
+    /// The wire spelling used by `/auth/me` and the console.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::ReadUsage => "read_usage",
+            Self::ReadConfig => "read_config",
+            Self::ManageConfig => "manage_config",
+            Self::SeeUpstreamCost => "see_upstream_cost",
+        }
+    }
+}
+
+/// What a token's holder may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// Full management: configuration, pricing, and the audit layer.
+    Admin,
+    /// Inference plus read-only views; no configuration changes.
+    User,
+}
+
+impl Default for Role {
+    fn default() -> Self {
+        Self::User
+    }
+}
+
+impl Role {
+    /// The wire spelling used by the configuration and `/auth/me`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::User => "user",
+        }
+    }
+
+    /// Whether this role carries `permission`.
+    pub fn allows(self, permission: Permission) -> bool {
+        match self {
+            Self::Admin => true,
+            Self::User => matches!(
+                permission,
+                Permission::Chat | Permission::ReadUsage | Permission::ReadConfig
+            ),
+        }
+    }
+
+    /// Every permission this role carries, for `/auth/me`.
+    pub fn permissions(self) -> Vec<Permission> {
+        [
+            Permission::Chat,
+            Permission::ReadUsage,
+            Permission::ReadConfig,
+            Permission::ManageConfig,
+            Permission::SeeUpstreamCost,
+        ]
+        .into_iter()
+        .filter(|permission| self.allows(*permission))
+        .collect()
+    }
+}
+
+/// A named token in `config.toml`; its secret is never shown in snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenConfig {
+    /// Stable, secret-free identity used by usage records and the console.
+    pub name: String,
+    /// The secret the holder sends as a Bearer token.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub token: String,
+    /// What the holder may do; defaults to `user`.
+    #[serde(default)]
+    pub role: Role,
+}

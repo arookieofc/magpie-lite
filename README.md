@@ -106,6 +106,26 @@ still serves every inference API but management writes answer 403 and
 the caller's role and permissions. Leave `admin_token` empty to keep the old
 single-token behaviour, where every caller is an admin.
 
+For one token per device or person, name them in the same file:
+
+```toml
+[[tokens]]
+name = "laptop"
+token = "a-private-token-for-the-laptop"
+role = "user"            # user (default) | admin
+
+[[tokens]]
+name = "ops"
+token = "a-private-token-for-ops"
+role = "admin"
+```
+
+Each record's usage is kept under its name: the admin sees a
+`by_principal` bucket beside `by_route`, while a user-scoped reply only
+contains that caller's own requests. Secrets move into `secrets.enc` like
+provider keys; the console's Groups page can also issue, rotate, and revoke
+tokens (`/config/tokens`).
+
 ## Streaming timeouts
 
 The root of `config.toml` accepts three gateway-wide streaming safety limits:

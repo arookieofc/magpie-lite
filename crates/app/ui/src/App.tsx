@@ -28,6 +28,7 @@ import Groups from "./components/Groups";
 import Models from "./components/Models";
 import UsageByModel from "./components/UsageByModel";
 import UsageByRoute from "./components/UsageByRoute";
+import UsageByPrincipal from "./components/UsageByPrincipal";
 import Chat from "./components/Chat";
 import { PageHeader } from "./components/ui";
 
@@ -416,6 +417,7 @@ export default function App() {
           <Routing trace={trace} config={data.config} stats={data.stats} />
           <UsageByModel stats={data.stats} />
           <UsageByRoute stats={data.stats} />
+          <UsageByPrincipal stats={data.stats} />
         </section>
 
         <section className="view" hidden={view !== "requests"} aria-label={t("page.requestsTitle")}>

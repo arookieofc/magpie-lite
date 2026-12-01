@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::auth::{Role, TokenConfig};
 use crate::secrets::SecretsFile;
 
 impl std::str::FromStr for Protocol {
@@ -1565,6 +1566,18 @@ pub struct ConfigSnapshot {
     /// Our sell prices over the upstream list prices.
     #[serde(default)]
     pub pricing: PricingConfig,
+    /// Named tokens without their secrets, so the console can manage them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tokens: Vec<TokenSnapshot>,
+}
+
+/// One named token as the console sees it: identity and role, no secret.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenSnapshot {
+    /// Stable, secret-free identity used by usage records.
+    pub name: String,
+    /// What the holder may do.
+    pub role: Role,
 }
 
 /// Whether a switch is off, for fields the file omits when unset.
@@ -1707,6 +1720,10 @@ pub struct Config {
     /// token sees both layers.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub admin_token: String,
+    /// Named tokens. Each carries a role and a secret-free name used by
+    /// usage records; the secret itself never reaches a snapshot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tokens: Vec<TokenConfig>,
     /// Provider id used when a model names none.
     #[serde(default)]
     pub default_provider: String,
@@ -1929,6 +1946,7 @@ impl Default for Config {
             port: default_port(),
             token: default_token(),
             admin_token: String::new(),
+            tokens: Vec::new(),
             default_provider: String::new(),
             key_cooldown_ms: default_key_cooldown_ms(),
             stream_first_content_timeout_ms: default_stream_first_content_timeout_ms(),
@@ -2007,21 +2025,84 @@ impl Config {
         Ok(cfg)
     }
 
-    /// The gateway token and the admin token must stay distinct, or the
-    /// admin layer would be open to every agent.
+    /// The gateway token, the admin token, and every named token must stay
+    /// distinct and well-formed.
     pub fn validate_tokens(&self) -> anyhow::Result<()> {
-        if self.admin_token.is_empty() {
-            return Ok(());
+        if !self.admin_token.is_empty() {
+            if self.admin_token == self.token {
+                anyhow::bail!("admin_token must differ from the gateway token");
+            }
+            if self
+                .admin_token
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+            {
+                anyhow::bail!("admin_token cannot contain whitespace or control characters");
+            }
         }
-        if self.admin_token == self.token {
-            anyhow::bail!("admin_token must differ from the gateway token");
+        let mut names = std::collections::HashSet::new();
+        let mut secrets = std::collections::HashSet::new();
+        for token in &self.tokens {
+            let reserved = matches!(
+                token.name.as_str(),
+                "admin" | "gateway" | "unknown" | "magpie"
+            );
+            if token.name.is_empty()
+                || reserved
+                || token.name.len() > 40
+                || token
+                    .name
+                    .chars()
+                    .any(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            {
+                anyhow::bail!(
+                    "token names must be 1-40 ASCII letters, digits, '-', or '_'; \
+                     `admin`, `gateway`, `unknown`, and `magpie` are reserved"
+                );
+            }
+            if !names.insert(token.name.as_str()) {
+                anyhow::bail!("duplicate token name `{}`", token.name);
+            }
+            if token.token.is_empty() {
+                // Secrets move to the encrypted sibling file, so a stripped
+                // TOML legitimately carries a token without its secret.
+                continue;
+            }
+            if token
+                .token
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+            {
+                anyhow::bail!(
+                    "token `{}` needs a secret without whitespace or control characters",
+                    token.name
+                );
+            }
+            if token.token == self.token
+                || (!self.admin_token.is_empty() && token.token == self.admin_token)
+            {
+                anyhow::bail!(
+                    "token `{}` must not reuse the gateway or admin token",
+                    token.name
+                );
+            }
+            if !secrets.insert(token.token.as_str()) {
+                anyhow::bail!("two tokens share the same secret");
+            }
         }
-        if self
-            .admin_token
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
-        {
-            anyhow::bail!("admin_token cannot contain whitespace or control characters");
+        Ok(())
+    }
+
+    /// Whether every named token has its secret after secrets overlay.
+    pub fn validate_tokens_complete(&self) -> anyhow::Result<()> {
+        self.validate_tokens()?;
+        for token in &self.tokens {
+            if token.token.is_empty() {
+                anyhow::bail!(
+                    "token `{}` has no secret; re-enter it in config.toml or the console",
+                    token.name
+                );
+            }
         }
         Ok(())
     }
@@ -2098,6 +2179,15 @@ impl Config {
             secrets.admin_token = metadata.admin_token.clone();
             metadata.admin_token.clear();
         }
+        for token in &mut metadata.tokens {
+            if token.token.is_empty() {
+                continue;
+            }
+            secrets
+                .named_tokens
+                .insert(token.name.clone(), token.token.clone());
+            token.token.clear();
+        }
         for (stripped, full) in metadata.provider.iter_mut().zip(self.provider.iter()) {
             let keys: Vec<String> = if full.api_keys.is_empty() {
                 vec![full.api_key.clone()]
@@ -2127,6 +2217,11 @@ impl Config {
         if !secrets.admin_token.is_empty() {
             self.admin_token = secrets.admin_token.clone();
         }
+        for token in &mut self.tokens {
+            if let Some(secret) = secrets.named_tokens.get(&token.name) {
+                token.token = secret.clone();
+            }
+        }
         for provider in &mut self.provider {
             if let Some(keys) = secrets.api_keys.get(&provider.id) {
                 provider.api_keys = keys.clone();
@@ -2142,6 +2237,9 @@ impl Config {
             return true;
         }
         if !self.admin_token.is_empty() {
+            return true;
+        }
+        if self.tokens.iter().any(|token| !token.token.is_empty()) {
             return true;
         }
         self.provider.iter().any(|provider| {
@@ -2197,10 +2295,11 @@ impl Config {
             };
             // The admin token lives in the blob, so the TOML check cannot
             // see it; the merged pair is what runs.
-            merged.validate_tokens()?;
+            merged.validate_tokens_complete()?;
             return Ok(merged);
         }
         if !path.exists() || !config.has_secrets() {
+            config.validate_tokens_complete()?;
             return Ok(config);
         }
         let machine = crate::secrets::machine_id().map_err(|error| {
@@ -2236,7 +2335,11 @@ impl Config {
     /// the newest credentials live; a second save heals stale metadata.
     pub fn save_merged(&self, path: &std::path::Path, revision: u64) -> anyhow::Result<()> {
         let (stripped, secrets) = self.split_secrets();
-        if secrets.token.is_empty() && secrets.api_keys.is_empty() {
+        if secrets.token.is_empty()
+            && secrets.admin_token.is_empty()
+            && secrets.api_keys.is_empty()
+            && secrets.named_tokens.is_empty()
+        {
             stripped.save_with_revision(path, revision)?;
             return Ok(());
         }
@@ -2332,6 +2435,14 @@ impl Config {
             no_auto_groups: self.no_auto_groups,
             vision: self.vision.clone(),
             pricing: self.pricing.clone(),
+            tokens: self
+                .tokens
+                .iter()
+                .map(|token| TokenSnapshot {
+                    name: token.name.clone(),
+                    role: token.role,
+                })
+                .collect(),
             providers: self
                 .provider
                 .iter()
@@ -4736,6 +4847,11 @@ mod loop_guard_config_tests {
             admin_token: String::new(),
             ..Default::default()
         };
+        config.tokens.push(TokenConfig {
+            name: "laptop".to_owned(),
+            token: "laptop-secret".to_owned(),
+            role: Role::User,
+        });
         config.provider.push(ProviderConfig {
             id: "acme".to_owned(),
             name: String::new(),
@@ -4894,10 +5010,65 @@ mod loop_guard_config_tests {
         assert!(!Config::load(&path).unwrap().has_secrets());
         let merged = Config::load_merged(&path).unwrap();
         assert_eq!(merged.token, "gateway-secret");
+        assert_eq!(merged.tokens[0].token, "laptop-secret");
+        let stripped = Config::load(&path).unwrap();
+        assert_eq!(stripped.tokens[0].name, "laptop");
+        assert!(stripped.tokens[0].token.is_empty());
         assert_eq!(
             merged.provider[1].api_key_pool(),
             vec!["pool-a".to_owned(), "pool-b".to_owned()]
         );
+    }
+
+    #[test]
+    fn named_tokens_validate_and_stay_secret_free_in_snapshots() {
+        let mut config = Config::default();
+        config.token = "gateway-token".into();
+        config.tokens = vec![TokenConfig {
+            name: "laptop".into(),
+            token: "laptop-secret".into(),
+            role: Role::User,
+        }];
+        config.validate_tokens_complete().unwrap();
+
+        let snapshot = config.snapshot();
+        assert_eq!(snapshot.tokens.len(), 1);
+        assert_eq!(snapshot.tokens[0].name, "laptop");
+        assert_eq!(snapshot.tokens[0].role, Role::User);
+        assert!(
+            !serde_json::to_string(&snapshot)
+                .unwrap()
+                .contains("laptop-secret")
+        );
+
+        // Reserved names, duplicate names, and reused secrets are refused.
+        let mut reserved = config.clone();
+        reserved.tokens[0].name = "admin".into();
+        assert!(reserved.validate_tokens().is_err());
+        let mut duplicate = config.clone();
+        duplicate.tokens.push(TokenConfig {
+            name: "laptop".into(),
+            token: "other".into(),
+            role: Role::User,
+        });
+        assert!(duplicate.validate_tokens().is_err());
+        let mut reused = config.clone();
+        reused.tokens.push(TokenConfig {
+            name: "phone".into(),
+            token: "laptop-secret".into(),
+            role: Role::User,
+        });
+        assert!(reused.validate_tokens().is_err());
+        let mut gateway_reuse = config.clone();
+        gateway_reuse.tokens[0].token = "gateway-token".into();
+        assert!(gateway_reuse.validate_tokens().is_err());
+
+        // A stripped token (its secret lives in the blob) validates only
+        // after the overlay fills it in.
+        let mut stripped = config.clone();
+        stripped.tokens[0].token.clear();
+        assert!(stripped.validate_tokens().is_ok());
+        assert!(stripped.validate_tokens_complete().is_err());
     }
 
     #[test]
