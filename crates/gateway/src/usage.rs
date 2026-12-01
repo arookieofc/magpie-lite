@@ -585,10 +585,13 @@ pub struct RecentUsageSummary {
     pub totals: RecentUsageStats,
     /// Totals by provider id.
     pub by_provider: BTreeMap<String, RecentUsageStats>,
-    /// Totals by the route that actually served the request
-    /// (`provider/upstream_model`). A `group/x` call is therefore split
-    /// across its members instead of piling up under the group alias.
+    /// Totals by the model name the agent selected: what a user sees.
     pub by_model: BTreeMap<String, RecentUsageStats>,
+    /// Admin audit layer: totals by the route that actually served the
+    /// request (`provider/upstream_model`), so a `group/x` call is split
+    /// across its members. Cleared from user-scoped replies.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_route: BTreeMap<String, RecentUsageStats>,
 }
 
 impl RecentUsageSummary {
@@ -601,6 +604,7 @@ impl RecentUsageSummary {
         for stats in self.by_model.values_mut() {
             stats.hide_upstream();
         }
+        self.by_route.clear();
     }
 }
 
@@ -1171,7 +1175,12 @@ fn summarize_recent(records: &[RequestRecord]) -> RecentUsageSummary {
             .absorb(record);
         summary
             .by_model
-            .entry(billed_model(record).into_owned())
+            .entry(record.requested_model.clone())
+            .or_default()
+            .absorb(record);
+        summary
+            .by_route
+            .entry(served_route(record).into_owned())
             .or_default()
             .absorb(record);
     }
@@ -1182,13 +1191,16 @@ fn summarize_recent(records: &[RequestRecord]) -> RecentUsageSummary {
     for stats in summary.by_model.values_mut() {
         stats.finish();
     }
+    for stats in summary.by_route.values_mut() {
+        stats.finish();
+    }
     summary
 }
 
-/// The bucket a record bills to: the route that actually served it, so a
-/// group request is charged per member. A record that never reached a
-/// provider keeps the name the agent asked for.
-fn billed_model(record: &RequestRecord) -> Cow<'_, str> {
+/// The route that actually served a record, so a group request audits per
+/// member. A record that never reached a provider keeps the name the agent
+/// asked for.
+fn served_route(record: &RequestRecord) -> Cow<'_, str> {
     if record.provider.is_empty() || record.upstream_model.is_empty() {
         Cow::Borrowed(record.requested_model.as_str())
     } else {
@@ -1710,9 +1722,14 @@ mod tests {
         assert_eq!(view.recent_requests[0].cost, Some(0.03));
         assert_eq!(view.recent_requests[0].upstream_cost, None);
         assert!(
+            view.recent_usage.by_route.is_empty(),
+            "the route audit layer is admin-only"
+        );
+        assert!(
             log.snapshot().admin,
             "the raw snapshot keeps the admin layer"
         );
+        assert!(!log.snapshot().recent_usage.by_route.is_empty());
     }
 
     #[test]
@@ -1746,11 +1763,15 @@ mod tests {
         assert_eq!(backup.requests, 1);
         assert_eq!(backup.input_tokens, 20);
         assert_eq!(backup.cache_read_tokens, 5);
-        // The group request is billed to the member that served it.
-        assert_eq!(summary.by_model["backup/model-20"].requests, 1);
-        assert!(!summary.by_model.contains_key("group/daily-coding"));
+        // The user-facing layer keeps what the agent asked for.
+        assert_eq!(summary.by_model["group/daily-coding"].requests, 1);
         assert_eq!(summary.by_model["mock/model-1"].requests, 1);
         assert_eq!(summary.by_model["mock/model-2"].errors, 1);
+        // The admin layer splits the group across the served members.
+        assert_eq!(summary.by_route["backup/model-20"].requests, 1);
+        assert!(!summary.by_route.contains_key("group/daily-coding"));
+        assert_eq!(summary.by_route["mock/model-1"].requests, 1);
+        assert_eq!(summary.by_route["mock/model-2"].errors, 1);
     }
 
     #[test]
@@ -1768,13 +1789,15 @@ mod tests {
         log.record(local);
 
         let summary = log.snapshot().recent_usage;
-        assert_eq!(summary.by_model.len(), 2);
-        assert_eq!(summary.by_model["kin/gpt-6.1-terra:medium"].requests, 1);
+        assert_eq!(summary.by_model.len(), 1);
+        assert_eq!(summary.by_model["group/daily-coding"].requests, 2);
+        assert_eq!(summary.by_route.len(), 2);
+        assert_eq!(summary.by_route["kin/gpt-6.1-terra:medium"].requests, 1);
         assert_eq!(
-            summary.by_model["toubiaoling/Qwen3.8-27B:medium"].requests,
+            summary.by_route["toubiaoling/Qwen3.8-27B:medium"].requests,
             1
         );
-        assert!(!summary.by_model.contains_key("group/daily-coding"));
+        assert!(!summary.by_route.contains_key("group/daily-coding"));
         // A record that never reached a provider falls back to what was asked.
         let mut rejected = record(3, "rejected");
         rejected.requested_model = "group/daily-coding".into();
@@ -1782,8 +1805,10 @@ mod tests {
         rejected.upstream_model = String::new();
         log.record(rejected);
         let summary = log.snapshot().recent_usage;
-        assert_eq!(summary.by_model["group/daily-coding"].requests, 1);
+        assert_eq!(summary.by_model["group/daily-coding"].requests, 3);
         assert_eq!(summary.by_model["group/daily-coding"].errors, 1);
+        assert_eq!(summary.by_route["group/daily-coding"].requests, 1);
+        assert_eq!(summary.by_route["group/daily-coding"].errors, 1);
     }
     #[test]
     fn history_round_trips_recent_metadata_only() {

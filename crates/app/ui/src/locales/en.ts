@@ -205,7 +205,12 @@ export const en = {
   "health.cooling": "Key slot {slot} cooling down · {dur}",
 
   "usage.title": "Usage by model",
-  "usage.desc": "Recent-history window, billed per served provider/model",
+  "usage.desc": "Recent-history window, billed per requested model",
+  "usage.routeTitle": "Route audit (by provider/model)",
+  "usage.routeDesc": "Admin only: group calls split across the serving members, with upstream cost",
+  "usage.routeEmptyTitle": "No route audit yet",
+  "usage.routeEmptyCopy": "No served route in the recent-history window.",
+  "usage.routeModel": "Served route",
   "usage.emptyTitle": "No model usage yet",
   "usage.emptyCopy": "No model usage is in the recent-history window yet.",
   "usage.model": "Model",

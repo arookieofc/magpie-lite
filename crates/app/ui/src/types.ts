@@ -97,7 +97,10 @@ export interface RecentUsageStats {
 export interface RecentUsageSummary {
   totals: RecentUsageStats;
   by_provider: Record<string, RecentUsageStats>;
+  /** What the agent asked for; what users see. */
   by_model: Record<string, RecentUsageStats>;
+  /** Admin audit layer: the route that actually served, `provider/model`. */
+  by_route?: Record<string, RecentUsageStats>;
 }
 
 export interface ProviderStats {

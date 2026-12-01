@@ -205,7 +205,12 @@ export const zh = {
   "health.cooling": "密钥槽 {slot} 冷却中 · {dur}",
 
   "usage.title": "按模型用量",
-  "usage.desc": "近期历史窗口，按实际服务的提供方/模型计费",
+  "usage.desc": "近期历史窗口，按请求的模型计费",
+  "usage.routeTitle": "路由审计（按提供商/模型）",
+  "usage.routeDesc": "仅管理员可见：组请求按实际服务的成员拆分，并显示上游成本",
+  "usage.routeEmptyTitle": "暂无路由审计数据",
+  "usage.routeEmptyCopy": "近期历史窗口内暂无已服务的路由。",
+  "usage.routeModel": "实际路由",
   "usage.emptyTitle": "暂无模型用量",
   "usage.emptyCopy": "近期历史窗口内暂无模型用量。",
   "usage.model": "模型",
