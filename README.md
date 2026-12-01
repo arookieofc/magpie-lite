@@ -374,6 +374,13 @@ configuration in place. Run one gateway process per config file: the external-ch
 check does not lock out simultaneous writes from other processes. Comments and
 formatting are rewritten when saving TOML.
 
+The repository ships [`config.example.toml`](config.example.toml) as an
+annotated starting point: gateway tokens and streaming limits, chat providers
+with key pools, `embeddings`/`rerankers`/`ocrs` lists for the retrieval
+endpoints, route groups with rules, and the sell-price layer. Copy it to the
+standard config path (or pass it with `--config`) and replace the placeholder
+keys and model ids.
+
 `serve --host` (default `127.0.0.1`), `serve --port`, and `serve --history-file`
 remain runtime overrides and are not persisted by provider or group edits.
 Embedded callers using `serve(config, port)` without a file path receive 503

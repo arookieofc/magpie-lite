@@ -1,0 +1,174 @@
+# magpie-lite configuration example.
+#
+# Copy this file to the platform config path and edit it:
+#   Windows      %APPDATA%\magpie-lite\config.toml
+#   Linux/macOS  ~/.config/magpie-lite/config.toml
+# Or keep it anywhere and run:
+#   magpie-lite serve --config ./config.toml
+#
+# The gateway polls the file and its sibling `secrets.enc` once a second and
+# applies edits without a restart. An invalid edit keeps the running
+# configuration. `port` and `history_path` still need a restart.
+#
+# Plaintext tokens and API keys are accepted here: on first load they move
+# into the encrypted `secrets.enc` beside this file, and the console edits
+# the same pair. Back up `secrets.enc` if you back up the config.
+
+# ---------------------------------------------------------------------------
+# Gateway
+# ---------------------------------------------------------------------------
+
+port = 3426
+
+# Every API and the console send this token as Bearer, x-api-key, or
+# x-goog-api-key. Replace it before serving beyond loopback.
+token = "change-me"
+
+# Optional second token. With it set, the gateway token sees only our sell
+# price; this token also sees upstream cost and margin on /stats and
+# /api/trace. Leave empty to let every gateway token see both layers.
+admin_token = "change-me-admin"
+
+# Provider used when a bare model id is owned by several providers.
+default_provider = "deepseek"
+
+# How long a key is avoided after the vendor reports quota or rate limiting.
+key_cooldown_ms = 60000
+
+# Streaming safety limits, in milliseconds. Zero disables the limit.
+stream_first_content_timeout_ms = 600000
+stream_idle_timeout_ms = 300000
+stream_progress_timeout_ms = 0
+stream_keepalive_interval_ms = 15000
+stream_keepalive_max_silence_ms = 300000
+stream_responses_hold_timeout_ms = 240000
+stream_loop_guard = true
+
+# Optional vision model (`provider/model`) used to describe images for
+# text-only models. Remove or set to "off" to refuse current images.
+vision = "local/qwen3-vl-8b"
+
+# Optional JSONL request history. When unset, history lives in `magpie.db`
+# beside this file. Both store the same metadata-only rows.
+# history_path = 'D:\magpie\history.jsonl'
+
+# Optional: hide groups magpie derives automatically from the catalog.
+# no_auto_groups = false
+# hidden_auto_groups = []
+
+# ---------------------------------------------------------------------------
+# Providers
+# ---------------------------------------------------------------------------
+
+# An OpenAI-compatible chat upstream with several models, key rotation and
+# per-model context windows. `protocol` is chat | responses | anthropic |
+# gemini; `base_url` ends in /v1 for chat/responses, is the root for
+# Anthropic, and ends in /v1beta for Gemini.
+[[provider]]
+id = "deepseek"
+name = "DeepSeek"
+protocol = "chat"
+base_url = "https://api.deepseek.com/v1"
+api_keys = ["sk-REPLACE_ME"]
+models = ["deepseek-chat", "deepseek-reasoner"]
+contexts = { deepseek-chat = 131072, deepseek-reasoner = 131072 }
+outputs = { deepseek-chat = 8192 }
+fallback = ["kimi/moonshot-v1-128k"]
+routing = "rotate"           # order | rotate | usage | free_first | weight
+affinity = "auto"            # auto | session | turn | off
+max_concurrency = 8          # per key; omit or 0 for no limit
+max_rpm = 600                # per key; omit or 0 for no limit
+queue_limit = 64             # queued requests before 429; omit for unbounded
+queue_wait_s = 30            # longest queue wait; omit to wait unboundedly
+
+# A second chat provider with a key pool and weighted rotation. `weights`
+# runs parallel to `api_keys`; a missing or zero entry weighs 1.
+[[provider]]
+id = "kimi"
+name = "Moonshot"
+protocol = "chat"
+base_url = "https://api.moonshot.cn/v1"
+api_keys = ["sk-REPLACE_ME_1", "sk-REPLACE_ME_2"]
+models = ["moonshot-v1-128k"]
+fallback = []
+routing = "weight"
+weights = [3, 1]
+affinity = "auto"
+
+# One provider can expose non-chat models for the retrieval endpoints:
+#   embeddings -> POST /v1/embeddings
+#   rerankers  -> POST /v1/rerank
+#   ocrs       -> POST /v1/ocr
+# These lists are separate from `models`, so agents' chat pickers stay clean.
+[[provider]]
+id = "local"
+name = "Local retrieval + vision"
+protocol = "chat"
+base_url = "http://127.0.0.1:8000/v1"
+api_keys = []
+models = ["qwen3-vl-8b"]
+embeddings = ["bge-m3"]
+rerankers = ["bge-reranker-v2-m3"]
+ocrs = ["paddleocr-vl"]
+
+# Optional per-model capability metadata. Known vendor hosts are prefilled
+# by `provider add`; hand-written providers default to unknown.
+# [provider.capabilities]
+# supported_protocols = ["chat"]
+# streaming = true
+# tools = true
+# vision = true
+
+# ---------------------------------------------------------------------------
+# Groups
+# ---------------------------------------------------------------------------
+
+# A group is one model id agents can pick (`group/daily`) that routes across
+# several provider/model members. The first usable route serves; the rest are
+# fallbacks tried before any reply bytes stream.
+[[group]]
+id = "daily"
+name = "Daily coding"
+routes = [
+  "deepseek/deepseek-chat",
+  "deepseek/deepseek-reasoner",
+  "kimi/moonshot-v1-128k",
+  "local/qwen3-vl-8b",
+]
+weights = [3, 1, 1, 1]
+routing = "weight"           # order | rotate | usage | free_first | weight
+affinity = "auto"            # auto | session | turn | off
+effort = "auto"              # "" leaves the agent's ask; "auto" classifies it
+levels = ["low", "medium", "high"]
+classifier = "deepseek/deepseek-chat"
+patience_s = 120             # seconds to wait while every member is busy
+
+# Rules pick a member before the rest of the group when they match. `tokens`
+# is a minimum request size, `images` matches image turns, and `useEffort`
+# asks that member for a reasoning level.
+[[group.rules]]
+use = "local/qwen3-vl-8b"
+images = true
+
+[[group.rules]]
+use = "deepseek/deepseek-reasoner"
+tokens = 60000
+useEffort = "high"
+
+# ---------------------------------------------------------------------------
+# Selling prices
+# ---------------------------------------------------------------------------
+
+# Prices are USD per million tokens, keyed by `provider/model`. A matching
+# entry is what we charge; when none matches, the upstream list price is
+# used as-is. The console shows our price to users and the upstream price
+# plus margin only to the admin token.
+[pricing.models."deepseek/deepseek-chat"]
+input = 0.27
+output = 1.10
+cache_read = 0.07
+cache_write = 0.0
+
+[pricing.models."kimi/moonshot-v1-128k"]
+input = 0.60
+output = 2.40

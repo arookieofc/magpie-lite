@@ -4924,4 +4924,45 @@ mod loop_guard_config_tests {
             Some(0.5)
         );
     }
+
+    #[test]
+    fn the_shipped_example_parses_and_matches_the_documented_shape() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("config.example.toml");
+        let config = Config::load(&path).expect("config.example.toml should parse");
+
+        let local = config
+            .provider
+            .iter()
+            .find(|p| p.id == "local")
+            .expect("example should ship a `local` provider");
+        assert!(!local.models.is_empty());
+        assert!(!local.embeddings.is_empty());
+        assert!(!local.rerankers.is_empty());
+        assert!(!local.ocrs.is_empty());
+
+        let daily = config
+            .group
+            .iter()
+            .find(|g| g.id == "daily")
+            .expect("example should ship a `daily` group");
+        assert!(!daily.routes.is_empty());
+        assert!(!daily.rules.is_empty());
+
+        // Hosted providers must round-trip their key pool and weights.
+        let kimi = config
+            .provider
+            .iter()
+            .find(|p| p.id == "kimi")
+            .expect("example should ship a `kimi` provider");
+        assert_eq!(kimi.api_keys.len(), 2);
+        assert_eq!(kimi.weights.len(), 2);
+
+        // Both sample sell prices must survive as `provider/model` entries.
+        assert_eq!(config.pricing.models.len(), 2);
+        assert!(config.pricing.models.contains_key("deepseek/deepseek-chat"));
+        assert!(config.pricing.models.contains_key("kimi/moonshot-v1-128k"));
+    }
 }
