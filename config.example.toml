@@ -122,6 +122,11 @@ ocrs = ["paddleocr-vl"]
 # Groups
 # ---------------------------------------------------------------------------
 
+# Beside the groups written here, magpie also serves `group/llm`,
+# `group/embedding`, `group/rerank` and `group/ocr`: each builds from every
+# provider's matching list (`models`, `embeddings`, `rerankers`, `ocrs`) in
+# provider order and appears as soon as that list is not empty.
+
 # A group is one model id agents can pick (`group/daily`) that routes across
 # several provider/model members. The first usable route serves; the rest are
 # fallbacks tried before any reply bytes stream. This is the only fallback

@@ -274,3 +274,11 @@ export interface TraceResponse {
   totals: { requests: number; errors: number; rerouted: number };
   now: number;
 }
+
+export const DEFAULT_GROUP_IDS = new Set(["llm", "embedding", "rerank", "ocr"]);
+export const RETRIEVAL_GROUP_IDS = new Set(["embedding", "rerank", "ocr"]);
+
+export function groupRef(group: { id: string; auto?: boolean; name?: string }): string {
+  if (!DEFAULT_GROUP_IDS.has(group.id) && group.auto && group.name) return `auto/${group.name}`;
+  return `group/${group.id}`;
+}

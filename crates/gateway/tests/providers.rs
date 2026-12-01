@@ -274,7 +274,14 @@ async fn provider_crud_persists_and_changes_live_routing_without_disclosing_keys
         assert_eq!(seen[1].1["model"], "second");
     }
     let catalog = snapshot(&gw, "/v1/models").await;
-    assert_eq!(catalog["data"][0]["id"], "mock/second");
+    let ids: Vec<_> = catalog["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|model| model["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"mock/second"));
+    assert!(ids.contains(&"group/llm"));
     assert_eq!(
         edit(&gw, Method::DELETE, "/config/providers/mock", Value::Null)
             .await

@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import * as api from "../api";
 import type { Config, GroupConfig, ModelsResponse, ProviderConfig, RoutingRule, Stats } from "../types";
+import { DEFAULT_GROUP_IDS, groupRef } from "../types";
 import { Badge, Card, Empty, Field, FormSection, Notice, PageHeader, Sheet, Switch, Tabs } from "./ui";
 import Select from "./Select";
 import { Input, Textarea } from "./Input";
@@ -1202,7 +1203,7 @@ export default function Groups({ config, stats, busy, setBusy, onChanged }: Prop
       ) : (
         <div className="group-grid">
           {visible.map((group) => {
-            const id = group.auto && group.name ? `auto/${group.name}` : `group/${group.id}`;
+            const id = groupRef(group);
             const routes = group.routes ?? [];
             const manual = group.routing === "manual";
             const current = group.pick || routes[0];
@@ -1230,7 +1231,9 @@ export default function Groups({ config, stats, busy, setBusy, onChanged }: Prop
                   </header>
                   <div className="group-badges">
                     <Badge tone="accent">{policyLabel(group.routing || "order", t)}</Badge>
-                    {group.auto ? <Badge>{t("groups.found_badge")}</Badge> : null}
+                    {group.auto ? (
+                      <Badge>{DEFAULT_GROUP_IDS.has(group.id) ? t("groups.default_badge") : t("groups.found_badge")}</Badge>
+                    ) : null}
                     <div className="row-actions">
                       <button type="button" className="icon-btn" disabled={busy}
                         aria-label={t("groups.editAria", { id: group.id })} data-tip={t("common.edit")} onClick={() => openEditor(group)}>
@@ -1319,7 +1322,7 @@ export default function Groups({ config, stats, busy, setBusy, onChanged }: Prop
         >
           <ul className="hidden-list">
             {hiddenGroups.map((group) => {
-              const id = group.auto && group.name ? `auto/${group.name}` : `group/${group.id}`;
+              const id = groupRef(group);
               return (
                 <li key={group.id}>
                   <div>

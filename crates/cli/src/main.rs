@@ -557,7 +557,19 @@ async fn main() -> Result<()> {
                             g.first_token_timeout_ms,
                             patience
                         );
-                        if g.auto {
+                        if g.auto && g.name.is_empty() {
+                            let field = match g.id.as_str() {
+                                "llm" => "models",
+                                "embedding" => "embeddings",
+                                "rerank" => "rerankers",
+                                _ => "ocrs",
+                            };
+                            println!(
+                                "{:<26} default: each provider's {field} in order; `group rm {}` hides it",
+                                "",
+                                cfg.group_public_ref(g),
+                            );
+                        } else if g.auto {
                             println!(
                                 "{:<26} found: one model on {} providers; `group rm {}` hides it",
                                 "",

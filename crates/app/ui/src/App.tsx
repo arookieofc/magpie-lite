@@ -9,6 +9,7 @@ import type {
   TraceResponse,
   VendorPreset,
 } from "./types";
+import { groupRef, RETRIEVAL_GROUP_IDS } from "./types";
 import AppShell from "./components/AppShell";
 import AuthGate from "./components/AuthGate";
 import Sidebar, { type NavItem, type ThemeChoice, type View } from "./components/Sidebar";
@@ -262,7 +263,8 @@ export default function App() {
     }
     for (const group of data.config?.groups ?? []) {
       if (group.hidden) continue;
-      values.add(group.auto && group.name ? `auto/${group.name}` : `group/${group.id}`);
+      if (group.auto && RETRIEVAL_GROUP_IDS.has(group.id)) continue;
+      values.add(groupRef(group));
     }
     return [...values];
   }, [data.config]);

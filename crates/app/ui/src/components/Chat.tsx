@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Bot, Check, Copy, Eraser, MessagesSquare, SendHorizontal, User } from "lucide-react";
 import { post } from "../api";
 import type { Config, ModelsResponse } from "../types";
+import { groupRef, RETRIEVAL_GROUP_IDS } from "../types";
 import Select from "./Select";
 import { useT } from "../i18n";
 
@@ -38,7 +39,8 @@ export default function Chat({
     for (const m of models?.data ?? []) ids.add(m.id);
     for (const g of config?.groups ?? []) {
       if (g.hidden) continue;
-      ids.add(g.auto && g.name ? `auto/${g.name}` : `group/${g.id}`);
+      if (g.auto && RETRIEVAL_GROUP_IDS.has(g.id)) continue;
+      ids.add(groupRef(g));
     }
     return [...ids];
   }, [models, config]);

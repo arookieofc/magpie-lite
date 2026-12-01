@@ -1788,6 +1788,12 @@ fn default_key_cooldown_ms() -> u64 {
     60_000
 }
 
+/// Default groups that collect retrieval models rather than chat ones;
+/// they stay out of `/v1/models` and agents' chat pickers.
+fn is_retrieval_group(id: &str) -> bool {
+    matches!(id, "embedding" | "rerank" | "ocr")
+}
+
 /// The tail of a found group's id: the model id lowercase, every run of
 /// other characters one `-`, none at either end (`Claude Opus 5.5` serves
 /// as `group/auto-claude-opus-5-5`).
@@ -2459,9 +2465,9 @@ impl Config {
     }
 
     /// The ref agents use for a group: a found one is `auto/<model as its
-    /// vendors spell it>`, a hand-made one `group/<id>`.
+    /// vendors spell it>`, a hand-made or default one `group/<id>`.
     pub fn group_public_ref(&self, group: &GroupConfig) -> String {
-        if group.auto && self.auto_refs_on() {
+        if group.auto && !group.name.is_empty() && self.auto_refs_on() {
             format!("auto/{}", group.name)
         } else {
             format!("group/{}", group.id)
@@ -2505,20 +2511,16 @@ impl Config {
     /// they agree on, and the vendor is asked for the id it lists. A
     /// group the user wrote with the same id is theirs, and one they
     /// removed stays hidden until brought back. Retired models leave
-    /// their provider's seat only.
+    /// their provider's seat only. The fixed default groups (`llm`,
+    /// `embedding`, `rerank`, `ocr`) are listed too, each built from the
+    /// providers' matching model lists, even while finding is off.
     pub fn auto_groups(&self) -> Vec<GroupConfig> {
-        if self.no_auto_groups {
-            return Vec::new();
-        }
         self.derived_groups(false)
     }
 
     /// Found groups the user removed but could bring back: still served
     /// by several providers, not theirs, shown last for restoration.
     pub fn hidden_found_groups(&self) -> Vec<GroupConfig> {
-        if self.no_auto_groups {
-            return Vec::new();
-        }
         self.derived_groups(true)
     }
 
@@ -2584,29 +2586,83 @@ impl Config {
             .collect()
     }
 
-    /// Every group magpie found, before hiding: `hidden_only` keeps just
-    /// the removed ones.
+    /// Every group magpie composed, before hiding: the found ones plus the
+    /// fixed category groups (`llm`, `embedding`, `rerank`, `ocr`) whose
+    /// routes come from each provider's matching model list. `hidden_only`
+    /// keeps just the removed ones.
     fn derived_groups(&self, hidden_only: bool) -> Vec<GroupConfig> {
         let mut out = Vec::new();
-        for (key, seats) in self.found_seats() {
-            if seats.len() < 2 {
-                continue;
+        if !self.no_auto_groups {
+            for (key, seats) in self.found_seats() {
+                if seats.len() < 2 {
+                    continue;
+                }
+                let id = format!("auto-{}", auto_slug(&key));
+                if self.group.iter().any(|g| g.id == id) {
+                    continue;
+                }
+                let hidden = self.hidden_auto_groups.iter().any(|h| h == &id);
+                if hidden != hidden_only {
+                    continue;
+                }
+                out.push(GroupConfig {
+                    id,
+                    name: seats[0].1.clone(),
+                    routes: seats
+                        .iter()
+                        .map(|(pid, model)| format!("{pid}/{model}"))
+                        .collect(),
+                    rules: Vec::new(),
+                    classifier: String::new(),
+                    effort: String::new(),
+                    levels: Vec::new(),
+                    pick: String::new(),
+                    auto: true,
+                    weights: Vec::new(),
+                    routing: RoutingPolicy::default(),
+                    first_token_timeout_ms: 0,
+                    affinity: Affinity::default(),
+                    patience_s: None,
+                });
             }
-            let id = format!("auto-{}", auto_slug(&key));
+        }
+        let now = std::time::SystemTime::now();
+        for id in ["llm", "embedding", "rerank", "ocr"] {
             if self.group.iter().any(|g| g.id == id) {
                 continue;
             }
-            let hidden = self.hidden_auto_groups.iter().any(|h| h == &id);
+            let hidden = self.hidden_auto_groups.iter().any(|h| h == id);
             if hidden != hidden_only {
                 continue;
             }
+            let mut routes = Vec::new();
+            for p in &self.provider {
+                let listed: &[String] = match id {
+                    "llm" => &p.models,
+                    "embedding" => &p.embeddings,
+                    "rerank" => &p.rerankers,
+                    _ => &p.ocrs,
+                };
+                for model in listed {
+                    if model.is_empty() {
+                        continue;
+                    }
+                    if id == "llm" && crate::retired::is_retired(&p.id, model, now) {
+                        continue;
+                    }
+                    let route = format!("{}/{}", p.id, model);
+                    if !routes.iter().any(|seen| seen == &route) {
+                        routes.push(route);
+                    }
+                }
+            }
+            if routes.is_empty() {
+                continue;
+            }
             out.push(GroupConfig {
-                id,
-                name: seats[0].1.clone(),
-                routes: seats
-                    .iter()
-                    .map(|(pid, model)| format!("{pid}/{model}"))
-                    .collect(),
+                id: id.to_owned(),
+                name: String::new(),
+                routes,
                 rules: Vec::new(),
                 classifier: String::new(),
                 effort: String::new(),
@@ -2808,7 +2864,11 @@ impl Config {
     pub fn catalog(&self) -> Vec<(String, String)> {
         let mut out = Vec::new();
         let auto = self.auto_groups();
-        for g in self.group.iter().chain(auto.iter()) {
+        for g in self
+            .group
+            .iter()
+            .chain(auto.iter().filter(|g| !is_retrieval_group(&g.id)))
+        {
             out.push((self.group_public_ref(g), g.label().to_owned()));
         }
         for p in &self.provider {
@@ -4208,7 +4268,11 @@ affinity = "session"
             ..Config::default()
         };
         // Only the shared model is found, in provider order, both seats.
-        let auto = config.auto_groups();
+        let auto: Vec<_> = config
+            .auto_groups()
+            .into_iter()
+            .filter(|g| g.id.starts_with("auto-"))
+            .collect();
         assert_eq!(auto.len(), 1);
         let found = &auto[0];
         assert_eq!(found.id, "auto-same");
@@ -4244,6 +4308,55 @@ affinity = "session"
     }
 
     #[test]
+    fn default_groups_track_each_provider_model_list() {
+        let mut config = Config {
+            provider: vec![
+                found_provider("a", &["chat-a"]),
+                found_provider("b", &["chat-b"]),
+            ],
+            ..Config::default()
+        };
+        config.provider[0].embeddings = vec!["embed-a".into()];
+        config.provider[1].rerankers = vec!["rank-b".into()];
+        config.provider[1].ocrs = vec!["ocr-b".into()];
+
+        let auto = config.auto_groups();
+        let find = |id: &str| auto.iter().find(|g| g.id == id).unwrap();
+        assert_eq!(find("llm").routes, vec!["a/chat-a", "b/chat-b"]);
+        assert_eq!(find("embedding").routes, vec!["a/embed-a"]);
+        assert_eq!(find("rerank").routes, vec!["b/rank-b"]);
+        assert_eq!(find("ocr").routes, vec!["b/ocr-b"]);
+        assert!(find("ocr").auto && find("ocr").name.is_empty());
+        assert_eq!(config.group_public_ref(find("ocr")), "group/ocr");
+        assert!(config.catalog().iter().any(|(id, _)| id == "group/llm"));
+        assert!(!config.catalog().iter().any(|(id, _)| id == "group/ocr"));
+        assert_eq!(config.resolve("group/llm").unwrap().0.id, "a");
+        let (provider, model) = config
+            .resolve_retrieval("group/ocr", crate::serves::Serves::Ocr)
+            .unwrap();
+        assert_eq!((provider.id.as_str(), model.as_str()), ("b", "ocr-b"));
+
+        // A user group with a default id wins; hiding removes it from the
+        // served list but still offers it back.
+        let mut owned = config.clone();
+        let mut mine = find("ocr").clone();
+        mine.auto = false;
+        mine.routes = vec!["a/chat-a".into()];
+        owned.group.push(mine);
+        assert!(!owned.auto_groups().iter().any(|g| g.id == "ocr"));
+        assert_eq!(owned.group("ocr").unwrap().routes, vec!["a/chat-a"]);
+        let mut hidden = config.clone();
+        hidden.hidden_auto_groups = vec!["rerank".into()];
+        assert!(!hidden.auto_groups().iter().any(|g| g.id == "rerank"));
+        assert!(
+            hidden
+                .hidden_found_groups()
+                .iter()
+                .any(|g| g.id == "rerank")
+        );
+    }
+
+    #[test]
     fn vendors_spelling_one_model_apart_share_its_found_group() {
         let config = Config {
             provider: vec![
@@ -4254,7 +4367,11 @@ affinity = "session"
         };
         // One group, under the agreed id, named for the first spelling,
         // each seat keeping the id its vendor lists.
-        let auto = config.auto_groups();
+        let auto: Vec<_> = config
+            .auto_groups()
+            .into_iter()
+            .filter(|g| g.id.starts_with("auto-"))
+            .collect();
         assert_eq!(auto.len(), 1);
         assert_eq!(auto[0].id, "auto-claude-opus-5-5");
         assert_eq!(auto[0].name, "Claude Opus 5.5");
@@ -4337,7 +4454,7 @@ affinity = "session"
             affinity: Default::default(),
             patience_s: None,
         });
-        assert!(owned.auto_groups().is_empty());
+        assert!(owned.auto_groups().iter().all(|g| g.id != "auto-same"));
         let theirs = owned.group("auto-same").unwrap();
         assert!(!theirs.auto);
         assert_eq!(theirs.routes, vec!["a/same".to_owned()]);
@@ -4355,7 +4472,7 @@ affinity = "session"
             no_auto_groups: false,
             ..Config::default()
         };
-        assert!(hidden.auto_groups().is_empty());
+        assert!(hidden.auto_groups().iter().all(|g| g.id != "auto-same"));
         assert!(hidden.group("auto-same").is_none());
         assert!(hidden.resolve("group/auto-same").is_none());
         assert!(hidden.resolve("auto/same").is_none());
@@ -4379,7 +4496,7 @@ affinity = "session"
         assert!(last.auto && last.hidden);
         // Saving any group with its id unhides it.
         hidden.hidden_auto_groups.retain(|id| id != "auto-same");
-        assert_eq!(hidden.auto_groups().len(), 1);
+        assert!(hidden.auto_groups().iter().any(|g| g.id == "auto-same"));
     }
 
     #[test]
@@ -4390,13 +4507,15 @@ affinity = "session"
                 found_provider("b", &["same"]),
             ]
         };
-        // Off, nothing found is listed, hidden, or catalogued.
+        // Off, nothing found is listed, hidden, or catalogued; the default
+        // category groups still are.
         let off = Config {
             provider: providers(),
             no_auto_groups: true,
             ..Config::default()
         };
-        assert!(off.auto_groups().is_empty());
+        assert!(off.auto_groups().iter().all(|g| !g.id.starts_with("auto-")));
+        assert!(off.auto_groups().iter().any(|g| g.id == "llm"));
         assert!(off.hidden_found_groups().is_empty());
         assert!(off.group("auto-same").is_none());
         assert!(off.found_group("same").is_none());
