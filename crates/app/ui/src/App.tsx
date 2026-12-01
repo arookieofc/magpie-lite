@@ -34,6 +34,25 @@ import { PageHeader } from "./components/ui";
 
 const VIEWS: View[] = ["overview", "gateway", "providers", "groups", "requests", "chat"];
 const THEME_KEY = "magpie-theme";
+const TOKEN_KEY = "magpie-local-token";
+
+/// The token outlives a tab so a reload keeps the caller signed in. Older
+/// builds kept it in sessionStorage; move that one across on first load.
+function storedToken(): string {
+  try {
+    const persisted = localStorage.getItem(TOKEN_KEY);
+    if (persisted) return persisted;
+    const legacy = sessionStorage.getItem(TOKEN_KEY);
+    if (legacy) {
+      localStorage.setItem(TOKEN_KEY, legacy);
+      sessionStorage.removeItem(TOKEN_KEY);
+      return legacy;
+    }
+    return "";
+  } catch {
+    return "";
+  }
+}
 const COLLAPSE_KEY = "magpie-sidenav-collapsed";
 
 function viewFromHash(): View {
@@ -72,9 +91,7 @@ export interface StatsRange {
 
 export default function App() {
   const [healthy, setHealthy] = useState<boolean | null>(null);
-  const [localToken, setLocalToken] = useState(() => {
-    try { return sessionStorage.getItem("magpie-local-token") ?? ""; } catch { return ""; }
-  });
+  const [localToken, setLocalToken] = useState(storedToken);
   const [authError, setAuthError] = useState(false);
   const [data, setData] = useState<GatewayData>({
     stats: null,
@@ -308,8 +325,12 @@ export default function App() {
 
   useEffect(() => {
     try {
-      if (localToken) sessionStorage.setItem("magpie-local-token", localToken);
-      else sessionStorage.removeItem("magpie-local-token");
+      if (localToken) {
+        localStorage.setItem(TOKEN_KEY, localToken);
+      } else {
+        localStorage.removeItem(TOKEN_KEY);
+      }
+      sessionStorage.removeItem(TOKEN_KEY);
     } catch { /* storage unavailable */ }
   }, [localToken]);
 
