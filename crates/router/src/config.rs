@@ -2512,8 +2512,9 @@ impl Config {
     /// group the user wrote with the same id is theirs, and one they
     /// removed stays hidden until brought back. Retired models leave
     /// their provider's seat only. The fixed default groups (`llm`,
-    /// `embedding`, `rerank`, `ocr`) are listed too, each built from the
-    /// providers' matching model lists, even while finding is off.
+    /// `embedding`, `rerank`, `ocr`) are always listed, each built from the
+    /// providers' matching model lists and empty until one fills them,
+    /// even while finding is off.
     pub fn auto_groups(&self) -> Vec<GroupConfig> {
         self.derived_groups(false)
     }
@@ -2655,9 +2656,6 @@ impl Config {
                         routes.push(route);
                     }
                 }
-            }
-            if routes.is_empty() {
-                continue;
             }
             out.push(GroupConfig {
                 id: id.to_owned(),
@@ -2864,11 +2862,10 @@ impl Config {
     pub fn catalog(&self) -> Vec<(String, String)> {
         let mut out = Vec::new();
         let auto = self.auto_groups();
-        for g in self
-            .group
-            .iter()
-            .chain(auto.iter().filter(|g| !is_retrieval_group(&g.id)))
-        {
+        for g in self.group.iter().chain(
+            auto.iter()
+                .filter(|g| !is_retrieval_group(&g.id) && !g.routes.is_empty()),
+        ) {
             out.push((self.group_public_ref(g), g.label().to_owned()));
         }
         for p in &self.provider {
@@ -4354,6 +4351,22 @@ affinity = "session"
                 .iter()
                 .any(|g| g.id == "rerank")
         );
+
+        // A default group stays listed with no routes until a provider
+        // fills its list; it never enters the chat catalog that way.
+        let chat_only = Config {
+            provider: vec![found_provider("a", &["chat-a"])],
+            ..Config::default()
+        };
+        let auto = chat_only.auto_groups();
+        for id in ["embedding", "rerank", "ocr"] {
+            let group = auto.iter().find(|g| g.id == id).unwrap();
+            assert!(group.routes.is_empty());
+            assert!(chat_only.group(id).is_some());
+        }
+        assert!(chat_only.resolve("group/ocr").is_none());
+        assert!(chat_only.catalog().iter().any(|(id, _)| id == "group/llm"));
+        assert!(!chat_only.catalog().iter().any(|(id, _)| id == "group/ocr"));
     }
 
     #[test]

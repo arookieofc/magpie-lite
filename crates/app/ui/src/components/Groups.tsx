@@ -29,6 +29,13 @@ type GroupTab = "routes" | "rules" | "timing";
 
 const RULE_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 const RULE_DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+
+function defaultField(id: string): string {
+  if (id === "llm") return "models";
+  if (id === "embedding") return "embeddings";
+  if (id === "rerank") return "rerankers";
+  return "ocrs";
+}
 const RULE_CLOCK = /^([01]?\d|2[0-3]):[0-5]\d$/;
 const LEVELS = ["low", "medium", "high", "xhigh", "max"];
 
@@ -1284,7 +1291,11 @@ export default function Groups({ config, stats, busy, setBusy, onChanged }: Prop
                     })}
                   </ol>
                 ) : (
-                  <p className="text-muted">{t("groups.noRoutesCard")}</p>
+                  <p className="text-muted">
+                    {DEFAULT_GROUP_IDS.has(group.id)
+                      ? t("groups.defaultEmpty", { field: defaultField(group.id) })
+                      : t("groups.noRoutesCard")}
+                  </p>
                 )}
 
                 <p className="group-meta">{meta.join(" · ")}</p>

@@ -777,6 +777,7 @@ export const en = {
   "groups.bringBack": "Bring back",
   "groups.bringBackAria": "Bring back group {id}",
   "groups.noRoutesCard": "No routes",
+  "groups.defaultEmpty": "No models yet. Add one to any provider's {field} and it joins this group automatically.",
   "groups.ruleN": "Rule {n} {kind} {member}{conds}",
   "groups.rulePauses": "pauses",
   "groups.ruleSends": "sends first to",

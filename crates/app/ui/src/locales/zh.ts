@@ -777,6 +777,7 @@ export const zh = {
   "groups.bringBack": "找回",
   "groups.bringBackAria": "找回分组 {id}",
   "groups.noRoutesCard": "暂无路由",
+  "groups.defaultEmpty": "还没有模型。在任一提供商的 {field} 中添加后会自动加入该分组。",
   "groups.ruleN": "规则 {n}{kind}{member}{conds}",
   "groups.rulePauses": "暂停",
   "groups.ruleSends": "先发给",
