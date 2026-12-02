@@ -18,7 +18,7 @@ default:
   interruptible: true
 
 .rust:
-  image: rust:1.99.1-bookworm
+  image: &rust-image rust:1.99.1-bookworm
   variables:
     CARGO_HOME: "$CI_PROJECT_DIR/.cargo-ci"
   cache:
@@ -93,13 +93,10 @@ linux-release-external:
     BINARY: magpie-external
 
 .deploy-external:
-  image: debian:bookworm-slim
+  image: *rust-image
   stage: deploy
   interruptible: false
   needs: [linux-release-external]
-  before_script:
-    - apt-get update -qq
-    - apt-get install -y --no-install-recommends openssh-client
   script:
     - bash deploy/gitlab/upload-release.sh "$CI_COMMIT_SHA"
   timeout: 10m
