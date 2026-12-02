@@ -3,9 +3,10 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use magpie_gateway::{
-    Affinity, Config, GroupConfig, Protocol, ProviderConfig, RoutingPolicy, Rule, config_path,
-    presets,
+    AccountConfig, Affinity, Config, GroupConfig, Protocol, ProviderConfig, Role, RoutingPolicy,
+    Rule, config_path, presets,
 };
+use std::io::Read;
 
 #[derive(Parser)]
 #[command(
@@ -64,6 +65,38 @@ enum Command {
         #[command(subcommand)]
         command: SecretsCommand,
     },
+    /// Manage the console's password accounts from the config file.
+    Account {
+        #[command(subcommand)]
+        command: AccountCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum AccountCommand {
+    /// Create a password account, or update an existing one's role and password.
+    Add {
+        /// 1-40 ASCII letters, digits, '-', or '_'; the console's reserved
+        /// names (`admin`, `gateway`, `unknown`, `magpie`) stay unavailable.
+        name: String,
+        /// What the account may do: admin (everything) or user (chat and read).
+        #[arg(long, default_value = "user", value_parser = ["admin", "user"])]
+        role: String,
+        /// Read the password from stdin instead of prompting twice.
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Reset an existing account's password, keeping its role.
+    Passwd {
+        name: String,
+        /// Read the password from stdin instead of prompting twice.
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// List password accounts (names and roles only, never secrets).
+    List,
+    /// Remove a password account and its stored hash.
+    Rm { name: String },
 }
 
 #[derive(Subcommand)]
@@ -277,6 +310,37 @@ fn save_config(path: &std::path::Path, config: &Config) -> Result<()> {
     };
     config.save_merged(path, revision)?;
     Ok(())
+}
+
+/// Read a new account password, hashing it the same way the console does.
+///
+/// Interactive input is hidden and confirmed by a second entry; `--password-stdin`
+/// takes the whole stream minus its trailing newline, for password managers.
+fn read_new_password(from_stdin: bool) -> Result<String> {
+    let password = if from_stdin {
+        let mut buffer = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buffer)
+            .context("reading the password from stdin")?;
+        buffer.trim_end_matches(['\r', '\n']).to_owned()
+    } else {
+        let first = rpassword::prompt_password("password: ")?;
+        let again = rpassword::prompt_password("confirm password: ")?;
+        if first != again {
+            anyhow::bail!("the passwords do not match");
+        }
+        first
+    };
+    magpie_gateway::password::validate(&password).map_err(|error| anyhow::anyhow!(error))?;
+    Ok(password)
+}
+
+fn parse_role(value: &str) -> Result<Role> {
+    match value {
+        "admin" => Ok(Role::Admin),
+        "user" => Ok(Role::User),
+        other => anyhow::bail!("--role takes `admin` or `user`, not `{other}`"),
+    }
 }
 
 fn provider_path(cli: &Option<std::path::PathBuf>) -> Result<std::path::PathBuf> {
@@ -822,6 +886,84 @@ async fn main() -> Result<()> {
                     println!(
                         "restored {} from its backup; the bad blob was quarantined aside",
                         path.display()
+                    );
+                }
+            }
+        }
+        Command::Account { command } => {
+            let path = provider_path(&cli.config)?;
+            match command {
+                AccountCommand::Add {
+                    name,
+                    role,
+                    password_stdin,
+                } => {
+                    let role = parse_role(&role)?;
+                    let password = read_new_password(password_stdin)?;
+                    let hash = magpie_gateway::password::hash(&password)?;
+                    let mut cfg = Config::load_merged(&path)?;
+                    let created = !cfg.accounts.iter().any(|account| account.name == name);
+                    match cfg.accounts.iter_mut().find(|account| account.name == name) {
+                        Some(account) => {
+                            account.role = role;
+                            account.password_hash = hash;
+                            account.password.clear();
+                        }
+                        None => cfg.accounts.push(AccountConfig {
+                            name: name.clone(),
+                            password_hash: hash,
+                            password: String::new(),
+                            role,
+                        }),
+                    }
+                    cfg.validate_accounts_complete()?;
+                    save_config(&path, &cfg)?;
+                    println!(
+                        "{} password account `{name}` ({}) in {}",
+                        if created { "created" } else { "updated" },
+                        role.as_str(),
+                        path.display()
+                    );
+                }
+                AccountCommand::Passwd {
+                    name,
+                    password_stdin,
+                } => {
+                    let password = read_new_password(password_stdin)?;
+                    let hash = magpie_gateway::password::hash(&password)?;
+                    let mut cfg = Config::load_merged(&path)?;
+                    let Some(account) =
+                        cfg.accounts.iter_mut().find(|account| account.name == name)
+                    else {
+                        anyhow::bail!("no password account `{name}` in {}", path.display());
+                    };
+                    account.password_hash = hash;
+                    account.password.clear();
+                    save_config(&path, &cfg)?;
+                    println!("reset the password for `{name}`");
+                }
+                AccountCommand::List => {
+                    let cfg = Config::load_merged(&path)?;
+                    if cfg.accounts.is_empty() {
+                        println!(
+                            "no password accounts; create one: magpie-lite account add <name> --role admin"
+                        );
+                        return Ok(());
+                    }
+                    for account in &cfg.accounts {
+                        println!("{:<20} {}", account.name, account.role.as_str());
+                    }
+                }
+                AccountCommand::Rm { name } => {
+                    let mut cfg = Config::load_merged(&path)?;
+                    let before = cfg.accounts.len();
+                    cfg.accounts.retain(|account| account.name != name);
+                    if cfg.accounts.len() == before {
+                        anyhow::bail!("no password account `{name}` in {}", path.display());
+                    }
+                    save_config(&path, &cfg)?;
+                    println!(
+                        "removed password account `{name}`; sign-ins already open stay until the gateway restarts"
                     );
                 }
             }

@@ -2122,6 +2122,28 @@ impl Config {
         Ok(())
     }
 
+    /// Replace a hand-edited plaintext `password` with its Argon2id hash.
+    ///
+    /// A TOML `password` is how accounts are configured without the console:
+    /// it is hashed here and dropped, so saving the configuration writes the
+    /// hash to `secrets.enc` and leaves only `name` and `role` in the TOML.
+    /// A `password` wins over a `password_hash` on the same account.
+    /// Returns whether anything changed, so the caller knows it must save.
+    pub fn absorb_plaintext_account_passwords(&mut self) -> anyhow::Result<bool> {
+        let mut changed = false;
+        for account in &mut self.accounts {
+            if account.password.is_empty() {
+                continue;
+            }
+            crate::password::validate(&account.password)
+                .map_err(|error| anyhow::anyhow!("account `{}`: {error}", account.name))?;
+            account.password_hash = crate::password::hash(&account.password)?;
+            account.password.clear();
+            changed = true;
+        }
+        Ok(changed)
+    }
+
     /// Password account names and hashes must be well-formed, unique, and
     /// distinct from named tokens. Empty hashes are allowed in the plaintext
     /// TOML because the real value lives in the encrypted sibling blob.
@@ -2351,7 +2373,7 @@ impl Config {
         if self
             .accounts
             .iter()
-            .any(|account| !account.password_hash.is_empty())
+            .any(|account| !account.password_hash.is_empty() || !account.password.is_empty())
         {
             return true;
         }
@@ -2406,10 +2428,18 @@ impl Config {
                 }
                 None => config,
             };
+            // A hand-edited `password` wins over the stored hash, and must
+            // reach the blob before the plaintext leaves the TOML.
+            let mut merged = merged;
+            let absorbed = merged.absorb_plaintext_account_passwords()?;
             // The admin token lives in the blob, so the TOML check cannot
             // see it; the merged pair is what runs.
             merged.validate_tokens_complete()?;
             merged.validate_accounts_complete()?;
+            if absorbed {
+                let revision = Self::persisted_revision(path).unwrap_or(1);
+                merged.save_merged(path, revision)?;
+            }
             return Ok(merged);
         }
         if !path.exists() || !config.has_secrets() {
@@ -2423,6 +2453,8 @@ impl Config {
                 path.display()
             )
         })?;
+        let mut config = config;
+        config.absorb_plaintext_account_passwords()?;
         let (stripped, secrets) = config.split_secrets();
         crate::secrets::save_secrets(&secrets_path, &machine, &secrets).map_err(|error| {
             anyhow::anyhow!(
@@ -5201,6 +5233,7 @@ mod loop_guard_config_tests {
         config.accounts = vec![AccountConfig {
             name: "ops".into(),
             password_hash: "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA".into(),
+            password: String::new(),
             role: Role::Admin,
         }];
         config.validate_accounts_complete().unwrap();
@@ -5252,6 +5285,101 @@ mod loop_guard_config_tests {
     }
 
     #[test]
+    fn a_plaintext_toml_password_is_hashed_and_moved_into_the_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+[[accounts]]
+name = "alice"
+password = "correct horse battery staple"
+role = "admin"
+"#,
+        )
+        .unwrap();
+        assert!(Config::load(&path).unwrap().has_secrets());
+
+        let merged = Config::load_merged(&path).unwrap();
+        assert_eq!(merged.accounts[0].name, "alice");
+        assert!(merged.accounts[0].password.is_empty());
+        assert!(merged.accounts[0].password_hash.starts_with("$argon2id$"));
+        assert!(crate::password::verify(
+            &merged.accounts[0].password_hash,
+            "correct horse battery staple"
+        ));
+
+        // The plaintext leaves the TOML and the hash lands in the blob.
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("correct horse battery staple"));
+        assert!(!text.contains("argon2id"));
+        assert!(crate::secrets::secrets_path_for(&path).exists());
+
+        // A later load still signs in with the same password.
+        let again = Config::load_merged(&path).unwrap();
+        assert!(crate::password::verify(
+            &again.accounts[0].password_hash,
+            "correct horse battery staple"
+        ));
+    }
+
+    #[test]
+    fn a_toml_password_replaces_the_stored_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+[[accounts]]
+name = "alice"
+password = "a first passphrase here"
+role = "user"
+"#,
+        )
+        .unwrap();
+        Config::load_merged(&path).unwrap();
+
+        std::fs::write(
+            &path,
+            r#"
+[[accounts]]
+name = "alice"
+password = "a second passphrase here"
+role = "user"
+"#,
+        )
+        .unwrap();
+        let merged = Config::load_merged(&path).unwrap();
+        assert!(crate::password::verify(
+            &merged.accounts[0].password_hash,
+            "a second passphrase here"
+        ));
+        assert!(!crate::password::verify(
+            &merged.accounts[0].password_hash,
+            "a first passphrase here"
+        ));
+    }
+
+    #[test]
+    fn a_short_toml_password_is_refused_and_nothing_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+[[accounts]]
+name = "alice"
+password = "short"
+"#,
+        )
+        .unwrap();
+        let error = Config::load_merged(&path).unwrap_err().to_string();
+        assert!(error.contains("at least 10 characters"), "{error}");
+        assert!(!crate::secrets::secrets_path_for(&path).exists());
+        assert!(std::fs::read_to_string(&path).unwrap().contains("short"));
+    }
+
+    #[test]
     fn account_hashes_round_trip_through_the_secrets_blob() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -5259,6 +5387,7 @@ mod loop_guard_config_tests {
         config.accounts = vec![AccountConfig {
             name: "alice".into(),
             password_hash: "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA".into(),
+            password: String::new(),
             role: Role::User,
         }];
         config.save_merged(&path, 4).unwrap();

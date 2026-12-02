@@ -130,8 +130,25 @@ tokens (`/config/tokens`).
 
 The console also supports ordinary account/password logins. Sign in once with
 the gateway or admin token, open **Groups → Password accounts**, and create an
-account with a role. The account can then use the **Account** tab on the login
-screen, or exchange its password for a session token:
+account with a role. Accounts can be managed from the terminal instead, which
+works without a running console:
+
+```sh
+magpie-lite account add alice --role admin   # prompts twice, input hidden
+magpie-lite account passwd alice             # reset, keeping the role
+magpie-lite account list
+magpie-lite account rm alice
+echo "$PASSWORD" | magpie-lite account add bob --role user --password-stdin
+```
+
+Hand-edited TOML works too: write a plaintext `password` under
+`[[accounts]]`, and the next `serve` (or any `magpie-lite` command) hashes it,
+moves the hash into `secrets.enc`, and removes the plaintext from the file.
+Passwords must be 10–256 characters with no control characters; a TOML
+`password` replaces the stored hash for that account.
+
+The account can then use the **Account** tab on the login screen, or exchange
+its password for a session token:
 
 ```http
 POST /auth/login

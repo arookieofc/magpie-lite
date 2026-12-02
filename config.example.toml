@@ -50,16 +50,16 @@ admin_token = "change-me-admin"
 # token = "REPLACE_ME_TOO"
 # role = "admin"
 
-# Password accounts are normally created in the console while signed in with
-# the gateway/admin token: open Groups -> Password accounts. The account then
-# signs in at the console with its name and password, or through
-# `POST /auth/login`. Passwords are Argon2id-hashed and the hash moves into
-# `secrets.enc`; it is never shown by the API or written to this TOML.
+# Password accounts can be created in the console (Groups -> Password accounts),
+# from the CLI (`magpie-lite account add alice --role admin`, which prompts for
+# the password), or right here. A plaintext `password` is hashed on the next
+# load and moved into `secrets.enc`; the TOML keeps only the name and role, and
+# the password is never shown by the API or written back to this file.
 #
 # [[accounts]]
 # name = "alice"
 # role = "user"      # user (default) | admin
-# password_hash = "..."  # managed by the console; leave out of hand edits
+# password = "choose-a-long-password"  # hashed on load, then removed here
 
 # Provider used when a bare model id is owned by several providers.
 default_provider = "deepseek"

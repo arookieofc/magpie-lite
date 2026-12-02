@@ -1215,6 +1215,7 @@ async fn create_account(
     let account = crate::auth::AccountConfig {
         name,
         password_hash,
+        password: String::new(),
         role: body.role,
     };
     let change = move |config: &mut Config| {

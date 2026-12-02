@@ -106,6 +106,11 @@ pub struct AccountConfig {
     /// Argon2id PHC string; empty in plaintext TOML once secrets are split.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub password_hash: String,
+    /// Plaintext password from a hand-edited TOML. It is hashed on load and
+    /// never written back: the hash moves into `secrets.enc` and this field
+    /// is dropped from the file.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password: String,
     /// What the signed-in account may do; defaults to `user`.
     #[serde(default)]
     pub role: Role,
