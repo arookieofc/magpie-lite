@@ -9,6 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use rusqlite::{Connection, params};
@@ -19,7 +20,7 @@ const KEEP_REQUESTS: u64 = 5_000;
 /// Current `magpie.db` schema version, stored in `kv.schema_version`.
 /// Bump alongside a new `migrate_step`, never in place: `open` refuses
 /// a newer version instead of guessing, and migrates older ones forward.
-const CURRENT_SCHEMA_VERSION: i64 = 1;
+const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 /// The database file for a resolved config location: `magpie.db` in the
 /// same directory as the config, so config, affinity and history travel
@@ -81,6 +82,18 @@ fn migrate_schema(conn: &Connection) -> anyhow::Result<i64> {
     }
     while version < CURRENT_SCHEMA_VERSION {
         version += 1;
+        match version {
+            // User balances, in USD. A row means the caller is metered;
+            // no row means unlimited (the pre-balance behaviour).
+            2 => conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS balances(
+                    name TEXT PRIMARY KEY,
+                    amount REAL NOT NULL,
+                    updated_ms INTEGER NOT NULL
+                );",
+            )?,
+            _ => {}
+        }
     }
     conn.execute(
         "INSERT INTO kv(k, v) VALUES ('schema_version', ?1)
@@ -105,6 +118,33 @@ pub struct RequestRow {
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub body_json: String,
+}
+
+/// One metered caller's balance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BalanceRow {
+    pub name: String,
+    pub amount: f64,
+    pub updated_ms: i64,
+}
+
+/// What a pre-request balance hold did.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Hold {
+    /// The caller has no balance row and is not metered.
+    Unmetered,
+    /// `amount` USD was taken up front; settle the real cost at the end.
+    Held(f64),
+    /// The caller is metered and has less than the hold.
+    Insufficient { available: f64 },
+}
+
+fn unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_millis()
+        .min(i64::MAX as u128) as i64
 }
 
 impl Store {
@@ -276,6 +316,161 @@ impl Store {
         Ok(())
     }
 
+    /// A named caller's remaining balance in USD; `None` when the caller
+    /// has no row and is therefore unmetered.
+    pub fn balance_of(&self, name: &str) -> anyhow::Result<Option<f64>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
+        let mut stmt = conn.prepare("SELECT amount FROM balances WHERE name = ?1")?;
+        let mut rows = stmt.query(params![name])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(row.get(0)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Set a caller's balance to `amount`, creating the row (and therefore
+    /// metering the caller) when absent. Returns the stored amount.
+    pub fn set_balance(&self, name: &str, amount: f64) -> anyhow::Result<f64> {
+        if !amount.is_finite() {
+            anyhow::bail!("balance must be finite");
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
+        conn.execute(
+            "INSERT INTO balances(name, amount, updated_ms) VALUES (?1, ?2, ?3)
+             ON CONFLICT(name) DO UPDATE SET amount = excluded.amount, updated_ms = excluded.updated_ms",
+            params![name, amount, unix_ms()],
+        )?;
+        Ok(amount)
+    }
+
+    /// Add `delta` to a caller's balance (creating the row when absent) and
+    /// return the new amount.
+    pub fn add_balance(&self, name: &str, delta: f64) -> anyhow::Result<f64> {
+        if !delta.is_finite() {
+            anyhow::bail!("balance change must be finite");
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
+        conn.execute(
+            "INSERT INTO balances(name, amount, updated_ms) VALUES (?1, ?2, ?3)
+             ON CONFLICT(name) DO UPDATE SET amount = amount + excluded.amount, updated_ms = excluded.updated_ms",
+            params![name, delta, unix_ms()],
+        )?;
+        let amount: f64 = conn.query_row(
+            "SELECT amount FROM balances WHERE name = ?1",
+            params![name],
+            |row| row.get(0),
+        )?;
+        Ok(amount)
+    }
+
+    /// Remove a caller's balance row, which makes the caller unmetered again.
+    /// Returns whether a row existed.
+    pub fn remove_balance(&self, name: &str) -> anyhow::Result<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
+        Ok(conn.execute("DELETE FROM balances WHERE name = ?1", params![name])? > 0)
+    }
+
+    /// Take `amount` from a caller's balance before a request runs, in one
+    /// transaction so two concurrent requests cannot both pass the check.
+    pub fn hold_balance(&self, name: &str, amount: f64) -> anyhow::Result<Hold> {
+        if !amount.is_finite() || amount < 0.0 {
+            anyhow::bail!("balance hold must be finite and at least 0");
+        }
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
+        let tx = conn.transaction()?;
+        let available: Option<f64> = {
+            let mut stmt = tx.prepare("SELECT amount FROM balances WHERE name = ?1")?;
+            let mut rows = stmt.query(params![name])?;
+            match rows.next()? {
+                Some(row) => Some(row.get(0)?),
+                None => None,
+            }
+        };
+        let Some(available) = available else {
+            tx.rollback()?;
+            return Ok(Hold::Unmetered);
+        };
+        if available < amount {
+            tx.rollback()?;
+            return Ok(Hold::Insufficient { available });
+        }
+        tx.execute(
+            "UPDATE balances SET amount = amount - ?2, updated_ms = ?3 WHERE name = ?1",
+            params![name, amount, unix_ms()],
+        )?;
+        tx.commit()?;
+        Ok(Hold::Held(amount))
+    }
+
+    /// Finish a held request: add back the hold and take the actual cost.
+    /// The result may go negative when actual usage exceeded the hold.
+    /// Returns the new amount, or `None` if the row disappeared.
+    pub fn settle_balance(
+        &self,
+        name: &str,
+        held: f64,
+        actual: f64,
+    ) -> anyhow::Result<Option<f64>> {
+        if !held.is_finite() || !actual.is_finite() {
+            anyhow::bail!("balance settlement must be finite");
+        }
+        let delta = held - actual;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
+        let changed = conn.execute(
+            "UPDATE balances SET amount = amount + ?2, updated_ms = ?3 WHERE name = ?1",
+            params![name, delta, unix_ms()],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let amount: f64 = conn.query_row(
+            "SELECT amount FROM balances WHERE name = ?1",
+            params![name],
+            |row| row.get(0),
+        )?;
+        Ok(Some(amount))
+    }
+
+    /// Every metered caller, by name.
+    pub fn list_balances(&self) -> anyhow::Result<Vec<BalanceRow>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
+        let mut stmt =
+            conn.prepare("SELECT name, amount, updated_ms FROM balances ORDER BY name")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(BalanceRow {
+                name: row.get(0)?,
+                amount: row.get(1)?,
+                updated_ms: row.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     /// Read the conversation-affinity snapshot: when it was written and the
     /// sticks as JSON. Absent or damaged means no snapshot — the caller
     /// carries on with memory only, like a missing `affinity.json`.
@@ -414,12 +609,60 @@ mod tests {
     }
 
     #[test]
+    fn balances_hold_and_settle() {
+        let path = temp_db("balances");
+        let store = Store::open(&path).unwrap();
+        // No row means unmetered.
+        assert_eq!(store.balance_of("alice").unwrap(), None);
+        assert_eq!(store.hold_balance("alice", 1.0).unwrap(), Hold::Unmetered);
+
+        assert_eq!(store.set_balance("alice", 5.0).unwrap(), 5.0);
+        assert_eq!(store.hold_balance("alice", 1.0).unwrap(), Hold::Held(1.0));
+        assert_eq!(store.balance_of("alice").unwrap(), Some(4.0));
+        // Settlement refunds the hold and takes the real cost.
+        assert_eq!(
+            store.settle_balance("alice", 1.0, 0.25).unwrap(),
+            Some(4.75)
+        );
+        assert_eq!(store.balance_of("alice").unwrap(), Some(4.75));
+
+        // A hold larger than the balance is refused and changes nothing.
+        assert_eq!(
+            store.hold_balance("alice", 10.0).unwrap(),
+            Hold::Insufficient { available: 4.75 }
+        );
+        assert_eq!(store.balance_of("alice").unwrap(), Some(4.75));
+
+        assert_eq!(store.add_balance("alice", 0.25).unwrap(), 5.0);
+        let listed = store.list_balances().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "alice");
+        assert_eq!(listed[0].amount, 5.0);
+
+        assert!(store.remove_balance("alice").unwrap());
+        assert_eq!(store.hold_balance("alice", 100.0).unwrap(), Hold::Unmetered);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn balances_survive_a_reopen() {
+        let path = temp_db("balances-reopen");
+        {
+            let store = Store::open(&path).unwrap();
+            store.set_balance("bob", 2.5).unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.balance_of("bob").unwrap(), Some(2.5));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn fresh_db_stamps_current_schema_version() {
         let path = temp_db("schema-fresh");
         let store = Store::open(&path).unwrap();
         assert_eq!(
             store.kv_get("schema_version").unwrap().as_deref(),
-            Some("1")
+            Some("2")
         );
         let _ = std::fs::remove_file(&path);
     }
@@ -443,7 +686,7 @@ mod tests {
         let store = Store::open(&path).unwrap();
         assert_eq!(
             store.kv_get("schema_version").unwrap().as_deref(),
-            Some("1")
+            Some("2")
         );
         assert_eq!(store.load_recent(10).unwrap().len(), 1);
         let _ = std::fs::remove_file(&path);
@@ -467,7 +710,7 @@ mod tests {
         let store = Store::open(&path).unwrap();
         assert_eq!(
             store.kv_get("schema_version").unwrap().as_deref(),
-            Some("1")
+            Some("2")
         );
         let _ = std::fs::remove_file(&path);
     }

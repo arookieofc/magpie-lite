@@ -94,7 +94,7 @@ impl Role {
 }
 
 /// A named token in `config.toml`; its secret is never shown in snapshots.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TokenConfig {
     /// Stable, secret-free identity used by usage records and the console.
     pub name: String,
@@ -104,6 +104,10 @@ pub struct TokenConfig {
     /// What the holder may do; defaults to `user`.
     #[serde(default)]
     pub role: Role,
+    /// The user group whose sell-price multiplier applies to this caller.
+    /// Empty (the default) means no group and no discount.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
 }
 
 /// A password account in `config.toml`.
@@ -111,7 +115,7 @@ pub struct TokenConfig {
 /// The password itself is never stored: this record carries an Argon2id PHC
 /// hash, which lives in the encrypted secrets blob beside the config. The
 /// secret-free snapshot exposes only the name and role.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AccountConfig {
     /// Stable identity used by sessions and usage records.
     pub name: String,
@@ -126,4 +130,8 @@ pub struct AccountConfig {
     /// What the signed-in account may do; defaults to `user`.
     #[serde(default)]
     pub role: Role,
+    /// The user group whose sell-price multiplier applies to this account.
+    /// Empty (the default) means no group and no discount.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
 }

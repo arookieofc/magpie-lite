@@ -18,6 +18,7 @@ import NoticeBanner from "./components/NoticeBanner";
 import Tooltip from "./components/Tooltip";
 import { useT } from "./i18n";
 import StatsGauge from "./components/StatsGauge";
+import MyBalance from "./components/MyBalance";
 import Activity from "./components/Activity";
 import Gateway from "./components/Gateway";
 import ProviderTotals from "./components/ProviderTotals";
@@ -445,6 +446,7 @@ export default function App() {
             subtitle={t("page.overviewSub")}
           />
           <StatsGauge stats={data.stats} />
+          <MyBalance revision={data.config?.revision ?? 0} />
           <div className="grid-main-side">
             <Activity stats={data.stats} />
             <ProviderTotals stats={data.stats} config={data.config} presets={presets} />

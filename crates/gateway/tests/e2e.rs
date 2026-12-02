@@ -175,11 +175,13 @@ async fn named_tokens_carry_roles_and_split_usage() {
                 name: "laptop".into(),
                 token: "laptop-secret".into(),
                 role: Role::User,
+                group: String::new(),
             },
             TokenConfig {
                 name: "ops".into(),
                 token: "ops-secret".into(),
                 role: Role::Admin,
+                group: String::new(),
             },
         ],
         provider: vec![ProviderConfig {
@@ -4590,4 +4592,119 @@ async fn usage_records_the_effort_each_try_was_sent_at() {
     assert_eq!(tries[1]["provider"], "backup");
     assert_eq!(tries[1]["effort"], "low");
     assert_eq!(tries[1]["status"], "ok");
+}
+
+/// A metered caller holds an estimated cost before the send, settles the
+/// real price (after the group multiplier) when the reply lands, and is
+/// refused with 402 when the hold cannot be covered.
+#[tokio::test]
+async fn balances_hold_settle_and_refuse_an_underfunded_call() {
+    let (upstream, _) = spawn_mock().await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Arc::new(magpie_store::Store::open(&directory.path().join("magpie.db")).unwrap());
+    store.set_balance("laptop", 1.0).unwrap();
+
+    let mut config = Config {
+        port: 0,
+        token: "magpie-lite".into(),
+        tokens: vec![TokenConfig {
+            name: "laptop".into(),
+            token: "laptop-secret".into(),
+            role: Role::User,
+            group: "vip".into(),
+        }],
+        provider: vec![ProviderConfig {
+            id: "mock".into(),
+            name: "Mock".into(),
+            protocol: Protocol::Chat,
+            base_url: format!("{upstream}/v1"),
+            api_key: "test-key".into(),
+            api_keys: Vec::new(),
+            models: vec!["mock-model".into()],
+            embeddings: Vec::new(),
+            rerankers: Vec::new(),
+            ocrs: Vec::new(),
+            contexts: Default::default(),
+            outputs: Default::default(),
+            free_models: Default::default(),
+            key_cooldown_ms: None,
+            capabilities: Default::default(),
+            routing: RoutingPolicy::Rotate,
+            weights: Vec::new(),
+            affinity: Default::default(),
+            max_concurrency: None,
+            max_rpm: None,
+            queue_limit: None,
+            queue_wait_s: None,
+            icon: String::new(),
+            key_generation: 0,
+            pin_upstream: false,
+            key_limits: Vec::new(),
+        }],
+        default_provider: "mock".into(),
+        ..Config::default()
+    };
+    config.pricing.models.insert(
+        "mock/mock-model".into(),
+        magpie_gateway::prices::ModelPrice {
+            input: 1.0,
+            output: 2.0,
+            cache_read: 0.0,
+            cache_write: 0.0,
+        },
+    );
+    config.pricing.group_multipliers.insert("vip".into(), 0.5);
+
+    let state = Arc::new(AppState {
+        config: ConfigStore::with_store(config, None, Some(store.clone())),
+        http: magpie_gateway::upstream::http_client().unwrap(),
+        requests: Arc::new(Mutex::new(magpie_gateway::usage::RequestLog::default())),
+        key_rotation: Default::default(),
+        affinity: Default::default(),
+        lanes: Default::default(),
+        rpms: Default::default(),
+    });
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let gw = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    let body = json!({
+        "model": "mock/mock-model",
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+
+    let reply = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth("laptop-secret")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+
+    // 31 prompt + 12 completion tokens at $1/$2 per million, halved for
+    // the `vip` group: $0.0000275.
+    let settled = store.balance_of("laptop").unwrap().unwrap();
+    assert!(
+        (settled - (1.0 - 0.000_027_5)).abs() < 1e-9,
+        "unexpected settled balance {settled}"
+    );
+
+    // Below the estimated hold, the next call never reaches the vendor.
+    store.set_balance("laptop", 0.000_001).unwrap();
+    let refused = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth("laptop-secret")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::PAYMENT_REQUIRED);
+    let message = refused.text().await.unwrap();
+    assert!(message.contains("insufficient balance"), "{message}");
+    assert_eq!(store.balance_of("laptop").unwrap(), Some(0.000_001));
 }

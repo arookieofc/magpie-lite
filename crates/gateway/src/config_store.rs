@@ -24,6 +24,8 @@ pub struct Principal {
     pub name: String,
     /// What the caller may do.
     pub role: Role,
+    /// The user group whose sell-price multiplier applies; empty means none.
+    pub group: String,
 }
 
 /// A caller resolved from either a static token or an account session.
@@ -44,6 +46,11 @@ impl Principal {
     pub fn sees_upstream_cost(&self) -> bool {
         self.allows(Permission::SeeUpstreamCost)
     }
+
+    /// Whether this caller is the operator, who is not metered.
+    pub fn is_admin(&self) -> bool {
+        self.role == Role::Admin
+    }
 }
 
 #[derive(Clone)]
@@ -56,6 +63,7 @@ struct Inner {
     path: Option<PathBuf>,
     next_key_generation: AtomicU64,
     sessions: SessionStore,
+    balances: crate::balance::BalanceLedger,
 }
 
 pub type ConfigError = (StatusCode, String);
@@ -238,7 +246,18 @@ fn acquire_config_lock(path: &Path) -> Result<File, ConfigError> {
 }
 
 impl ConfigStore {
-    pub fn new(mut config: Config, path: Option<PathBuf>) -> Self {
+    pub fn new(config: Config, path: Option<PathBuf>) -> Self {
+        Self::with_store(config, path, None)
+    }
+
+    /// Like [`new`](Self::new), with the database that holds user balances.
+    /// `None` leaves every caller unmetered (tests, and a run whose database
+    /// could not be opened).
+    pub fn with_store(
+        mut config: Config,
+        path: Option<PathBuf>,
+        store: Option<Arc<magpie_store::Store>>,
+    ) -> Self {
         for (index, provider) in config.provider.iter_mut().enumerate() {
             provider.key_generation = index as u64 + 1;
         }
@@ -254,7 +273,13 @@ impl ConfigStore {
             path,
             next_key_generation,
             sessions: SessionStore::default(),
+            balances: crate::balance::BalanceLedger::new(store),
         }))
+    }
+
+    /// The balance ledger sharing this store's database.
+    pub fn balances(&self) -> crate::balance::BalanceLedger {
+        self.0.balances.clone()
     }
 
     /// Cheap O(1) snapshot handle for request paths without deep-cloning Config.
@@ -285,6 +310,7 @@ impl ConfigStore {
             return Some(Principal {
                 name: "admin".to_owned(),
                 role: Role::Admin,
+                group: String::new(),
             });
         }
         for token in &guard.tokens {
@@ -295,6 +321,7 @@ impl ConfigStore {
                 return Some(Principal {
                     name: token.name.clone(),
                     role: token.role,
+                    group: token.group.clone(),
                 });
             }
         }
@@ -306,11 +333,13 @@ impl ConfigStore {
             Principal {
                 name: "gateway".to_owned(),
                 role: Role::User,
+                group: String::new(),
             }
         } else {
             Principal {
                 name: "admin".to_owned(),
                 role: Role::Admin,
+                group: String::new(),
             }
         })
     }
@@ -343,6 +372,7 @@ impl ConfigStore {
             .map(|account| Principal {
                 name: account.name.clone(),
                 role: account.role,
+                group: account.group.clone(),
             })
     }
 
@@ -760,16 +790,19 @@ mod tests {
                 name: "laptop".into(),
                 token: "laptop-secret".into(),
                 role: Role::User,
+                group: String::new(),
             },
             TokenConfig {
                 name: "ops".into(),
                 token: "ops-secret".into(),
                 role: Role::Admin,
+                group: String::new(),
             },
             TokenConfig {
                 name: "blank".into(),
                 token: String::new(),
                 role: Role::Admin,
+                group: String::new(),
             },
         ];
         let store = ConfigStore::new(config, None);

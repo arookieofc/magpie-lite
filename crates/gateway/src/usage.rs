@@ -52,6 +52,13 @@ pub struct PromptFingerprint {
     est_input_tokens: u64,
 }
 
+impl PromptFingerprint {
+    /// The locally estimated prompt size in tokens, for upper-bound holds.
+    pub fn estimated_input_tokens(&self) -> u64 {
+        self.est_input_tokens
+    }
+}
+
 struct PrefixHasher {
     hash: u64,
     bytes_since_block: usize,
@@ -258,6 +265,10 @@ pub struct RequestRecord {
     /// The admin console groups usage by it; a user sees only their own.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub principal: String,
+    /// The user group whose sell-price multiplier applied to this call.
+    /// Absent when the caller had no group. Older history lines predate it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
     /// The model as the agent named it.
     pub requested_model: String,
     /// The provider id that served (or last tried) the request.
@@ -1262,6 +1273,10 @@ pub struct RequestTracker {
     /// of the same candidate keeps its try (the reference's Try).
     try_index: Option<usize>,
     try_started: Option<Instant>,
+    /// The balance ledger this call is metered with, when the caller has
+    /// one, and the amount taken before the send.
+    ledger: Option<crate::balance::BalanceLedger>,
+    held: f64,
     finished: bool,
 }
 
@@ -1284,6 +1299,7 @@ impl RequestTracker {
                 started_unix_ms: unix_ms(),
                 client_protocol: client_protocol.to_owned(),
                 principal: principal.to_owned(),
+                group: String::new(),
                 requested_model: request.model.clone(),
                 provider: provider.to_owned(),
                 upstream_model: upstream_model.to_owned(),
@@ -1319,6 +1335,8 @@ impl RequestTracker {
             stream_out_non_ascii: 0,
             try_index: None,
             try_started: None,
+            ledger: None,
+            held: 0.0,
             finished: false,
         }
     }
@@ -1326,6 +1344,18 @@ impl RequestTracker {
     /// Store the request's prompt prefix fingerprint for local cache estimation.
     pub fn set_prompt_fingerprint(&mut self, fp: PromptFingerprint) {
         self.prompt_fp = Some(fp);
+    }
+
+    /// Name the user group whose sell-price multiplier applies to this call.
+    pub fn set_group(&mut self, group: &str) {
+        self.record.group = group.to_owned();
+    }
+
+    /// Bill this call against a metered balance: `held` USD was already
+    /// taken, so finishing refunds it and charges the recorded cost.
+    pub fn set_balance(&mut self, ledger: crate::balance::BalanceLedger, held: f64) {
+        self.ledger = Some(ledger);
+        self.held = held;
     }
 
     /// Observe a non-empty streamed output fragment (text, thinking, or tool args)
@@ -1611,7 +1641,7 @@ impl RequestTracker {
         self.record.upstream_cost = upstream_cost;
         self.record.upstream_cost_estimated =
             upstream_cost.is_some() && !quote.is_some_and(|q| q.listed);
-        let sell = self.pricing.sell_quote(
+        let sell = self.pricing.sell_quote_with(
             &self.record.provider,
             &self.record.requested_model,
             &self.record.upstream_model,
@@ -1623,10 +1653,18 @@ impl RequestTracker {
             ),
             estimated_cache_raw_input,
             upstream_cost,
+            self.pricing.multiplier_for(&self.record.group),
         );
         self.record.cost = sell.map(|(cost, _)| cost);
         self.record.cost_estimated = sell.is_some_and(|(_, exact)| !exact || usage_estimated);
         self.record.usage_estimated = usage_estimated;
+        if let Some(ledger) = self.ledger.take() {
+            ledger.settle(
+                &self.record.principal,
+                self.held,
+                self.record.cost.unwrap_or(0.0),
+            );
+        }
         log.record(self.record.clone());
     }
 
@@ -1703,6 +1741,7 @@ mod tests {
             started_unix_ms: index,
             client_protocol: "chat".into(),
             principal: "tester".into(),
+            group: String::new(),
             requested_model: format!("mock/model-{index}"),
             provider: "mock".into(),
             upstream_model: format!("model-{index}"),

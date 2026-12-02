@@ -1081,6 +1081,7 @@ dependencies = [
  "anyhow",
  "clap",
  "magpie-gateway",
+ "magpie-store",
  "rpassword",
  "serde_json",
  "tempfile",

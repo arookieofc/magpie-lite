@@ -44,6 +44,7 @@ admin_token = "change-me-admin"
 # name = "laptop"
 # token = "REPLACE_ME"
 # role = "user"      # user (default) | admin
+# group = "vip"      # optional; see pricing.group_multipliers
 #
 # [[tokens]]
 # name = "ops"
@@ -59,6 +60,7 @@ admin_token = "change-me-admin"
 # [[accounts]]
 # name = "alice"
 # role = "user"      # user (default) | admin
+# group = "vip"      # optional; see pricing.group_multipliers
 # password = "choose-a-long-password"  # hashed on load, then removed here
 
 # Provider used when a bare model id is owned by several providers.
@@ -211,3 +213,14 @@ cache_write = 0.0
 [pricing.models."kimi/moonshot-v1-128k"]
 input = 0.60
 output = 2.40
+
+# User-group multipliers, applied on top of either price layer (our explicit
+# price, or the upstream fallback). `vip = 0.9` charges a `vip` caller 90%
+# of the normal sell price. A caller with no group, or a group with no entry,
+# pays 1.0. Balances are separate and live in `magpie.db` (console: Groups ->
+# Balances, or `magpie-lite balance set <name> --amount 10`); a caller with a
+# balance row is metered, one without is unlimited.
+#
+# [pricing.group_multipliers]
+# vip = 0.9
+# internal = 0.0

@@ -252,12 +252,16 @@ export interface Config {
 export interface TokenEntry {
   name: string;
   role: "admin" | "user";
+  // The user group whose sell-price multiplier applies; empty means none.
+  group?: string;
 }
 
 // A password login account: identity and role, never a password or hash.
 export interface AccountEntry {
   name: string;
   role: "admin" | "user";
+  // The user group whose sell-price multiplier applies; empty means none.
+  group?: string;
 }
 
 export interface ModelPrice {
@@ -269,6 +273,24 @@ export interface ModelPrice {
 
 export interface PricingConfig {
   models: Record<string, ModelPrice>;
+  // Sell-price multipliers by user group; a caller with no entry pays 1.0.
+  group_multipliers?: Record<string, number>;
+}
+
+// One metered caller, from GET /config/balances.
+export interface BalanceEntry {
+  name: string;
+  amount: number;
+  updated_ms: number;
+}
+
+// GET /auth/me: the caller behind the current token.
+export interface Me {
+  name: string;
+  role: "admin" | "user";
+  group?: string;
+  balance?: number | null;
+  permissions: string[];
 }
 
 // One tile of the Add sheet, served by GET /config/presets.

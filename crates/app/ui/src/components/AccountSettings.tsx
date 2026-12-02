@@ -21,9 +21,11 @@ export default function AccountSettings({ config, busy, setBusy, onChanged }: Pr
   const [name, setName] = useState("");
   const [password, setPassword] = useState("");
   const [role, setRole] = useState<Role>("user");
+  const [group, setGroup] = useState("");
   const [message, setMessage] = useState("");
   const [resetting, setResetting] = useState<string | null>(null);
   const [newPassword, setNewPassword] = useState("");
+  const [groups, setGroups] = useState<Record<string, string>>({});
   const revision = config?.revision ?? -1;
   const accounts = config?.accounts ?? [];
 
@@ -31,6 +33,7 @@ export default function AccountSettings({ config, busy, setBusy, onChanged }: Pr
     setMessage("");
     setResetting(null);
     setNewPassword("");
+    setGroups(Object.fromEntries((config?.accounts ?? []).map((item) => [item.name, item.group ?? ""])));
   }, [revision]);
 
   async function run(action: () => Promise<unknown>, ok: string): Promise<boolean> {
@@ -56,19 +59,28 @@ export default function AccountSettings({ config, busy, setBusy, onChanged }: Pr
       return;
     }
     const ok = await run(
-      () => api.post("/config/accounts", { name: trimmed, password, role }),
+      () => api.post("/config/accounts", { name: trimmed, password, role, group: group.trim() }),
       t("accounts.created"),
     );
     if (ok) {
       setName("");
       setPassword("");
       setRole("user");
+      setGroup("");
     }
   }
 
   async function changeRole(account: AccountEntry, next: string) {
     await run(
       () => api.put(`/config/accounts/${encodeURIComponent(account.name)}`, { role: next }),
+      t("accounts.saved"),
+    );
+  }
+
+  async function changeGroup(account: AccountEntry, next: string) {
+    await run(
+      () =>
+        api.put(`/config/accounts/${encodeURIComponent(account.name)}`, { group: next.trim() }),
       t("accounts.saved"),
     );
   }
@@ -116,6 +128,7 @@ export default function AccountSettings({ config, busy, setBusy, onChanged }: Pr
           <div className="token-row token-row-head" aria-hidden="true">
             <span>{t("accounts.name")}</span>
             <span>{t("accounts.role")}</span>
+            <span>{t("accounts.group")}</span>
             <span>{t("accounts.password")}</span>
             <span>{t("accounts.actions")}</span>
           </div>
@@ -134,6 +147,23 @@ export default function AccountSettings({ config, busy, setBusy, onChanged }: Pr
                   ]}
                   disabled={busy}
                   aria-label={t("accounts.roleFor", { name: account.name })}
+                />
+                <Input
+                  size="sm"
+                  mono
+                  placeholder={t("accounts.groupPh")}
+                  value={groups[account.name] ?? account.group ?? ""}
+                  disabled={busy}
+                  aria-label={t("accounts.groupFor", { name: account.name })}
+                  onChange={(e) =>
+                    setGroups((prev) => ({ ...prev, [account.name]: e.target.value }))
+                  }
+                  onBlur={(e) => {
+                    const next = e.target.value.trim();
+                    if (next !== (account.group ?? "")) {
+                      void changeGroup(account, next);
+                    }
+                  }}
                 />
                 {resetting === account.name ? (
                   <Input
@@ -206,6 +236,15 @@ export default function AccountSettings({ config, busy, setBusy, onChanged }: Pr
             ]}
             disabled={busy}
             aria-label={t("accounts.role")}
+          />
+          <Input
+            size="sm"
+            mono
+            placeholder={t("accounts.groupPh")}
+            value={group}
+            disabled={busy}
+            onChange={(e) => setGroup(e.target.value)}
+            aria-label={t("accounts.group")}
           />
           <Input
             type="password"

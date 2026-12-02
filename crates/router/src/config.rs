@@ -1581,6 +1581,9 @@ pub struct TokenSnapshot {
     pub name: String,
     /// What the holder may do.
     pub role: Role,
+    /// The user group whose sell-price multiplier applies; empty means none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
 }
 
 /// One password account as the console sees it: identity and role, no hash.
@@ -1590,6 +1593,9 @@ pub struct AccountSnapshot {
     pub name: String,
     /// What the signed-in account may do.
     pub role: Role,
+    /// The user group whose sell-price multiplier applies; empty means none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
 }
 
 /// Whether a switch is off, for fields the file omits when unset.
@@ -1609,12 +1615,19 @@ pub struct PricingConfig {
     /// compared case-insensitively. An entry overrides the upstream price.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, crate::prices::ModelPrice>,
+    /// Sell-price multipliers by user group, applied after the provider
+    /// price is resolved. `pro = 0.9` charges a `pro` caller 90% of what
+    /// one without a group pays. A caller with no group, or a group with
+    /// no entry, pays the full price (multiplier `1.0`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub group_multipliers: BTreeMap<String, f64>,
 }
 
 impl Default for PricingConfig {
     fn default() -> Self {
         Self {
             models: BTreeMap::new(),
+            group_multipliers: BTreeMap::new(),
         }
     }
 }
@@ -1622,7 +1635,7 @@ impl Default for PricingConfig {
 impl PricingConfig {
     /// Whether the layer changes nothing from the upstream list price.
     pub fn is_default(&self) -> bool {
-        self.models.is_empty()
+        self.models.is_empty() && self.group_multipliers.is_empty()
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -1647,7 +1660,40 @@ impl PricingConfig {
                 }
             }
         }
+        for (group, multiplier) in &self.group_multipliers {
+            if group.trim().is_empty() {
+                anyhow::bail!("pricing group names must not be empty");
+            }
+            if group.chars().any(char::is_whitespace) {
+                anyhow::bail!("pricing group names must contain no whitespace, got `{group}`");
+            }
+            if !multiplier.is_finite() || *multiplier < 0.0 {
+                anyhow::bail!(
+                    "pricing multiplier for group `{group}` must be finite and at least 0"
+                );
+            }
+        }
         Ok(())
+    }
+
+    /// The sell-price multiplier for `group`; `1.0` (no discount) when the
+    /// caller has no group or the group has no entry. Matching is exact,
+    /// then case-insensitive.
+    pub fn multiplier_for(&self, group: &str) -> f64 {
+        if group.is_empty() {
+            return 1.0;
+        }
+        self.group_multipliers
+            .get(group)
+            .or_else(|| {
+                self.group_multipliers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(group))
+                    .map(|(_, multiplier)| multiplier)
+            })
+            .copied()
+            .filter(|multiplier| multiplier.is_finite() && *multiplier >= 0.0)
+            .unwrap_or(1.0)
     }
 
     /// The explicit sell price for `provider/model`, exact first then
@@ -1703,6 +1749,36 @@ impl PricingConfig {
         estimated_cache_raw_input: Option<u64>,
         upstream_cost: Option<f64>,
     ) -> Option<(f64, bool)> {
+        self.sell_quote_with(
+            provider,
+            requested_model,
+            upstream_model,
+            tokens,
+            estimated_cache_raw_input,
+            upstream_cost,
+            1.0,
+        )
+    }
+
+    /// [`sell_quote`](Self::sell_quote) with a user-group multiplier over
+    /// whichever layer set the price. A multiplier of `1.0` is the plain
+    /// quote.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sell_quote_with(
+        &self,
+        provider: &str,
+        requested_model: &str,
+        upstream_model: &str,
+        tokens: (u64, u64, u64, u64),
+        estimated_cache_raw_input: Option<u64>,
+        upstream_cost: Option<f64>,
+        multiplier: f64,
+    ) -> Option<(f64, bool)> {
+        let multiplier = if multiplier.is_finite() && multiplier >= 0.0 {
+            multiplier
+        } else {
+            1.0
+        };
         if let Some(price) = self
             .explicit(provider, upstream_model)
             .or_else(|| self.explicit(provider, requested_model))
@@ -1712,9 +1788,12 @@ impl PricingConfig {
                 Some(raw) if price.cache_read == 0.0 => (raw, 0),
                 _ => (input, cache_read),
             };
-            return Some((price.cost(input, output, cache_read, cache_write), true));
+            return Some((
+                price.cost(input, output, cache_read, cache_write) * multiplier,
+                true,
+            ));
         }
-        upstream_cost.map(|cost| (cost.max(0.0), false))
+        upstream_cost.map(|cost| (cost.max(0.0) * multiplier, false))
     }
 }
 
@@ -2589,6 +2668,7 @@ impl Config {
                 .map(|token| TokenSnapshot {
                     name: token.name.clone(),
                     role: token.role,
+                    group: token.group.clone(),
                 })
                 .collect(),
             accounts: self
@@ -2597,6 +2677,7 @@ impl Config {
                 .map(|account| AccountSnapshot {
                     name: account.name.clone(),
                     role: account.role,
+                    group: account.group.clone(),
                 })
                 .collect(),
             providers: self
@@ -5007,6 +5088,7 @@ mod loop_guard_config_tests {
             name: "laptop".to_owned(),
             token: "laptop-secret".to_owned(),
             role: Role::User,
+            group: String::new(),
         });
         config.provider.push(ProviderConfig {
             id: "acme".to_owned(),
@@ -5184,6 +5266,7 @@ mod loop_guard_config_tests {
             name: "laptop".into(),
             token: "laptop-secret".into(),
             role: Role::User,
+            group: String::new(),
         }];
         config.validate_tokens_complete().unwrap();
 
@@ -5206,6 +5289,7 @@ mod loop_guard_config_tests {
             name: "laptop".into(),
             token: "other".into(),
             role: Role::User,
+            group: String::new(),
         });
         assert!(duplicate.validate_tokens().is_err());
         let mut reused = config.clone();
@@ -5213,6 +5297,7 @@ mod loop_guard_config_tests {
             name: "phone".into(),
             token: "laptop-secret".into(),
             role: Role::User,
+            group: String::new(),
         });
         assert!(reused.validate_tokens().is_err());
         let mut gateway_reuse = config.clone();
@@ -5235,6 +5320,7 @@ mod loop_guard_config_tests {
             password_hash: "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA".into(),
             password: String::new(),
             role: Role::Admin,
+            group: String::new(),
         }];
         config.validate_accounts_complete().unwrap();
         assert!(config.has_secrets());
@@ -5269,6 +5355,7 @@ mod loop_guard_config_tests {
             name: "ops".into(),
             token: "ops-secret".into(),
             role: Role::User,
+            group: String::new(),
         });
         assert!(token_conflict.validate_tokens().is_err());
         let mut account_conflict = config.clone();
@@ -5276,6 +5363,7 @@ mod loop_guard_config_tests {
             name: "laptop".into(),
             token: "laptop-secret".into(),
             role: Role::User,
+            group: String::new(),
         });
         account_conflict.accounts[0].name = "laptop".into();
         assert!(account_conflict.validate_accounts().is_err());
@@ -5389,6 +5477,7 @@ password = "short"
             password_hash: "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA".into(),
             password: String::new(),
             role: Role::User,
+            group: String::new(),
         }];
         config.save_merged(&path, 4).unwrap();
 
@@ -5496,6 +5585,67 @@ password = "short"
             ),
             Some(0.5)
         );
+    }
+
+    #[test]
+    fn group_multipliers_discount_both_price_layers() {
+        let pricing = PricingConfig {
+            models: [(
+                "mock/model".to_owned(),
+                crate::prices::ModelPrice {
+                    input: 2.0,
+                    output: 4.0,
+                    cache_read: 0.0,
+                    cache_write: 0.0,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            group_multipliers: [("vip".to_owned(), 0.5), ("free".to_owned(), 0.0)]
+                .into_iter()
+                .collect(),
+        };
+        pricing.validate().unwrap();
+        let tokens = (1_000_000, 0, 0, 0);
+        assert_eq!(
+            pricing.sell_quote_with("mock", "model", "model", tokens, None, None, 1.0),
+            Some((2.0, true))
+        );
+        assert_eq!(
+            pricing.sell_quote_with(
+                "mock",
+                "model",
+                "model",
+                tokens,
+                None,
+                None,
+                pricing.multiplier_for("vip"),
+            ),
+            Some((1.0, true))
+        );
+        assert_eq!(pricing.multiplier_for("VIP"), 0.5);
+        assert_eq!(pricing.multiplier_for("free"), 0.0);
+        assert_eq!(pricing.multiplier_for("unknown"), 1.0);
+        assert_eq!(pricing.multiplier_for(""), 1.0);
+        // The fallback to the upstream list price is discounted too.
+        assert_eq!(
+            pricing.sell_quote_with(
+                "other",
+                "model",
+                "model",
+                tokens,
+                None,
+                Some(0.8),
+                pricing.multiplier_for("vip"),
+            ),
+            Some((0.4, false))
+        );
+        assert!(pricing.validate().is_ok());
+        let bad = PricingConfig {
+            group_multipliers: [("vip".to_owned(), -1.0)].into_iter().collect(),
+            ..PricingConfig::default()
+        };
+        assert!(bad.validate().is_err());
     }
 
     #[test]

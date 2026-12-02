@@ -21,9 +21,11 @@ export default function TokenSettings({ config, busy, setBusy, onChanged }: Prop
   const [name, setName] = useState("");
   const [secret, setSecret] = useState("");
   const [role, setRole] = useState<Role>("user");
+  const [group, setGroup] = useState("");
   const [message, setMessage] = useState("");
   const [rotating, setRotating] = useState<string | null>(null);
   const [rotatedSecret, setRotatedSecret] = useState("");
+  const [groups, setGroups] = useState<Record<string, string>>({});
   const revision = config?.revision ?? -1;
   const tokens = config?.tokens ?? [];
 
@@ -31,6 +33,7 @@ export default function TokenSettings({ config, busy, setBusy, onChanged }: Prop
     setMessage("");
     setRotating(null);
     setRotatedSecret("");
+    setGroups(Object.fromEntries((config?.tokens ?? []).map((item) => [item.name, item.group ?? ""])));
   }, [revision]);
 
   async function run(action: () => Promise<unknown>, ok: string): Promise<boolean> {
@@ -56,19 +59,28 @@ export default function TokenSettings({ config, busy, setBusy, onChanged }: Prop
       return;
     }
     const ok = await run(
-      () => api.post("/config/tokens", { name: trimmed, token: secret, role }),
+      () => api.post("/config/tokens", { name: trimmed, token: secret, role, group: group.trim() }),
       t("tokens.created"),
     );
     if (ok) {
       setName("");
       setSecret("");
       setRole("user");
+      setGroup("");
     }
   }
 
   async function changeRole(token: TokenEntry, next: string) {
     await run(
       () => api.put(`/config/tokens/${encodeURIComponent(token.name)}`, { role: next }),
+      t("tokens.saved"),
+    );
+  }
+
+  async function changeGroup(token: TokenEntry, next: string) {
+    await run(
+      () =>
+        api.put(`/config/tokens/${encodeURIComponent(token.name)}`, { group: next.trim() }),
       t("tokens.saved"),
     );
   }
@@ -116,6 +128,7 @@ export default function TokenSettings({ config, busy, setBusy, onChanged }: Prop
           <div className="token-row token-row-head" aria-hidden="true">
             <span>{t("tokens.name")}</span>
             <span>{t("tokens.role")}</span>
+            <span>{t("tokens.group")}</span>
             <span>{t("tokens.secret")}</span>
             <span>{t("tokens.actions")}</span>
           </div>
@@ -134,6 +147,23 @@ export default function TokenSettings({ config, busy, setBusy, onChanged }: Prop
                   ]}
                   disabled={busy}
                   aria-label={t("tokens.roleFor", { name: token.name })}
+                />
+                <Input
+                  size="sm"
+                  mono
+                  placeholder={t("tokens.groupPh")}
+                  value={groups[token.name] ?? token.group ?? ""}
+                  disabled={busy}
+                  aria-label={t("tokens.groupFor", { name: token.name })}
+                  onChange={(e) =>
+                    setGroups((prev) => ({ ...prev, [token.name]: e.target.value }))
+                  }
+                  onBlur={(e) => {
+                    const next = e.target.value.trim();
+                    if (next !== (token.group ?? "")) {
+                      void changeGroup(token, next);
+                    }
+                  }}
                 />
                 {rotating === token.name ? (
                   <Input
@@ -206,6 +236,15 @@ export default function TokenSettings({ config, busy, setBusy, onChanged }: Prop
             ]}
             disabled={busy}
             aria-label={t("tokens.role")}
+          />
+          <Input
+            size="sm"
+            mono
+            placeholder={t("tokens.groupPh")}
+            value={group}
+            disabled={busy}
+            onChange={(e) => setGroup(e.target.value)}
+            aria-label={t("tokens.group")}
           />
           <Input
             type="password"

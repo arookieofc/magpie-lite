@@ -80,6 +80,11 @@ enum Command {
         #[command(subcommand)]
         command: TokenCommand,
     },
+    /// Manage user balances stored in magpie.db beside the config.
+    Balance {
+        #[command(subcommand)]
+        command: BalanceCommand,
+    },
 }
 
 #[derive(Subcommand)]
@@ -108,6 +113,48 @@ enum PriceCommand {
     },
     /// List our prices next to the upstream list prices we know.
     List,
+    /// Manage per-user-group sell-price multipliers.
+    Group {
+        #[command(subcommand)]
+        command: PriceGroupCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum PriceGroupCommand {
+    /// Set a group's multiplier, for example 0.9 for 10% off.
+    Set {
+        group: String,
+        /// Fraction of the normal sell price this group pays.
+        #[arg(long)]
+        multiplier: f64,
+    },
+    /// Drop a group's multiplier, so it pays the full price again.
+    Rm { group: String },
+    /// List the configured group multipliers.
+    List,
+}
+
+#[derive(Subcommand)]
+enum BalanceCommand {
+    /// List metered callers and their remaining credit.
+    List,
+    /// Set a caller's credit (and start metering them).
+    Set {
+        name: String,
+        /// Remaining USD.
+        #[arg(long)]
+        amount: f64,
+    },
+    /// Add to (or, with a negative value, subtract from) a caller's credit.
+    Add {
+        name: String,
+        /// USD to add; may be negative.
+        #[arg(long, allow_hyphen_values = true)]
+        delta: f64,
+    },
+    /// Remove a caller's balance row, which stops metering them.
+    Rm { name: String },
 }
 
 #[derive(Subcommand)]
@@ -119,6 +166,9 @@ enum TokenCommand {
         /// What the holder may do: admin (everything) or user (chat and read).
         #[arg(long, default_value = "user", value_parser = ["admin", "user"])]
         role: String,
+        /// User group whose `pricing.group_multipliers` discount applies.
+        #[arg(long)]
+        group: Option<String>,
         /// Use this secret instead of sampling one (it stays in shell history).
         #[arg(long)]
         secret: Option<String>,
@@ -152,6 +202,9 @@ enum AccountCommand {
         /// What the account may do: admin (everything) or user (chat and read).
         #[arg(long, default_value = "user", value_parser = ["admin", "user"])]
         role: String,
+        /// User group whose `pricing.group_multipliers` discount applies.
+        #[arg(long)]
+        group: Option<String>,
         /// Read the password from stdin instead of prompting twice.
         #[arg(long)]
         password_stdin: bool,
@@ -997,6 +1050,7 @@ async fn main() -> Result<()> {
                 AccountCommand::Add {
                     name,
                     role,
+                    group,
                     password_stdin,
                 } => {
                     let role = parse_role(&role)?;
@@ -1007,6 +1061,9 @@ async fn main() -> Result<()> {
                     match cfg.accounts.iter_mut().find(|account| account.name == name) {
                         Some(account) => {
                             account.role = role;
+                            if let Some(group) = group.clone() {
+                                account.group = group;
+                            }
                             account.password_hash = hash;
                             account.password.clear();
                         }
@@ -1015,6 +1072,7 @@ async fn main() -> Result<()> {
                             password_hash: hash,
                             password: String::new(),
                             role,
+                            group: group.clone().unwrap_or_default(),
                         }),
                     }
                     cfg.validate_accounts_complete()?;
@@ -1052,7 +1110,12 @@ async fn main() -> Result<()> {
                         return Ok(());
                     }
                     for account in &cfg.accounts {
-                        println!("{:<20} {}", account.name, account.role.as_str());
+                        println!(
+                            "{:<20} {:<6} {}",
+                            account.name,
+                            account.role.as_str(),
+                            account.group
+                        );
                     }
                 }
                 AccountCommand::Rm { name } => {
@@ -1148,6 +1211,38 @@ async fn main() -> Result<()> {
                         );
                     }
                 }
+                PriceCommand::Group { command } => match command {
+                    PriceGroupCommand::Set { group, multiplier } => {
+                        let mut cfg = Config::load_merged(&path)?;
+                        cfg.pricing
+                            .group_multipliers
+                            .insert(group.clone(), multiplier);
+                        cfg.pricing.validate()?;
+                        save_config(&path, &cfg)?;
+                        println!("group `{group}` pays {multiplier} of the normal sell price");
+                    }
+                    PriceGroupCommand::Rm { group } => {
+                        let mut cfg = Config::load_merged(&path)?;
+                        if cfg.pricing.group_multipliers.remove(&group).is_none() {
+                            anyhow::bail!(
+                                "no multiplier for group `{group}` in {}",
+                                path.display()
+                            );
+                        }
+                        save_config(&path, &cfg)?;
+                        println!("group `{group}` pays the full price again");
+                    }
+                    PriceGroupCommand::List => {
+                        let cfg = Config::load_merged(&path)?;
+                        if cfg.pricing.group_multipliers.is_empty() {
+                            println!("no group multipliers; every caller pays the full sell price");
+                            return Ok(());
+                        }
+                        for (group, multiplier) in &cfg.pricing.group_multipliers {
+                            println!("{group:<20} x{multiplier}");
+                        }
+                    }
+                },
             }
         }
         Command::Token { command } => {
@@ -1156,6 +1251,7 @@ async fn main() -> Result<()> {
                 TokenCommand::Add {
                     name,
                     role,
+                    group,
                     secret,
                     secret_stdin,
                 } => {
@@ -1174,6 +1270,7 @@ async fn main() -> Result<()> {
                         name: name.clone(),
                         token: secret.clone(),
                         role,
+                        group: group.clone().unwrap_or_default(),
                     });
                     cfg.validate_tokens_complete()?;
                     save_config(&path, &cfg)?;
@@ -1211,7 +1308,12 @@ async fn main() -> Result<()> {
                         return Ok(());
                     }
                     for token in &cfg.tokens {
-                        println!("{:<20} {}", token.name, token.role.as_str());
+                        println!(
+                            "{:<20} {:<6} {}",
+                            token.name,
+                            token.role.as_str(),
+                            token.group
+                        );
                     }
                 }
                 TokenCommand::Rm { name } => {
@@ -1223,6 +1325,44 @@ async fn main() -> Result<()> {
                     }
                     save_config(&path, &cfg)?;
                     println!("revoked token `{name}`");
+                }
+            }
+        }
+        Command::Balance { command } => {
+            let path = provider_path(&cli.config)?;
+            let db = magpie_store::default_db_path(&path);
+            let store = magpie_store::Store::open(&db)
+                .with_context(|| format!("opening {}", db.display()))?;
+            match command {
+                BalanceCommand::List => {
+                    let rows = store.list_balances()?;
+                    if rows.is_empty() {
+                        println!(
+                            "no metered callers; set one: magpie-lite balance set <name> --amount 10"
+                        );
+                        return Ok(());
+                    }
+                    for row in rows {
+                        println!("{:<20} ${:.6}", row.name, row.amount);
+                    }
+                }
+                BalanceCommand::Set { name, amount } => {
+                    if amount < 0.0 {
+                        anyhow::bail!("a starting balance must be at least 0");
+                    }
+                    let amount = store.set_balance(&name, amount)?;
+                    println!("`{name}` now has ${amount:.6}; the caller is metered");
+                }
+                BalanceCommand::Add { name, delta } => {
+                    let amount = store.add_balance(&name, delta)?;
+                    println!("`{name}` now has ${amount:.6}");
+                }
+                BalanceCommand::Rm { name } => {
+                    if store.remove_balance(&name)? {
+                        println!("removed `{name}`'s balance; the caller is unmetered again");
+                    } else {
+                        anyhow::bail!("no balance for `{name}` in {}", db.display());
+                    }
                 }
             }
         }

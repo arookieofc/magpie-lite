@@ -2146,15 +2146,28 @@ button.sel.open .sel-chev { transform: rotate(180deg); }
 .token-table { display: grid; gap: 6px; overflow-x: auto; }
 .token-row {
   display: grid;
-  grid-template-columns: minmax(120px, 1fr) minmax(120px, 1fr) minmax(150px, 1.2fr) auto;
+  grid-template-columns:
+    minmax(110px, 1fr) minmax(96px, 0.7fr) minmax(96px, 0.7fr) minmax(140px, 1.2fr) auto;
   gap: 6px;
   align-items: center;
-  min-width: 620px;
+  min-width: 760px;
 }
 .token-row-head { font-size: 11px; color: var(--muted); padding: 0 2px; }
 .token-row-head span { white-space: nowrap; }
 .token-row-new { margin-top: 8px; padding-top: 10px; border-top: 1px solid var(--border); }
 .token-actions { display: inline-flex; align-items: center; gap: 6px; justify-content: flex-end; }
+
+.pricing-row-group {
+  grid-template-columns: minmax(160px, 1fr) minmax(120px, 0.6fr) auto;
+  min-width: 380px;
+}
+.pricing-row-balance {
+  grid-template-columns: minmax(120px, 1fr) minmax(110px, 0.8fr) minmax(190px, 1.4fr) auto;
+  min-width: 560px;
+}
+
+.my-balance { display: flex; align-items: baseline; gap: 12px; padding: 4px 2px; }
+.my-balance-amount { font-size: 26px; font-weight: 600; letter-spacing: -0.02em; }
 
 .group-grid { display: grid; gap: 10px; }
 .group-card {

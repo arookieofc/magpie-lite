@@ -130,6 +130,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/config/found-groups", put(update_found_groups))
         .route("/config/vision", put(update_vision))
         .route("/config/pricing", put(update_pricing))
+        .route("/config/balances", get(list_balances))
+        .route(
+            "/config/balances/{name}",
+            put(set_balance).delete(delete_balance),
+        )
+        .route("/config/balances/{name}/add", post(add_balance))
         .route("/config/tokens", get(list_tokens).post(create_token))
         .route(
             "/config/tokens/{name}",
@@ -311,13 +317,13 @@ pub async fn serve_on(
     retired_store::init(retired_path);
     // Persist affinity beside the resolved config even when the embedded
     // caller supplied no path and the default config location is in use.
-    let affinity = match shared_store {
+    let affinity = match shared_store.clone() {
         Some(store) => AffinityStore::open_db(store),
         None => AffinityStore::beside(Some(agent_config.as_path())),
     };
     let watch_path = config_path.clone();
     let state = Arc::new(AppState {
-        config: ConfigStore::new(config, config_path),
+        config: ConfigStore::with_store(config, config_path, shared_store.clone()),
         http,
         requests,
         key_rotation: crate::config::KeyRotator::default(),
@@ -473,10 +479,22 @@ async fn stats(
 }
 
 /// GET `/auth/me` — who the presented token is and what it may do.
-async fn auth_me(Extension(principal): Extension<Principal>) -> Json<Value> {
+async fn auth_me(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+) -> Json<Value> {
+    // Admins are never metered, so a leftover row named after one would
+    // only mislead the console.
+    let balance = if principal.is_admin() {
+        None
+    } else {
+        state.config.balances().balance(&principal.name)
+    };
     Json(json!({
         "name": principal.name,
+        "group": principal.group,
         "role": principal.role.as_str(),
+        "balance": balance,
         "permissions": principal
             .role
             .permissions()
@@ -1129,6 +1147,155 @@ async fn update_pricing(
     group_update_response(result, StatusCode::OK)
 }
 
+/// GET /config/balances — every metered caller and their remaining credit.
+async fn list_balances(State(state): State<Arc<AppState>>) -> Response {
+    let ledger = state.config.balances();
+    match ledger.list() {
+        Ok(balances) => Json(json!({
+            "enabled": ledger.enabled(),
+            "balances": balances,
+        }))
+        .into_response(),
+        Err(error) => {
+            tracing::error!(%error, "could not list balances");
+            group_error(StatusCode::INTERNAL_SERVER_ERROR, "could not read balances")
+        }
+    }
+}
+
+/// Body for a balance write: an absolute `amount` or an additive `delta`.
+#[derive(Debug, serde::Deserialize)]
+struct BalanceBody {
+    #[serde(default)]
+    amount: Option<f64>,
+    #[serde(default)]
+    delta: Option<f64>,
+}
+
+fn balance_name(raw: &str) -> Result<String, (StatusCode, String)> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "a balance needs a caller name".into(),
+        ));
+    }
+    Ok(name.to_owned())
+}
+
+fn balance_value(value: f64, field: &str) -> Result<f64, (StatusCode, String)> {
+    if !value.is_finite() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("`{field}` must be a finite number of USD"),
+        ));
+    }
+    Ok(value)
+}
+
+/// PUT /config/balances/{name} — set a caller's credit, which also starts
+/// metering them. Idempotent: retries store the same amount.
+async fn set_balance(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    bytes: Bytes,
+) -> Response {
+    let name = match balance_name(&name) {
+        Ok(name) => name,
+        Err((status, message)) => return group_error(status, &message),
+    };
+    let body: BalanceBody = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(_) => {
+            return group_error(
+                StatusCode::BAD_REQUEST,
+                "expected JSON with an `amount` in USD",
+            );
+        }
+    };
+    let Some(amount) = body.amount else {
+        return group_error(StatusCode::BAD_REQUEST, "expected an `amount` in USD");
+    };
+    let amount = match balance_value(amount, "amount") {
+        Ok(value) => value,
+        Err((status, message)) => return group_error(status, &message),
+    };
+    if amount < 0.0 {
+        return group_error(
+            StatusCode::BAD_REQUEST,
+            "a starting balance must be at least 0",
+        );
+    }
+    match state.config.balances().set(&name, amount) {
+        Ok(amount) => Json(json!({"name": name, "amount": amount})).into_response(),
+        Err(error) => {
+            tracing::error!(%error, %name, "could not set balance");
+            group_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not store the balance",
+            )
+        }
+    }
+}
+
+/// POST /config/balances/{name}/add — top up (or, with a negative delta,
+/// adjust) a caller's credit. Not idempotent: a retried call adds again.
+async fn add_balance(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    bytes: Bytes,
+) -> Response {
+    let name = match balance_name(&name) {
+        Ok(name) => name,
+        Err((status, message)) => return group_error(status, &message),
+    };
+    let body: BalanceBody = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(_) => {
+            return group_error(
+                StatusCode::BAD_REQUEST,
+                "expected JSON with a `delta` in USD",
+            );
+        }
+    };
+    let Some(delta) = body.delta else {
+        return group_error(StatusCode::BAD_REQUEST, "expected a `delta` in USD");
+    };
+    let delta = match balance_value(delta, "delta") {
+        Ok(value) => value,
+        Err((status, message)) => return group_error(status, &message),
+    };
+    match state.config.balances().add(&name, delta) {
+        Ok(amount) => Json(json!({"name": name, "amount": amount})).into_response(),
+        Err(error) => {
+            tracing::error!(%error, %name, "could not add balance");
+            group_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not store the balance",
+            )
+        }
+    }
+}
+
+/// DELETE /config/balances/{name} — stop metering a caller (their row and
+/// remaining credit are removed).
+async fn delete_balance(State(state): State<Arc<AppState>>, Path(name): Path<String>) -> Response {
+    let name = match balance_name(&name) {
+        Ok(name) => name,
+        Err((status, message)) => return group_error(status, &message),
+    };
+    match state.config.balances().remove(&name) {
+        Ok(removed) => Json(json!({"name": name, "removed": removed})).into_response(),
+        Err(error) => {
+            tracing::error!(%error, %name, "could not remove balance");
+            group_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not remove the balance",
+            )
+        }
+    }
+}
+
 /// Body for creating a password account.
 #[derive(Debug, serde::Deserialize)]
 struct CreateAccountBody {
@@ -1136,6 +1303,8 @@ struct CreateAccountBody {
     password: String,
     #[serde(default)]
     role: crate::auth::Role,
+    #[serde(default)]
+    group: String,
 }
 
 /// Body for updating a password account: reset its password, change its
@@ -1146,6 +1315,8 @@ struct UpdateAccountBody {
     password: Option<String>,
     #[serde(default)]
     role: Option<crate::auth::Role>,
+    #[serde(default)]
+    group: Option<String>,
 }
 
 fn decode_account_body<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, &'static str> {
@@ -1217,6 +1388,7 @@ async fn create_account(
         password_hash,
         password: String::new(),
         role: body.role,
+        group: body.group,
     };
     let change = move |config: &mut Config| {
         if config
@@ -1263,10 +1435,10 @@ async fn update_account(
         Ok(value) => value,
         Err(message) => return group_error(StatusCode::BAD_REQUEST, message),
     };
-    if body.password.is_none() && body.role.is_none() {
+    if body.password.is_none() && body.role.is_none() && body.group.is_none() {
         return group_error(
             StatusCode::BAD_REQUEST,
-            "nothing to update: give a `password`, a `role`, or both",
+            "nothing to update: give a `password`, a `role`, or a `group`",
         );
     }
     let password_hash = match body.password {
@@ -1291,6 +1463,9 @@ async fn update_account(
         }
         if let Some(role) = body.role {
             account.role = role;
+        }
+        if let Some(group) = body.group {
+            account.group = group;
         }
         config
             .validate_accounts_complete()
@@ -1359,6 +1534,8 @@ struct CreateTokenBody {
     token: String,
     #[serde(default)]
     role: crate::auth::Role,
+    #[serde(default)]
+    group: String,
 }
 
 /// Body for updating a named token: rotate its secret, change its role, or both.
@@ -1368,6 +1545,8 @@ struct UpdateTokenBody {
     token: Option<String>,
     #[serde(default)]
     role: Option<crate::auth::Role>,
+    #[serde(default)]
+    group: Option<String>,
 }
 
 fn decode_token_body<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, &'static str> {
@@ -1413,6 +1592,7 @@ async fn create_token(
         name: body.name.trim().to_owned(),
         token: body.token,
         role: body.role,
+        group: body.group,
     };
     let result = if let Some(request) = request {
         state
@@ -1473,10 +1653,10 @@ async fn update_token(
         Ok(value) => value,
         Err(message) => return group_error(StatusCode::BAD_REQUEST, message),
     };
-    if body.token.is_none() && body.role.is_none() {
+    if body.token.is_none() && body.role.is_none() && body.group.is_none() {
         return group_error(
             StatusCode::BAD_REQUEST,
-            "nothing to update: give a `token`, a `role`, or both",
+            "nothing to update: give a `token`, a `role`, or a `group`",
         );
     }
     if body.token.as_deref() == Some("") {
@@ -1491,6 +1671,9 @@ async fn update_token(
         }
         if let Some(role) = body.role {
             token.role = role;
+        }
+        if let Some(group) = body.group {
+            token.group = group;
         }
         config
             .validate_tokens_complete()
@@ -2693,14 +2876,10 @@ impl SelfCall for GatewayCaller {
         bytes: Bytes,
         wire: ClientWire,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send + '_>> {
-        Box::pin(proxy_parsed(
-            self.state.clone(),
-            headers,
-            body,
-            bytes,
-            wire,
-            "magpie",
-        ))
+        let caller = Caller::magpie();
+        Box::pin(async move {
+            proxy_parsed(self.state.clone(), headers, body, bytes, wire, &caller).await
+        })
     }
 }
 async fn ask_classifier(
@@ -4881,15 +5060,51 @@ impl Drop for AffinityOpening {
 }
 
 /// A single handler implementation for every agent-facing protocol.
+/// Output ceiling used for a balance hold when the request names no
+/// `max_tokens`: one page of tokens, deliberately modest so a small balance
+/// still admits a call. Settlement uses the real usage.
+const HOLD_DEFAULT_OUTPUT_TOKENS: u64 = 1024;
+
+/// The most this call can plausibly cost, used to hold balance before the
+/// send. Uses the same sell-price layer (with the caller's group
+/// multiplier) that settlement will use, so a metered caller is not
+/// rejected for a price we would never charge.
+fn hold_estimate(
+    config: &Config,
+    request: &magpie_core::ir::CompletionRequest,
+    provider: &str,
+    upstream_model: &str,
+    base_url: &str,
+    group: &str,
+) -> f64 {
+    let input = crate::usage::PromptFingerprint::from_request(request).estimated_input_tokens();
+    let output = request.max_tokens.unwrap_or(HOLD_DEFAULT_OUTPUT_TOKENS);
+    let upstream = magpie_router::prices::quote_of(base_url, upstream_model)
+        .map(|quote| quote.price.cost(input, output, 0, 0));
+    config
+        .pricing
+        .sell_quote_with(
+            provider,
+            &request.model,
+            upstream_model,
+            (input, output, 0, 0),
+            None,
+            upstream,
+            config.pricing.multiplier_for(group),
+        )
+        .map(|(cost, _)| cost.max(0.0))
+        .unwrap_or(0.0)
+}
+
 async fn proxy(
     state: Arc<AppState>,
     headers: HeaderMap,
     bytes: Bytes,
     wire: ClientWire,
-    principal: &str,
+    caller: &Caller,
 ) -> Response {
     match decode_client_body(&bytes) {
-        Ok(body) => proxy_parsed(state, headers, body, bytes, wire, principal).await,
+        Ok(body) => proxy_parsed(state, headers, body, bytes, wire, caller).await,
         Err(e) => {
             let message = format!("invalid JSON: {e}");
             err_response(
@@ -4911,10 +5126,10 @@ pub(crate) async fn proxy_parsed(
     body: Value,
     bytes: Bytes,
     wire: ClientWire,
-    principal: &str,
+    caller: &Caller,
 ) -> Response {
     // Own the name: the streaming body's future outlives this borrow.
-    let principal = principal.to_owned();
+    let caller = caller.clone();
     let config = state.config.load();
     let creq = match wire.decode_request(&body) {
         Ok(request) => request,
@@ -4971,14 +5186,42 @@ pub(crate) async fn proxy_parsed(
         let mut tracker = RequestTracker::new(
             state.requests.clone(),
             wire.name(),
-            &principal,
+            &caller.name,
             &creq,
             &initial.provider.id,
             &initial.model,
             0,
         );
         tracker.set_pricing(&config.pricing);
+        tracker.set_group(&caller.group);
         tracker.set_prompt_fingerprint(crate::usage::PromptFingerprint::from_request(&creq));
+        // Metered callers hold an estimated upper bound before the send;
+        // settlement in `RequestTracker::finish` refunds the difference.
+        if !caller.admin {
+            let ledger = state.config.balances();
+            let estimate = hold_estimate(
+                &config,
+                &creq,
+                &initial.provider.id,
+                &initial.model,
+                &initial.provider.base_url,
+                &caller.group,
+            );
+            match ledger.hold(&caller.name, estimate) {
+                crate::balance::HoldDecision::Unmetered => {}
+                crate::balance::HoldDecision::Held(amount) => {
+                    tracker.set_balance(ledger.clone(), amount);
+                }
+                crate::balance::HoldDecision::Insufficient { available } => {
+                    tracker.finish_rejected("insufficient_balance");
+                    let message = format!(
+                        "insufficient balance: this call may cost up to ${estimate:.6}, \
+                         and ${available:.6} is available"
+                    );
+                    return Err(ProxyFailure::new(StatusCode::PAYMENT_REQUIRED, message));
+                }
+            }
+        }
         let (reply, candidate, decision) = match send_with_fallback(
             &state,
             &config,
@@ -5970,13 +6213,14 @@ async fn chat_completions(
         .pointer("/stream_options/include_usage")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let caller = caller_of(&principal);
     proxy_parsed(
         state,
         headers,
         value,
         body,
         ClientWire::Chat { include_usage },
-        principal_name(&principal),
+        &caller,
     )
     .await
 }
@@ -5988,14 +6232,8 @@ async fn anthropic_messages(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    proxy(
-        state,
-        headers,
-        body,
-        ClientWire::Anthropic,
-        principal_name(&principal),
-    )
-    .await
+    let caller = caller_of(&principal);
+    proxy(state, headers, body, ClientWire::Anthropic, &caller).await
 }
 
 /// POST /v1/responses — the OpenAI Responses dialect Codex speaks.
@@ -6005,14 +6243,8 @@ async fn responses_api(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    proxy(
-        state,
-        headers,
-        body,
-        ClientWire::Responses,
-        principal_name(&principal),
-    )
-    .await
+    let caller = caller_of(&principal);
+    proxy(state, headers, body, ClientWire::Responses, &caller).await
 }
 
 /// POST /v1beta/models/{model}:generateContent and its streaming sibling.
@@ -6069,24 +6301,45 @@ async fn gemini_generate(
     // The proxy no longer re-encodes the decoded body; serialize the edited
     // value once for conversation affinity.
     let bytes = Bytes::from(serde_json::to_vec(&value).expect("JSON values always serialize"));
-    proxy_parsed(
-        state,
-        headers,
-        value,
-        bytes,
-        wire,
-        principal_name(&principal),
-    )
-    .await
+    let caller = caller_of(&principal);
+    proxy_parsed(state, headers, value, bytes, wire, &caller).await
 }
 
-/// The caller's stable name, or an empty string when an extractor ran
-/// without the authentication layer (tests, or a future local call).
-fn principal_name(principal: &Option<Extension<Principal>>) -> &str {
+/// Who a request bills and discounts as: the authenticated principal's
+/// name and group, or an empty caller when an extractor ran without the
+/// authentication layer (tests, or a future local call).
+#[derive(Debug, Clone)]
+pub(crate) struct Caller {
+    pub name: String,
+    pub group: String,
+    pub admin: bool,
+}
+
+impl Caller {
+    /// The gateway's own classifier and tool-loop calls: no group, metered
+    /// like a user call when balances are on.
+    fn magpie() -> Self {
+        Self {
+            name: "magpie".to_owned(),
+            group: String::new(),
+            admin: false,
+        }
+    }
+}
+
+fn caller_of(principal: &Option<Extension<Principal>>) -> Caller {
     principal
         .as_ref()
-        .map(|Extension(principal)| principal.name.as_str())
-        .unwrap_or("")
+        .map(|Extension(principal)| Caller {
+            name: principal.name.clone(),
+            group: principal.group.clone(),
+            admin: principal.is_admin(),
+        })
+        .unwrap_or(Caller {
+            name: String::new(),
+            group: String::new(),
+            admin: false,
+        })
 }
 
 #[cfg(test)]
@@ -6268,15 +6521,23 @@ mod tests {
             });
             let requested = "group/daily";
             let body = Bytes::from(json!({"model":requested,"stream":stream,"messages":[{"role":"user","content":"private prompt"}]}).to_string());
-            let task = tokio::spawn(proxy(
-                state,
-                HeaderMap::default(),
-                body,
-                ClientWire::Chat {
-                    include_usage: true,
-                },
-                "tester",
-            ));
+            let caller = Caller {
+                name: "tester".to_owned(),
+                group: String::new(),
+                admin: false,
+            };
+            let task = tokio::spawn(async move {
+                proxy(
+                    state,
+                    HeaderMap::default(),
+                    body,
+                    ClientWire::Chat {
+                        include_usage: true,
+                    },
+                    &caller,
+                )
+                .await
+            });
             tokio::time::timeout(Duration::from_secs(4), notified.notified())
                 .await
                 .unwrap();
@@ -6340,25 +6601,28 @@ mod tests {
         let wire = || ClientWire::Chat {
             include_usage: true,
         };
+        let caller = Caller {
+            name: "tester".to_owned(),
+            group: String::new(),
+            admin: false,
+        };
         // One request consumes the minute at once.
-        proxy(
-            state.clone(),
-            HeaderMap::default(),
-            body(),
-            wire(),
-            "tester",
-        )
-        .await;
+        proxy(state.clone(), HeaderMap::default(), body(), wire(), &caller).await;
         let who = crate::affinity::who_of("solo", "private-test-key");
         assert_eq!(state.rpms.used(&who), 1);
         // A second parks for the room; aborting it is its agent going.
-        let parked = tokio::spawn(proxy(
-            state.clone(),
-            HeaderMap::default(),
-            body(),
-            wire(),
-            "tester",
-        ));
+        let parked_caller = caller.clone();
+        let parked_state = state.clone();
+        let parked = tokio::spawn(async move {
+            proxy(
+                parked_state,
+                HeaderMap::default(),
+                body(),
+                wire(),
+                &parked_caller,
+            )
+            .await
+        });
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while state.rpms.used(&who) != 2 && std::time::Instant::now() < deadline {
             tokio::task::yield_now().await;
