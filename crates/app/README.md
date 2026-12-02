@@ -18,7 +18,8 @@ npm run build
 ```
 
 `npm run build` writes `ui/dist`. Host that directory as static files and
-configure the static host or reverse proxy to forward the API paths to the
+configure the static host or reverse proxy to forward the API paths
+(`/health`, `/stats`, `/config`, `/auth`, `/v1`, `/v1beta`, `/api`) to the
 gateway. During development, set `MAGPIE_GATEWAY_URL` to override the default
 `http://127.0.0.1:3426` API target.
 
