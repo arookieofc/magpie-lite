@@ -1043,11 +1043,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "magpie-external"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "magpie-gateway",
+ "magpie-store",
+ "rpassword",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "magpie-gateway"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "argon2",
  "async-stream",
  "axum",
  "base64 0.22.1",
@@ -1081,8 +1093,6 @@ dependencies = [
  "anyhow",
  "clap",
  "magpie-gateway",
- "magpie-store",
- "rpassword",
  "serde_json",
  "tempfile",
  "tokio",

@@ -45,7 +45,7 @@ supported modes, native-only policies, and hosted-search boundary.
 ## Quick start
 
 ```sh
-cargo build --release
+cargo build --release -p magpie-lite
 
 # add a second provider to put in the group chain below
 magpie-lite provider add kimi \
@@ -86,6 +86,36 @@ magpie-lite serve --history-file 'D:\magpie\history.jsonl'
 # without either, recent history lives in magpie.db beside the config
 ```
 
+## Deployment editions
+
+| Binary | Intended deployment | Included capabilities |
+|---|---|---|
+| `magpie-lite` | Internal gateway | Model routing and fallback groups, chat, embeddings, rerank, OCR, token roles, and upstream cost statistics |
+| `magpie-external` | Customer-facing gateway | Chat protocol routes, model routing and fallback groups, password accounts, self-service API keys, selling prices, group multipliers, wallets, and per-route cost audit |
+
+Build each release in a separate Cargo invocation. Cargo unifies dependency
+features across packages in a single invocation, so requesting both binaries
+together produces an internal binary that refuses to run. `GET /health`
+reports the running `edition`.
+
+```sh
+cargo build --release -p magpie-lite
+cargo build --release -p magpie-external
+# After replacing the placeholders in deployment-specific config copies:
+magpie-lite --config ./internal/config.toml serve
+magpie-external --config ./external/config.toml serve
+```
+
+The default config directory uses the binary name. Keep each deployment's
+`config.toml`, `secrets.enc`, and `magpie.db` together in a separate
+directory. For an existing installation with accounts, selling prices, or
+balances, start `magpie-external` with `--config` pointing at the existing
+config. Back up the config directory before upgrading. The external edition
+requires a private gateway token and an available SQLite database. Point the
+shared console build at the intended gateway and it displays that edition's
+features. Embeddings, rerank, and OCR are available in the internal edition
+while balance settlement covers the chat protocols.
+
 Serving beyond loopback is opt-in and needs a real token:
 
 ```toml
@@ -98,13 +128,14 @@ default or empty, because the console, the config editor, and every upstream
 key sit behind that one token. Put a TLS-terminating reverse proxy in front of
 the port; the gateway itself speaks plain HTTP.
 
-With `admin_token` set, roles split into `admin` and `user`: the admin token
-may change providers, groups, pricing, and other configuration, and sees
-`upstream_cost`, margin, and the `by_route` audit layer; the gateway token
-still serves every inference API but management writes answer 403 and
-`/stats`/`/api/trace` keep only the prices we charge. `GET /auth/me` reports
-the caller's role and permissions. Leave `admin_token` empty to keep the old
-single-token behaviour, where every caller is an admin.
+With `admin_token` set, the admin token can change configuration and see
+`upstream_cost` and the `by_route` audit layer. The gateway token carries
+the `user` role and can call the enabled inference APIs and see its own
+usage. On the external edition the user sees the selling price and the
+administrator also sees the upstream cost and margin. `GET /auth/me`
+reports the caller's role and permissions. An empty `admin_token` gives the
+gateway token the admin role. Set a separate private admin token for a
+customer-facing deployment.
 
 For one token per device or person, name them in the same file:
 
@@ -126,23 +157,22 @@ contains that caller's own requests. Secrets move into `secrets.enc` like
 provider keys; the console's Groups page can also issue, rotate, and revoke
 tokens (`/config/tokens`).
 
-### Password accounts
+### Password accounts and API keys
 
-The console also supports ordinary account/password logins. Sign in once with
-the gateway or admin token, open **Groups → Password accounts**, and create an
+The external console supports account/password logins. Sign in with
+an admin credential, open **Groups → Password accounts**, and create an
 account with a role. Accounts can be managed from the terminal instead, which
 works without a running console:
 
 ```sh
-magpie-lite account add alice --role admin   # prompts twice, input hidden
-magpie-lite account passwd alice             # reset, keeping the role
-magpie-lite account list
-magpie-lite account rm alice
-echo "$PASSWORD" | magpie-lite account add bob --role user --password-stdin
+magpie-external account add alice --role user   # prompts twice, input hidden
+magpie-external account passwd alice
+magpie-external account list
+magpie-external account rm alice
 ```
 
 Hand-edited TOML works too: write a plaintext `password` under
-`[[accounts]]`, and the next `serve` (or any `magpie-lite` command) hashes it,
+`[[accounts]]`, and the next `serve` hashes it,
 moves the hash into `secrets.enc`, and removes the plaintext from the file.
 Passwords must be 10–256 characters with no control characters; a TOML
 `password` replaces the stored hash for that account.
@@ -164,15 +194,20 @@ or any account-management response. Static gateway/admin tokens and named
 `[[tokens]]` keep working unchanged, which leaves a bootstrap path if every
 account password is lost.
 
+Signed-in accounts can issue or revoke their own API keys in the console or
+through `/auth/keys`. Each key carries the user role and inherits the account's billing group.
+Usage and deductions for all of the account's keys share its wallet. Deleting
+an account revokes its API keys.
+
 ### Prices and named tokens
 
-The sell-price layer and named `[[tokens]]` are editable from the terminal
-too, which is handy on a headless machine:
+The external sell-price layer and named `[[tokens]]` are editable from the
+terminal. Named token management is available in both editions.
 
 ```sh
-magpie-lite price set deepseek/deepseek-chat --input 1.5 --output 4 --cache-read 0.15
-magpie-lite price list      # our price next to the upstream list price we know
-magpie-lite price rm deepseek/deepseek-chat
+magpie-external price set deepseek/deepseek-chat --input 1.5 --output 4 --cache-read 0.15
+magpie-external price list
+magpie-external price rm deepseek/deepseek-chat
 
 magpie-lite token add ci --role user    # samples a secret and prints it once
 magpie-lite token rotate ci             # a new secret; the old one stops working
@@ -182,7 +217,18 @@ magpie-lite token rm ci
 
 Our price is the one users see on `/stats` and in the console; the upstream
 list price stays in the admin layer. A model with no entry of ours bills at
-the upstream list price.
+the known upstream price. Each provider/model in a routing group settles at
+its own price when selected. A configured user group multiplier applies to
+either price.
+
+Create a wallet for each customer account or standalone named token with
+`magpie-external balance set alice --amount 10`. The shared gateway token,
+when given the user role, uses the wallet named `gateway`. Requests without
+enough credit or a wallet receive HTTP 402. An unavailable price or ledger
+blocks dispatch with HTTP 503. The gateway reserves an estimate for the
+highest-priced available candidate and settles on measured usage. The actual
+charge can exceed the estimate and leave a negative balance. Admin requests
+are exempt from balance deductions.
 
 ## Streaming timeouts
 
@@ -454,12 +500,11 @@ configuration in place. Run one gateway process per config file: the external-ch
 check does not lock out simultaneous writes from other processes. Comments and
 formatting are rewritten when saving TOML.
 
-The repository ships [`config.example.toml`](config.example.toml) as an
-annotated starting point: gateway tokens and streaming limits, chat providers
-with key pools, `embeddings`/`rerankers`/`ocrs` lists for the retrieval
-endpoints, route groups with rules, and the sell-price layer. Copy it to the
-standard config path (or pass it with `--config`) and replace the placeholder
-keys and model ids.
+Use [`config.example.toml`](config.example.toml) for the internal deployment
+and [`config.external.example.toml`](config.external.example.toml) for the
+customer-facing deployment. Copy the example to the deployment's config
+directory or pass the copied file with `--config`, then fill in the tokens,
+provider keys, and model IDs.
 
 `serve --host` (default `127.0.0.1`), `serve --port`, and `serve --history-file`
 remain runtime overrides and are not persisted by provider or group edits.
@@ -473,6 +518,7 @@ for editing; use `serve_with_config_path` to enable it.
 | `crates/core` | The IR and the wire codecs (chat, responses, anthropic, gemini), streaming included |
 | `crates/gateway` | The axum server, model routing, upstream clients, SSE translation |
 | `crates/cli` | The `magpie-lite` gateway and provider/group management binary |
+| `crates/external` | The `magpie-external` gateway and account, price, and balance management binary |
 
 ## Design
 

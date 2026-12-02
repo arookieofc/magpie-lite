@@ -1,25 +1,11 @@
 //! User balances on top of the SQLite store.
 //!
-//! A row for a caller means the caller is metered: a request holds an
-//! estimated upper bound before it is sent, and settlement refunds the hold
-//! and takes the real cost when it finishes. No row means the caller is not
-//! metered, which keeps existing installs working until an admin sets a
-//! balance.
+//! A customer needs a wallet before sending paid traffic. Each request holds
+//! an estimate before dispatch and settles against measured usage afterward.
 
 use std::sync::Arc;
 
-use magpie_store::Store;
-
-/// What a pre-request hold decided.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum HoldDecision {
-    /// The caller is not metered.
-    Unmetered,
-    /// This much USD was taken up front.
-    Held(f64),
-    /// The caller is metered and cannot cover the hold.
-    Insufficient { available: f64 },
-}
+use magpie_store::{BalanceHold, Hold, Store};
 
 /// One metered caller, as the console sees it.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -29,8 +15,7 @@ pub struct BalanceSnapshot {
     pub updated_ms: i64,
 }
 
-/// The gateway's view of the balance table. Without a store every caller is
-/// unmetered, so a database failure never blocks a request.
+/// Access to the balance table for the external gateway.
 #[derive(Debug, Clone, Default)]
 pub struct BalanceLedger {
     store: Option<Arc<Store>>,
@@ -46,40 +31,26 @@ impl BalanceLedger {
         self.store.is_some()
     }
 
-    /// A caller's amount; `None` means unmetered (or no store).
-    pub fn balance(&self, name: &str) -> Option<f64> {
-        let store = self.store.as_ref()?;
-        match store.balance_of(name) {
-            Ok(amount) => amount,
-            Err(error) => {
-                tracing::warn!(%error, %name, "could not read balance; treating as unmetered");
-                None
-            }
-        }
+    /// A caller's amount, when the wallet is available.
+    pub fn balance(&self, name: &str) -> anyhow::Result<Option<f64>> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("balance database unavailable"))?;
+        store.balance_of(name)
     }
 
     /// Take an estimated upper bound before sending a request.
-    pub fn hold(&self, name: &str, amount: f64) -> HoldDecision {
-        let Some(store) = self.store.as_ref() else {
-            return HoldDecision::Unmetered;
-        };
-        match store.hold_balance(name, amount) {
-            Ok(magpie_store::Hold::Unmetered) => HoldDecision::Unmetered,
-            Ok(magpie_store::Hold::Held(amount)) => HoldDecision::Held(amount),
-            Ok(magpie_store::Hold::Insufficient { available }) => {
-                HoldDecision::Insufficient { available }
-            }
-            Err(error) => {
-                // A broken ledger must not block inference; it will not
-                // bill this caller either, which is the safer failure.
-                tracing::warn!(%error, %name, "could not hold balance; not metering this call");
-                HoldDecision::Unmetered
-            }
-        }
+    pub fn hold(&self, name: &str, amount: f64) -> anyhow::Result<Hold> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("balance database unavailable"))?;
+        store.hold_balance(name, amount)
     }
 
     /// Refund the hold and charge the real cost.
-    pub fn settle(&self, name: &str, held: f64, actual: f64) {
+    pub fn settle(&self, name: &str, held: BalanceHold, actual: f64) {
         let Some(store) = self.store.as_ref() else {
             return;
         };

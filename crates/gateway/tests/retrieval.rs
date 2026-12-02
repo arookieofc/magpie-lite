@@ -1,3 +1,5 @@
+#![cfg(not(feature = "external"))]
+
 //! `/v1/embeddings` and `/v1/rerank` are not chats: the body goes to the
 //! model's provider untranslated at its base plus the endpoint path, the
 //! model id swapped for the provider's own, and the answer comes back as

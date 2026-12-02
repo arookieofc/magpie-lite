@@ -23,6 +23,7 @@ pub mod model_gone;
 pub mod model_rest;
 pub mod object_root;
 pub mod optional_fields;
+#[cfg(feature = "accounts")]
 pub mod password;
 pub mod presets;
 pub mod prices;

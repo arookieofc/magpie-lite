@@ -1,0 +1,44 @@
+# Copy to the magpie-external config directory, or pass the copy with --config.
+# Keep this deployment in its own directory with its own magpie.db and secrets.enc.
+# Replace both tokens and fill the provider key before starting the gateway.
+port = 3427
+token = ""
+admin_token = ""
+default_provider = "deepseek"
+
+[[provider]]
+id = "deepseek"
+protocol = "chat"
+base_url = "https://api.deepseek.com/v1"
+api_key = "REPLACE_WITH_YOUR_PROVIDER_KEY"
+models = ["deepseek-chat"]
+
+[[group]]
+id = "daily"
+name = "Daily"
+routes = ["deepseek/deepseek-chat"]
+
+# Create accounts from the console or run:
+# magpie-external --config ./config.toml account add alice --role user --group vip
+# Set the initial credit in the console or run:
+# magpie-external --config ./config.toml balance set alice --amount 10
+# Alice can then sign in and issue API keys that share this balance.
+
+# Optional independent API key. Fund its wallet using the token name.
+# [[tokens]]
+# name = "integration"
+# token = "REPLACE_WITH_A_PRIVATE_INTEGRATION_KEY"
+# role = "user"
+# group = "vip"
+
+# USD per million tokens, keyed by the actual provider/model route.
+# Replace these example selling prices with your own. Omit a route to use its
+# known upstream price. Include each fallback route that needs a custom price.
+[pricing.models."deepseek/deepseek-chat"]
+input = 1.50
+output = 4.00
+cache_read = 0.15
+cache_write = 0.0
+
+[pricing.group_multipliers]
+vip = 0.9

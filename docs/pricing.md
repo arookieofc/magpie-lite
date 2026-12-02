@@ -1,6 +1,7 @@
 # Billing: sell price over upstream cost
 
-Every request keeps two cost layers:
+The internal gateway tracks token usage and upstream cost. The external
+gateway keeps two cost layers:
 
 - `cost` is what we bill for the call.
 - `upstream_cost` is the serving provider's listed price for the same tokens.
@@ -34,7 +35,7 @@ The Groups page has a Pricing card for the provider/model sell prices. The
 same values are available at `PUT /config/pricing` and appear in the
 `GET /config` snapshot as `pricing`.
 
-From the terminal, `magpie-lite price set deepseek/deepseek-chat --input 1.5
+From the terminal, `magpie-external price set deepseek/deepseek-chat --input 1.5
 --output 4` upserts one entry without touching the rest, `price list` shows
 our price next to the upstream list price, and `price rm` drops the entry so
 the model bills upstream again.
@@ -42,6 +43,19 @@ the model bills upstream again.
 The gateway records both layers at finish time. The serving base URL chooses
 `upstream_cost`; the configured sell layer chooses `cost` when it has a
 matching provider/model price, otherwise `cost` falls back to `upstream_cost`.
+
+## Wallets
+
+The external gateway applies the caller's `pricing.group_multipliers` rate
+to the selling price. API keys issued by an account share its group and
+wallet. An independent named token uses its own name for billing.
+
+User requests reserve an estimate based on the most expensive candidate in
+the routing plan. The gateway settles the charge using measured usage and
+the final route's price. Missing or insufficient credit returns HTTP 402
+before dispatch. A price or ledger failure returns HTTP 503. If measured
+usage exceeds the reservation, settlement can leave a negative balance.
+Admin requests are exempt from balance deductions.
 
 ## Estimates
 

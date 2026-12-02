@@ -108,6 +108,8 @@ pub struct TokenConfig {
     /// Empty (the default) means no group and no discount.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub group: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub account: String,
 }
 
 /// A password account in `config.toml`.

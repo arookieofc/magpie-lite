@@ -2,7 +2,8 @@
 #
 # Copy this file to the platform config path and edit it:
 #   Windows      %APPDATA%\magpie-lite\config.toml
-#   Linux/macOS  ~/.config/magpie-lite/config.toml
+#   Linux        ~/.config/magpie-lite/config.toml
+#   macOS        ~/Library/Application Support/magpie-lite/config.toml
 # Or keep it anywhere and run:
 #   magpie-lite serve --config ./config.toml
 #
@@ -22,15 +23,15 @@ port = 3426
 
 # Every API and the console send this token as Bearer, x-api-key, or
 # x-goog-api-key. Replace it before serving beyond loopback.
-token = "change-me"
+token = "magpie-lite"
 
 # Optional second token. With it set, this token carries the `admin` role:
-# configuration writes, pricing, and the upstream cost/audit layer. The
+# configuration writes and the upstream cost/audit layer. The
 # gateway token then carries the `user` role: every inference API plus
 # read-only console views, with management writes answered 403 and upstream
 # cost hidden. Leave empty and the gateway token keeps the admin role as
 # before. `GET /auth/me` reports the caller's role and permissions.
-admin_token = "change-me-admin"
+# admin_token = ""
 
 # Named tokens: one per device or person, each with a role. Every token may
 # call the inference APIs; the role decides whether the holder can change
@@ -44,24 +45,11 @@ admin_token = "change-me-admin"
 # name = "laptop"
 # token = "REPLACE_ME"
 # role = "user"      # user (default) | admin
-# group = "vip"      # optional; see pricing.group_multipliers
 #
 # [[tokens]]
 # name = "ops"
 # token = "REPLACE_ME_TOO"
 # role = "admin"
-
-# Password accounts can be created in the console (Groups -> Password accounts),
-# from the CLI (`magpie-lite account add alice --role admin`, which prompts for
-# the password), or right here. A plaintext `password` is hashed on the next
-# load and moved into `secrets.enc`; the TOML keeps only the name and role, and
-# the password is never shown by the API or written back to this file.
-#
-# [[accounts]]
-# name = "alice"
-# role = "user"      # user (default) | admin
-# group = "vip"      # optional; see pricing.group_multipliers
-# password = "choose-a-long-password"  # hashed on load, then removed here
 
 # Provider used when a bare model id is owned by several providers.
 default_provider = "deepseek"
@@ -193,34 +181,3 @@ images = true
 use = "deepseek/deepseek-reasoner"
 tokens = 60000
 useEffort = "high"
-
-# ---------------------------------------------------------------------------
-# Selling prices
-# ---------------------------------------------------------------------------
-
-# Prices are USD per million tokens, keyed by `provider/model`. A matching
-# entry is what we charge; when none matches, the upstream list price is
-# used as-is. The console shows our price to users and the upstream price
-# plus margin only to the admin token. Keys name concrete routes, so every
-# member of a group is priced and billed on its own: give `a/one` and `b/two`
-# separate entries even when both are reached through `group/daily`.
-[pricing.models."deepseek/deepseek-chat"]
-input = 0.27
-output = 1.10
-cache_read = 0.07
-cache_write = 0.0
-
-[pricing.models."kimi/moonshot-v1-128k"]
-input = 0.60
-output = 2.40
-
-# User-group multipliers, applied on top of either price layer (our explicit
-# price, or the upstream fallback). `vip = 0.9` charges a `vip` caller 90%
-# of the normal sell price. A caller with no group, or a group with no entry,
-# pays 1.0. Balances are separate and live in `magpie.db` (console: Groups ->
-# Balances, or `magpie-lite balance set <name> --amount 10`); a caller with a
-# balance row is metered, one without is unlimited.
-#
-# [pricing.group_multipliers]
-# vip = 0.9
-# internal = 0.0

@@ -8,6 +8,7 @@ import Select from "./Select";
 import { useT } from "../i18n";
 
 interface Props {
+  external: boolean;
   config: Config | null;
   busy: boolean;
   setBusy: (busy: boolean) => void;
@@ -16,7 +17,7 @@ interface Props {
 
 type Role = TokenEntry["role"];
 
-export default function TokenSettings({ config, busy, setBusy, onChanged }: Props) {
+export default function TokenSettings({ external, config, busy, setBusy, onChanged }: Props) {
   const t = useT();
   const [name, setName] = useState("");
   const [secret, setSecret] = useState("");
@@ -59,7 +60,9 @@ export default function TokenSettings({ config, busy, setBusy, onChanged }: Prop
       return;
     }
     const ok = await run(
-      () => api.post("/config/tokens", { name: trimmed, token: secret, role, group: group.trim() }),
+      () => api.post("/config/tokens", {
+        name: trimmed, token: secret, role, ...(external ? { group: group.trim() } : {}),
+      }),
       t("tokens.created"),
     );
     if (ok) {
@@ -124,11 +127,11 @@ export default function TokenSettings({ config, busy, setBusy, onChanged }: Prop
             <p className="setting-note">{t("tokens.listDesc")}</p>
           </div>
         </div>
-        <div className="token-table">
+        <div className={external ? "token-table" : "token-table token-table-internal"}>
           <div className="token-row token-row-head" aria-hidden="true">
             <span>{t("tokens.name")}</span>
             <span>{t("tokens.role")}</span>
-            <span>{t("tokens.group")}</span>
+            {external && <span>{t("tokens.group")}</span>}
             <span>{t("tokens.secret")}</span>
             <span>{t("tokens.actions")}</span>
           </div>
@@ -145,10 +148,10 @@ export default function TokenSettings({ config, busy, setBusy, onChanged }: Prop
                     { value: "user", label: t("tokens.roleUser") },
                     { value: "admin", label: t("tokens.roleAdmin") },
                   ]}
-                  disabled={busy}
+                  disabled={busy || Boolean(token.account)}
                   aria-label={t("tokens.roleFor", { name: token.name })}
                 />
-                <Input
+                {external && (token.account ? <code className="mono">{token.account}</code> : <Input
                   size="sm"
                   mono
                   placeholder={t("tokens.groupPh")}
@@ -164,7 +167,7 @@ export default function TokenSettings({ config, busy, setBusy, onChanged }: Prop
                       void changeGroup(token, next);
                     }
                   }}
-                />
+                />)}
                 {rotating === token.name ? (
                   <Input
                     type="password"
@@ -217,7 +220,7 @@ export default function TokenSettings({ config, busy, setBusy, onChanged }: Prop
             ))
           )}
         </div>
-        <div className="token-row token-row-new">
+        <div className={`token-row token-row-new${external ? "" : " token-row-internal"}`}>
           <Input
             size="sm"
             mono
@@ -237,7 +240,7 @@ export default function TokenSettings({ config, busy, setBusy, onChanged }: Prop
             disabled={busy}
             aria-label={t("tokens.role")}
           />
-          <Input
+          {external && <Input
             size="sm"
             mono
             placeholder={t("tokens.groupPh")}
@@ -245,7 +248,7 @@ export default function TokenSettings({ config, busy, setBusy, onChanged }: Prop
             disabled={busy}
             onChange={(e) => setGroup(e.target.value)}
             aria-label={t("tokens.group")}
-          />
+          />}
           <Input
             type="password"
             size="sm"

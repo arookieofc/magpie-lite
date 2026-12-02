@@ -52,6 +52,7 @@ pub struct PromptFingerprint {
     est_input_tokens: u64,
 }
 
+#[cfg(feature = "external")]
 impl PromptFingerprint {
     /// The locally estimated prompt size in tokens, for upper-bound holds.
     pub fn estimated_input_tokens(&self) -> u64 {
@@ -1255,6 +1256,7 @@ pub struct RequestTracker {
     /// Base URL of the route now under way, for price lookup at finish.
     base_url: String,
     /// Our sell prices layered over the upstream list price.
+    #[cfg(feature = "external")]
     pricing: crate::config::PricingConfig,
     /// When the current attempt's first bytes arrived (request timeline),
     /// for the record's TTFT.
@@ -1275,8 +1277,8 @@ pub struct RequestTracker {
     try_started: Option<Instant>,
     /// The balance ledger this call is metered with, when the caller has
     /// one, and the amount taken before the send.
-    ledger: Option<crate::balance::BalanceLedger>,
-    held: f64,
+    #[cfg(feature = "external")]
+    balance_hold: Option<(crate::balance::BalanceLedger, magpie_store::BalanceHold)>,
     finished: bool,
 }
 
@@ -1326,6 +1328,7 @@ impl RequestTracker {
             usage: Usage::default(),
             reask_usage: Usage::default(),
             base_url: String::new(),
+            #[cfg(feature = "external")]
             pricing: crate::config::PricingConfig::default(),
             first_content: None,
             first_token: None,
@@ -1335,8 +1338,8 @@ impl RequestTracker {
             stream_out_non_ascii: 0,
             try_index: None,
             try_started: None,
-            ledger: None,
-            held: 0.0,
+            #[cfg(feature = "external")]
+            balance_hold: None,
             finished: false,
         }
     }
@@ -1347,15 +1350,20 @@ impl RequestTracker {
     }
 
     /// Name the user group whose sell-price multiplier applies to this call.
+    #[cfg(feature = "external")]
     pub fn set_group(&mut self, group: &str) {
         self.record.group = group.to_owned();
     }
 
     /// Bill this call against a metered balance: `held` USD was already
     /// taken, so finishing refunds it and charges the recorded cost.
-    pub fn set_balance(&mut self, ledger: crate::balance::BalanceLedger, held: f64) {
-        self.ledger = Some(ledger);
-        self.held = held;
+    #[cfg(feature = "external")]
+    pub fn set_balance(
+        &mut self,
+        ledger: crate::balance::BalanceLedger,
+        held: magpie_store::BalanceHold,
+    ) {
+        self.balance_hold = Some((ledger, held));
     }
 
     /// Observe a non-empty streamed output fragment (text, thinking, or tool args)
@@ -1379,6 +1387,7 @@ impl RequestTracker {
     }
 
     /// Apply the configured sell-price layer at finish.
+    #[cfg(feature = "external")]
     pub fn set_pricing(&mut self, pricing: &crate::config::PricingConfig) {
         self.pricing = pricing.clone();
     }
@@ -1641,6 +1650,7 @@ impl RequestTracker {
         self.record.upstream_cost = upstream_cost;
         self.record.upstream_cost_estimated =
             upstream_cost.is_some() && !quote.is_some_and(|q| q.listed);
+        #[cfg(feature = "external")]
         let sell = self.pricing.sell_quote_with(
             &self.record.provider,
             &self.record.requested_model,
@@ -1655,13 +1665,16 @@ impl RequestTracker {
             upstream_cost,
             self.pricing.multiplier_for(&self.record.group),
         );
+        #[cfg(not(feature = "external"))]
+        let sell = upstream_cost.map(|cost| (cost, false));
         self.record.cost = sell.map(|(cost, _)| cost);
         self.record.cost_estimated = sell.is_some_and(|(_, exact)| !exact || usage_estimated);
         self.record.usage_estimated = usage_estimated;
-        if let Some(ledger) = self.ledger.take() {
+        #[cfg(feature = "external")]
+        if let Some((ledger, held)) = self.balance_hold.take() {
             ledger.settle(
                 &self.record.principal,
-                self.held,
+                held,
                 self.record.cost.unwrap_or(0.0),
             );
         }
@@ -2336,6 +2349,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "external")]
     fn pricing_falls_back_to_upstream_when_no_explicit_price_matches() {
         let log = Arc::new(Mutex::new(RequestLog::default()));
         let mut t = tracker(log.clone());
@@ -2365,6 +2379,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "external")]
     fn explicit_provider_model_price_overrides_upstream() {
         let log = Arc::new(Mutex::new(RequestLog::default()));
         let mut t = tracker(log.clone());

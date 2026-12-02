@@ -96,7 +96,7 @@ export default function AuthGate({
   theme,
   setTheme,
 }: {
-  onPasswordSubmit: (name: string, password: string) => Promise<void>;
+  onPasswordSubmit?: (name: string, password: string) => Promise<void>;
   onTokenSubmit: (token: string) => void;
   authError: boolean;
   theme: ThemeChoice;
@@ -106,6 +106,7 @@ export default function AuthGate({
   const [show, setShow] = useState(false);
   const [mode, setMode] = useState<"account" | "token">("account");
   const [submitting, setSubmitting] = useState(false);
+  const accountMode = mode === "account" && Boolean(onPasswordSubmit);
 
   return (
     <main className="auth-screen">
@@ -116,7 +117,7 @@ export default function AuthGate({
         onSubmit={async (event) => {
           event.preventDefault();
           const data = new FormData(event.currentTarget);
-          if (mode === "account") {
+          if (accountMode && onPasswordSubmit) {
             const name = String(data.get("name") ?? "").trim();
             const password = String(data.get("password") ?? "");
             if (!name || !password) return;
@@ -138,7 +139,7 @@ export default function AuthGate({
           </span>
           <div className="auth-brand-text">
             <b>magpie</b>
-            <small>lite gateway</small>
+            <small>{onPasswordSubmit ? "external gateway" : "lite gateway"}</small>
           </div>
         </div>
 
@@ -146,9 +147,9 @@ export default function AuthGate({
           <p className="auth-eyebrow">{t("auth.eyebrow")}</p>
           <h1>{t("auth.title")}</h1>
         </div>
-        <p className="auth-copy">{t("auth.copy")}</p>
+        <p className="auth-copy">{t(onPasswordSubmit ? "auth.copy" : "auth.internalCopy")}</p>
 
-        <div className="auth-switch" role="tablist" aria-label={t("auth.method")}>
+        {onPasswordSubmit && <div className="auth-switch" role="tablist" aria-label={t("auth.method")}>
           <button
             type="button"
             role="tab"
@@ -167,7 +168,7 @@ export default function AuthGate({
           >
             {t("auth.tokenTab")}
           </button>
-        </div>
+        </div>}
 
         {authError ? (
           <Notice tone="bad" icon={<ShieldAlert size={16} />} live>
@@ -175,7 +176,7 @@ export default function AuthGate({
           </Notice>
         ) : null}
 
-        {mode === "account" ? (
+        {accountMode ? (
           <>
             <div className="auth-field">
               <label htmlFor="account-name">{t("auth.nameLabel")}</label>
@@ -246,7 +247,7 @@ export default function AuthGate({
 
         <p className="auth-foot">
           <ShieldCheck size={14} aria-hidden="true" />
-          <span>{t("auth.foot")}</span>
+          <span>{t(onPasswordSubmit ? "auth.foot" : "auth.internalFoot")}</span>
         </p>
       </form>
     </main>

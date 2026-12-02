@@ -92,6 +92,7 @@ export interface StatsRange {
 
 export default function App() {
   const [healthy, setHealthy] = useState<boolean | null>(null);
+  const [external, setExternal] = useState(false);
   const [localToken, setLocalToken] = useState(storedToken);
   const [authError, setAuthError] = useState(false);
   const [data, setData] = useState<GatewayData>({
@@ -258,8 +259,11 @@ export default function App() {
     let cancelled = false;
     async function check() {
       try {
-        await api.get("/health");
-        if (!cancelled) setHealthy(true);
+        const status = await api.get<{ edition?: string }>("/health");
+        if (!cancelled) {
+          setHealthy(true);
+          setExternal(status.edition === "external");
+        }
       } catch {
         if (!cancelled) setHealthy(false);
       }
@@ -364,7 +368,7 @@ export default function App() {
         authError={authError}
         theme={theme}
         setTheme={setTheme}
-        onPasswordSubmit={loginWithPassword}
+        onPasswordSubmit={external ? loginWithPassword : undefined}
         onTokenSubmit={(token) => {
           setAuthError(false);
           api.setLocalToken(token);
@@ -388,7 +392,7 @@ export default function App() {
           collapsed={collapsed}
           onToggleCollapse={() => setCollapsed((c) => !c)}
           onSignOut={() => {
-            void api.post("/auth/logout").catch(() => undefined);
+            if (external) void api.post("/auth/logout").catch(() => undefined);
             setAuthError(false);
             setLocalToken("");
           }}
@@ -446,7 +450,7 @@ export default function App() {
             subtitle={t("page.overviewSub")}
           />
           <StatsGauge stats={data.stats} />
-          <MyBalance revision={data.config?.revision ?? 0} />
+          {external && <MyBalance refreshedAt={data.lastUpdate} />}
           <div className="grid-main-side">
             <Activity stats={data.stats} />
             <ProviderTotals stats={data.stats} config={data.config} presets={presets} />
@@ -497,6 +501,7 @@ export default function App() {
 
         <section className="view" hidden={view !== "groups"} aria-label={t("page.groupsTitle")}>
           <Groups
+            external={external}
             config={data.config}
             models={data.models}
             stats={data.stats}

@@ -1,0 +1,23 @@
+[package]
+name = "magpie-external"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["external"]
+external = ["magpie-gateway/external"]
+
+[[bin]]
+name = "magpie-external"
+path = "src/main.rs"
+required-features = ["external"]
+
+[dependencies]
+magpie-gateway = { path = "../gateway" }
+magpie-store = { path = "../store" }
+anyhow.workspace = true
+clap.workspace = true
+rpassword = "7"
+serde_json.workspace = true
+tokio.workspace = true

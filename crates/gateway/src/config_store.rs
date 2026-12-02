@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
 use crate::config::{Config, ConfigSnapshot};
+#[cfg(feature = "external")]
 use crate::session::{IssuedSession, SessionStore};
 
 pub use magpie_router::auth::{Permission, Role};
@@ -33,6 +34,7 @@ pub struct Principal {
 pub struct Authenticated {
     pub principal: Principal,
     /// The session token, when the caller signed in with an account.
+    #[cfg(feature = "external")]
     pub session: Option<String>,
 }
 
@@ -62,7 +64,9 @@ struct Inner {
     updates: Mutex<()>,
     path: Option<PathBuf>,
     next_key_generation: AtomicU64,
+    #[cfg(feature = "external")]
     sessions: SessionStore,
+    #[cfg(feature = "external")]
     balances: crate::balance::BalanceLedger,
 }
 
@@ -251,12 +255,13 @@ impl ConfigStore {
     }
 
     /// Like [`new`](Self::new), with the database that holds user balances.
-    /// `None` leaves every caller unmetered (tests, and a run whose database
-    /// could not be opened).
+    /// In the external gateway, `None` leaves the balance ledger unavailable.
     pub fn with_store(
         mut config: Config,
         path: Option<PathBuf>,
-        store: Option<Arc<magpie_store::Store>>,
+        #[cfg_attr(not(feature = "external"), allow(unused_variables))] store: Option<
+            Arc<magpie_store::Store>,
+        >,
     ) -> Self {
         for (index, provider) in config.provider.iter_mut().enumerate() {
             provider.key_generation = index as u64 + 1;
@@ -272,12 +277,15 @@ impl ConfigStore {
             updates: Mutex::new(()),
             path,
             next_key_generation,
+            #[cfg(feature = "external")]
             sessions: SessionStore::default(),
+            #[cfg(feature = "external")]
             balances: crate::balance::BalanceLedger::new(store),
         }))
     }
 
     /// The balance ledger sharing this store's database.
+    #[cfg(feature = "external")]
     pub fn balances(&self) -> crate::balance::BalanceLedger {
         self.0.balances.clone()
     }
@@ -318,6 +326,22 @@ impl ConfigStore {
                 continue;
             }
             if bool::from(supplied.as_bytes().ct_eq(token.token.as_bytes())) {
+                #[cfg(feature = "external")]
+                if !token.account.is_empty() {
+                    return guard
+                        .accounts
+                        .iter()
+                        .find(|account| account.name == token.account)
+                        .map(|account| Principal {
+                            name: account.name.clone(),
+                            role: Role::User,
+                            group: account.group.clone(),
+                        });
+                }
+                #[cfg(not(feature = "external"))]
+                if !token.account.is_empty() {
+                    return None;
+                }
                 return Some(Principal {
                     name: token.name.clone(),
                     role: token.role,
@@ -351,18 +375,25 @@ impl ConfigStore {
         if let Some(principal) = self.principal_of(supplied) {
             return Some(Authenticated {
                 principal,
+                #[cfg(feature = "external")]
                 session: None,
             });
         }
-        let name = self.0.sessions.lookup(supplied)?;
-        let principal = self.account_principal(&name)?;
-        Some(Authenticated {
-            principal,
-            session: Some(supplied.to_owned()),
-        })
+        #[cfg(feature = "external")]
+        {
+            let name = self.0.sessions.lookup(supplied)?;
+            let principal = self.account_principal(&name)?;
+            Some(Authenticated {
+                principal,
+                session: Some(supplied.to_owned()),
+            })
+        }
+        #[cfg(not(feature = "external"))]
+        None
     }
 
     /// The current identity of a configured password account.
+    #[cfg(feature = "external")]
     pub fn account_principal(&self, name: &str) -> Option<Principal> {
         let guard = self.0.current.read().unwrap_or_else(|p| p.into_inner());
         guard
@@ -377,16 +408,19 @@ impl ConfigStore {
     }
 
     /// Issue a browser session for a successfully authenticated account.
+    #[cfg(feature = "external")]
     pub fn issue_session(&self, name: &str) -> anyhow::Result<IssuedSession> {
         self.0.sessions.issue(name)
     }
 
     /// Revoke one session token.
+    #[cfg(feature = "external")]
     pub fn revoke_session(&self, token: &str) -> bool {
         self.0.sessions.revoke(token)
     }
 
     /// Revoke every session belonging to one account.
+    #[cfg(feature = "external")]
     pub fn revoke_account_sessions(&self, name: &str) {
         self.0.sessions.revoke_account(name);
     }
@@ -419,6 +453,8 @@ impl ConfigStore {
                 format!("could not reload {}: {error}", path.display()),
             )
         })?;
+        crate::validate_deployment(&disk)
+            .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
         let current = self.current();
         let (disk_metadata, disk_secrets) = disk.split_secrets();
         let (current_metadata, current_secrets) = current.split_secrets();
@@ -791,18 +827,21 @@ mod tests {
                 token: "laptop-secret".into(),
                 role: Role::User,
                 group: String::new(),
+                ..TokenConfig::default()
             },
             TokenConfig {
                 name: "ops".into(),
                 token: "ops-secret".into(),
                 role: Role::Admin,
                 group: String::new(),
+                ..TokenConfig::default()
             },
             TokenConfig {
                 name: "blank".into(),
                 token: String::new(),
                 role: Role::Admin,
                 group: String::new(),
+                ..TokenConfig::default()
             },
         ];
         let store = ConfigStore::new(config, None);
@@ -1250,7 +1289,10 @@ mod tests {
     fn reload_publishes_a_hand_edit_and_keeps_unchanged_key_generations() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.toml");
-        let mut initial = Config::default();
+        let mut initial = Config {
+            token: "test-reload-credential".into(),
+            ..Config::default()
+        };
         initial.provider.push(reload_provider("a"));
         initial.save_merged(&path, 1).unwrap();
         let store = ConfigStore::new(initial, Some(path.clone()));

@@ -254,6 +254,7 @@ export interface TokenEntry {
   role: "admin" | "user";
   // The user group whose sell-price multiplier applies; empty means none.
   group?: string;
+  account?: string;
 }
 
 // A password login account: identity and role, never a password or hash.
@@ -290,6 +291,8 @@ export interface Me {
   role: "admin" | "user";
   group?: string;
   balance?: number | null;
+  balance_unavailable?: boolean;
+  account_session?: boolean;
   permissions: string[];
 }
 

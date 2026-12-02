@@ -67,6 +67,7 @@ function policyHelp(v: string, t: TFunc): string {
 }
 
 interface Props {
+  external: boolean;
   config: Config | null;
   models: ModelsResponse | null;
   stats: Stats | null;
@@ -317,7 +318,7 @@ function buildRule(draft: RuleDraft, t: TFunc): { rule?: RoutingRule; error?: st
   return { rule };
 }
 
-export default function Groups({ config, stats, busy, setBusy, onChanged }: Props) {
+export default function Groups({ external, config, stats, busy, setBusy, onChanged }: Props) {
   const t = useT();
   const [message, setMessage] = useState("");
   const [editing, setEditing] = useState<{ id: string | null; draft: Draft } | null>(null);
@@ -774,15 +775,15 @@ export default function Groups({ config, stats, busy, setBusy, onChanged }: Prop
         </div>
       </Card>
 
-      <PricingSettings config={config} busy={busy} setBusy={setBusy} onChanged={onChanged} />
-      <BalanceSettings
+      {external && <PricingSettings config={config} busy={busy} setBusy={setBusy} onChanged={onChanged} />}
+      {external && <BalanceSettings
         revision={config?.revision ?? 0}
         busy={busy}
         setBusy={setBusy}
         onChanged={onChanged}
-      />
-      <TokenSettings config={config} busy={busy} setBusy={setBusy} onChanged={onChanged} />
-      <AccountSettings config={config} busy={busy} setBusy={setBusy} onChanged={onChanged} />
+      />}
+      <TokenSettings external={external} config={config} busy={busy} setBusy={setBusy} onChanged={onChanged} />
+      {external && <AccountSettings config={config} busy={busy} setBusy={setBusy} onChanged={onChanged} />}
 
       {!editing && message ? (
         <Notice tone="accent" icon={<Info size={16} />} live>

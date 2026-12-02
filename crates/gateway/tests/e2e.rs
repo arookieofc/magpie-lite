@@ -80,6 +80,7 @@ async fn an_admin_token_keeps_upstream_costs_off_user_replies() {
 /// Roles gate management writes but leave inference and read-only
 /// console views open to the user token.
 #[tokio::test]
+#[cfg(not(feature = "external"))]
 async fn roles_gate_management_but_keep_inference_open() {
     let (upstream, _) = spawn_mock().await;
     let gw = spawn_gateway_with_scope(
@@ -111,6 +112,23 @@ async fn roles_gate_management_but_keep_inference_open() {
         .await
         .unwrap();
     assert_eq!(admin_me["role"], "admin", "{admin_me}");
+    assert_eq!(admin_me["edition"], "internal", "{admin_me}");
+
+    for path in [
+        "/auth/login",
+        "/auth/keys",
+        "/config/accounts",
+        "/config/balances",
+    ] {
+        let response = client
+            .post(format!("{gw}{path}"))
+            .bearer_auth("test-admin")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
 
     // Reading the secret-free console snapshot is open to users.
     let config = client
@@ -162,6 +180,7 @@ async fn roles_gate_management_but_keep_inference_open() {
 /// Named tokens each carry a role, record their own usage, and keep their
 /// secrets out of both the snapshot and the plaintext TOML.
 #[tokio::test]
+#[cfg(not(feature = "external"))]
 async fn named_tokens_carry_roles_and_split_usage() {
     let (upstream, _) = spawn_mock().await;
     let directory = tempfile::tempdir().unwrap();
@@ -176,12 +195,14 @@ async fn named_tokens_carry_roles_and_split_usage() {
                 token: "laptop-secret".into(),
                 role: Role::User,
                 group: String::new(),
+                ..TokenConfig::default()
             },
             TokenConfig {
                 name: "ops".into(),
                 token: "ops-secret".into(),
                 role: Role::Admin,
                 group: String::new(),
+                ..TokenConfig::default()
             },
         ],
         provider: vec![ProviderConfig {
@@ -358,6 +379,7 @@ async fn named_tokens_carry_roles_and_split_usage() {
 /// Password accounts can be created by an admin, log in with a session,
 /// and keep both the password and its hash out of config responses and TOML.
 #[tokio::test]
+#[cfg(feature = "external")]
 async fn password_accounts_login_and_keep_hashes_private() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.toml");
@@ -434,6 +456,72 @@ async fn password_accounts_login_and_keep_hashes_private() {
         .unwrap();
     assert_eq!(me["name"], "alice", "{me}");
     assert_eq!(me["role"], "user", "{me}");
+    assert_eq!(me["edition"], "external", "{me}");
+    assert_eq!(me["balance_unavailable"], true, "{me}");
+
+    let mut keys = Vec::new();
+    for name in ["alice-laptop", "alice-tablet"] {
+        let reply = client
+            .post(format!("{gw}/auth/keys"))
+            .bearer_auth(&session)
+            .json(&json!({"name": name}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            reply.status(),
+            StatusCode::CREATED,
+            "{}",
+            reply.text().await.unwrap()
+        );
+        let key: Value = reply.json().await.unwrap();
+        let secret = key["token"].as_str().unwrap().to_owned();
+        let key_me: Value = client
+            .get(format!("{gw}/auth/me"))
+            .bearer_auth(&secret)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(key_me["name"], "alice");
+        assert_eq!(key_me["account_session"], false);
+        keys.push(secret);
+    }
+    let key_management = client
+        .post(format!("{gw}/auth/keys"))
+        .bearer_auth(&keys[0])
+        .json(&json!({"name": "nested"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(key_management.status(), StatusCode::FORBIDDEN);
+
+    let other = client
+        .post(format!("{gw}/config/accounts"))
+        .bearer_auth(&admin_token)
+        .json(&json!({"name": "bob", "password": password}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other.status(), StatusCode::CREATED);
+    let other_login: Value = client
+        .post(format!("{gw}/auth/login"))
+        .json(&json!({"name": "bob", "password": password}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let denied = client
+        .delete(format!("{gw}/auth/keys/alice-laptop"))
+        .bearer_auth(other_login["token"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::NOT_FOUND);
 
     let denied = client
         .post(format!("{gw}/config/tokens"))
@@ -556,6 +644,23 @@ async fn password_accounts_login_and_keep_hashes_private() {
         .await
         .unwrap();
     assert_eq!(stale.status(), StatusCode::UNAUTHORIZED);
+
+    let removed = client
+        .delete(format!("{gw}/config/accounts/alice"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), StatusCode::OK);
+    for key in keys {
+        let stale = client
+            .get(format!("{gw}/auth/me"))
+            .bearer_auth(key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::UNAUTHORIZED);
+    }
 }
 
 /// The retired-model store is process-global; the two tests that re-point
@@ -4598,8 +4703,9 @@ async fn usage_records_the_effort_each_try_was_sent_at() {
 /// real price (after the group multiplier) when the reply lands, and is
 /// refused with 402 when the hold cannot be covered.
 #[tokio::test]
+#[cfg(feature = "external")]
 async fn balances_hold_settle_and_refuse_an_underfunded_call() {
-    let (upstream, _) = spawn_mock().await;
+    let (upstream, last_request) = spawn_mock().await;
     let directory = tempfile::tempdir().unwrap();
     let store = Arc::new(magpie_store::Store::open(&directory.path().join("magpie.db")).unwrap());
     store.set_balance("laptop", 1.0).unwrap();
@@ -4612,6 +4718,7 @@ async fn balances_hold_settle_and_refuse_an_underfunded_call() {
             token: "laptop-secret".into(),
             role: Role::User,
             group: "vip".into(),
+            ..TokenConfig::default()
         }],
         provider: vec![ProviderConfig {
             id: "mock".into(),
@@ -4654,6 +4761,32 @@ async fn balances_hold_settle_and_refuse_an_underfunded_call() {
         },
     );
     config.pricing.group_multipliers.insert("vip".into(), 0.5);
+    config.provider[0].models.push("premium".into());
+    config.group.push(GroupConfig {
+        id: "priced".into(),
+        name: String::new(),
+        routes: vec!["mock/mock-model".into(), "mock/premium".into()],
+        weights: Vec::new(),
+        rules: Vec::new(),
+        classifier: String::new(),
+        effort: String::new(),
+        levels: Vec::new(),
+        pick: String::new(),
+        auto: false,
+        routing: RoutingPolicy::Order,
+        first_token_timeout_ms: 0,
+        affinity: Default::default(),
+        patience_s: None,
+    });
+    config.pricing.models.insert(
+        "mock/premium".into(),
+        magpie_gateway::prices::ModelPrice {
+            input: 0.0,
+            output: 1000.0,
+            cache_read: 0.0,
+            cache_write: 0.0,
+        },
+    );
 
     let state = Arc::new(AppState {
         config: ConfigStore::with_store(config, None, Some(store.clone())),
@@ -4676,6 +4809,20 @@ async fn balances_hold_settle_and_refuse_an_underfunded_call() {
         "model": "mock/mock-model",
         "messages": [{"role": "user", "content": "hi"}],
     });
+
+    let mut group_body = body.clone();
+    group_body["model"] = json!("group/priced");
+    group_body["max_tokens"] = json!(4096);
+    let refused = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth("laptop-secret")
+        .json(&group_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::PAYMENT_REQUIRED);
+    assert!(last_request.lock().unwrap().is_none());
+    assert_eq!(store.balance_of("laptop").unwrap(), Some(1.0));
 
     let reply = client
         .post(format!("{gw}/v1/chat/completions"))
@@ -4707,4 +4854,17 @@ async fn balances_hold_settle_and_refuse_an_underfunded_call() {
     let message = refused.text().await.unwrap();
     assert!(message.contains("insufficient balance"), "{message}");
     assert_eq!(store.balance_of("laptop").unwrap(), Some(0.000_001));
+
+    store.remove_balance("laptop").unwrap();
+    last_request.lock().unwrap().take();
+    let refused = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth("laptop-secret")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::PAYMENT_REQUIRED);
+    assert!(refused.text().await.unwrap().contains("wallet is required"));
+    assert!(last_request.lock().unwrap().is_none());
 }

@@ -2,17 +2,19 @@
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+#[cfg(feature = "external")]
+use magpie_gateway::AccountConfig;
 use magpie_gateway::{
-    AccountConfig, Affinity, Config, GroupConfig, Protocol, ProviderConfig, Role, RoutingPolicy,
-    Rule, TokenConfig, config_path, presets,
+    Affinity, Config, GroupConfig, Protocol, ProviderConfig, Role, RoutingPolicy, Rule,
+    TokenConfig, deployment_config_path, presets,
 };
 use std::io::Read;
 
 #[derive(Parser)]
 #[command(
-    name = "magpie-lite",
+    name = env!("CARGO_PKG_NAME"),
     version,
-    about = "Every agent's model, one gateway — lite"
+    about = "One gateway for every agent's model"
 )]
 struct Cli {
     /// Use this config file instead of the platform default.
@@ -66,11 +68,13 @@ enum Command {
         command: SecretsCommand,
     },
     /// Manage the console's password accounts from the config file.
+    #[cfg(feature = "external")]
     Account {
         #[command(subcommand)]
         command: AccountCommand,
     },
     /// Set the price we charge, over the upstream list price.
+    #[cfg(feature = "external")]
     Price {
         #[command(subcommand)]
         command: PriceCommand,
@@ -81,6 +85,7 @@ enum Command {
         command: TokenCommand,
     },
     /// Manage user balances stored in magpie.db beside the config.
+    #[cfg(feature = "external")]
     Balance {
         #[command(subcommand)]
         command: BalanceCommand,
@@ -88,6 +93,7 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+#[cfg(feature = "external")]
 enum PriceCommand {
     /// Set or update the sell price for one `provider/model`.
     Set {
@@ -121,6 +127,7 @@ enum PriceCommand {
 }
 
 #[derive(Subcommand)]
+#[cfg(feature = "external")]
 enum PriceGroupCommand {
     /// Set a group's multiplier, for example 0.9 for 10% off.
     Set {
@@ -136,10 +143,11 @@ enum PriceGroupCommand {
 }
 
 #[derive(Subcommand)]
+#[cfg(feature = "external")]
 enum BalanceCommand {
-    /// List metered callers and their remaining credit.
+    /// List wallets and their remaining credit.
     List,
-    /// Set a caller's credit (and start metering them).
+    /// Set a caller's credit, creating a wallet when needed.
     Set {
         name: String,
         /// Remaining USD.
@@ -153,7 +161,7 @@ enum BalanceCommand {
         #[arg(long, allow_hyphen_values = true)]
         delta: f64,
     },
-    /// Remove a caller's balance row, which stops metering them.
+    /// Remove a caller's wallet and block their paid requests.
     Rm { name: String },
 }
 
@@ -167,6 +175,7 @@ enum TokenCommand {
         #[arg(long, default_value = "user", value_parser = ["admin", "user"])]
         role: String,
         /// User group whose `pricing.group_multipliers` discount applies.
+        #[cfg(feature = "external")]
         #[arg(long)]
         group: Option<String>,
         /// Use this secret instead of sampling one (it stays in shell history).
@@ -193,6 +202,7 @@ enum TokenCommand {
 }
 
 #[derive(Subcommand)]
+#[cfg(feature = "external")]
 enum AccountCommand {
     /// Create a password account, or update an existing one's role and password.
     Add {
@@ -416,10 +426,7 @@ enum ProviderCommand {
 }
 
 fn load_config(path: &Option<std::path::PathBuf>) -> Result<Config> {
-    let path = match path {
-        Some(p) => p.clone(),
-        None => config_path()?,
-    };
+    let path = provider_path(path)?;
     Config::load_merged(&path).with_context(|| format!("loading {}", path.display()))
 }
 
@@ -439,6 +446,7 @@ fn save_config(path: &std::path::Path, config: &Config) -> Result<()> {
 ///
 /// Interactive input is hidden and confirmed by a second entry; `--password-stdin`
 /// takes the whole stream minus its trailing newline, for password managers.
+#[cfg(feature = "external")]
 fn read_new_password(from_stdin: bool) -> Result<String> {
     let password = if from_stdin {
         let mut buffer = String::new();
@@ -500,7 +508,7 @@ fn check_secret(secret: &str) -> Result<()> {
 fn provider_path(cli: &Option<std::path::PathBuf>) -> Result<std::path::PathBuf> {
     match cli {
         Some(p) => Ok(p.clone()),
-        None => config_path(),
+        None => deployment_config_path(),
     }
 }
 
@@ -537,7 +545,13 @@ fn parse_output(value: &str) -> Result<(String, u64)> {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+pub async fn main() -> Result<()> {
+    if magpie_gateway::EXTERNAL_BUILD != cfg!(feature = "external") {
+        anyhow::bail!(
+            "build each gateway package separately: cargo build -p {}",
+            env!("CARGO_PKG_NAME")
+        );
+    }
     let cli = Cli::parse();
     match cli.command {
         Command::Serve {
@@ -1044,6 +1058,7 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        #[cfg(feature = "external")]
         Command::Account { command } => {
             let path = provider_path(&cli.config)?;
             match command {
@@ -1105,7 +1120,7 @@ async fn main() -> Result<()> {
                     let cfg = Config::load_merged(&path)?;
                     if cfg.accounts.is_empty() {
                         println!(
-                            "no password accounts; create one: magpie-lite account add <name> --role admin"
+                            "no password accounts; create one: magpie-external account add <name> --role admin"
                         );
                         return Ok(());
                     }
@@ -1125,6 +1140,7 @@ async fn main() -> Result<()> {
                     if cfg.accounts.len() == before {
                         anyhow::bail!("no password account `{name}` in {}", path.display());
                     }
+                    cfg.tokens.retain(|token| token.account != name);
                     save_config(&path, &cfg)?;
                     println!(
                         "removed password account `{name}`; sign-ins already open stay until the gateway restarts"
@@ -1132,6 +1148,7 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        #[cfg(feature = "external")]
         Command::Price { command } => {
             let path = provider_path(&cli.config)?;
             match command {
@@ -1251,6 +1268,7 @@ async fn main() -> Result<()> {
                 TokenCommand::Add {
                     name,
                     role,
+                    #[cfg(feature = "external")]
                     group,
                     secret,
                     secret_stdin,
@@ -1270,7 +1288,9 @@ async fn main() -> Result<()> {
                         name: name.clone(),
                         token: secret.clone(),
                         role,
+                        #[cfg(feature = "external")]
                         group: group.clone().unwrap_or_default(),
+                        ..TokenConfig::default()
                     });
                     cfg.validate_tokens_complete()?;
                     save_config(&path, &cfg)?;
@@ -1328,6 +1348,7 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        #[cfg(feature = "external")]
         Command::Balance { command } => {
             let path = provider_path(&cli.config)?;
             let db = magpie_store::default_db_path(&path);
@@ -1338,7 +1359,7 @@ async fn main() -> Result<()> {
                     let rows = store.list_balances()?;
                     if rows.is_empty() {
                         println!(
-                            "no metered callers; set one: magpie-lite balance set <name> --amount 10"
+                            "no wallets; create one: magpie-external balance set <name> --amount 10"
                         );
                         return Ok(());
                     }
@@ -1351,7 +1372,7 @@ async fn main() -> Result<()> {
                         anyhow::bail!("a starting balance must be at least 0");
                     }
                     let amount = store.set_balance(&name, amount)?;
-                    println!("`{name}` now has ${amount:.6}; the caller is metered");
+                    println!("`{name}` now has ${amount:.6}");
                 }
                 BalanceCommand::Add { name, delta } => {
                     let amount = store.add_balance(&name, delta)?;
@@ -1359,7 +1380,7 @@ async fn main() -> Result<()> {
                 }
                 BalanceCommand::Rm { name } => {
                     if store.remove_balance(&name)? {
-                        println!("removed `{name}`'s balance; the caller is unmetered again");
+                        println!("removed `{name}`'s wallet; paid requests are blocked");
                     } else {
                         anyhow::bail!("no balance for `{name}` in {}", db.display());
                     }

@@ -1584,6 +1584,8 @@ pub struct TokenSnapshot {
     /// The user group whose sell-price multiplier applies; empty means none.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub group: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub account: String,
 }
 
 /// One password account as the console sees it: identity and role, no hash.
@@ -2171,6 +2173,14 @@ impl Config {
                     token.name
                 );
             }
+            if !token.account.is_empty()
+                && (!account_names.contains(token.account.as_str()) || token.role != Role::User)
+            {
+                anyhow::bail!(
+                    "account API key `{}` needs an existing owner and the user role",
+                    token.name
+                );
+            }
             if token.token.is_empty() {
                 // Secrets move to the encrypted sibling file, so a stripped
                 // TOML legitimately carries a token without its secret.
@@ -2208,6 +2218,7 @@ impl Config {
     /// hash to `secrets.enc` and leaves only `name` and `role` in the TOML.
     /// A `password` wins over a `password_hash` on the same account.
     /// Returns whether anything changed, so the caller knows it must save.
+    #[cfg(feature = "accounts")]
     pub fn absorb_plaintext_account_passwords(&mut self) -> anyhow::Result<bool> {
         let mut changed = false;
         for account in &mut self.accounts {
@@ -2490,6 +2501,10 @@ impl Config {
     /// - Neither: plain load, same as [`Config::load`].
     pub fn load_merged(path: &std::path::Path) -> anyhow::Result<Self> {
         let config = Self::load(path)?;
+        #[cfg(not(feature = "accounts"))]
+        if !config.accounts.is_empty() {
+            anyhow::bail!("this configuration has password accounts; use magpie-external");
+        }
         let secrets_path = crate::secrets::secrets_path_for(path);
         if secrets_path.exists() {
             let machine = crate::secrets::machine_id().map_err(|error| {
@@ -2509,12 +2524,15 @@ impl Config {
             };
             // A hand-edited `password` wins over the stored hash, and must
             // reach the blob before the plaintext leaves the TOML.
+            #[cfg(feature = "accounts")]
             let mut merged = merged;
+            #[cfg(feature = "accounts")]
             let absorbed = merged.absorb_plaintext_account_passwords()?;
             // The admin token lives in the blob, so the TOML check cannot
             // see it; the merged pair is what runs.
             merged.validate_tokens_complete()?;
             merged.validate_accounts_complete()?;
+            #[cfg(feature = "accounts")]
             if absorbed {
                 let revision = Self::persisted_revision(path).unwrap_or(1);
                 merged.save_merged(path, revision)?;
@@ -2532,7 +2550,9 @@ impl Config {
                 path.display()
             )
         })?;
+        #[cfg(feature = "accounts")]
         let mut config = config;
+        #[cfg(feature = "accounts")]
         config.absorb_plaintext_account_passwords()?;
         let (stripped, secrets) = config.split_secrets();
         crate::secrets::save_secrets(&secrets_path, &machine, &secrets).map_err(|error| {
@@ -2669,6 +2689,7 @@ impl Config {
                     name: token.name.clone(),
                     role: token.role,
                     group: token.group.clone(),
+                    account: token.account.clone(),
                 })
                 .collect(),
             accounts: self
@@ -5089,6 +5110,7 @@ mod loop_guard_config_tests {
             token: "laptop-secret".to_owned(),
             role: Role::User,
             group: String::new(),
+            ..TokenConfig::default()
         });
         config.provider.push(ProviderConfig {
             id: "acme".to_owned(),
@@ -5267,6 +5289,7 @@ mod loop_guard_config_tests {
             token: "laptop-secret".into(),
             role: Role::User,
             group: String::new(),
+            ..TokenConfig::default()
         }];
         config.validate_tokens_complete().unwrap();
 
@@ -5290,6 +5313,7 @@ mod loop_guard_config_tests {
             token: "other".into(),
             role: Role::User,
             group: String::new(),
+            ..TokenConfig::default()
         });
         assert!(duplicate.validate_tokens().is_err());
         let mut reused = config.clone();
@@ -5298,6 +5322,7 @@ mod loop_guard_config_tests {
             token: "laptop-secret".into(),
             role: Role::User,
             group: String::new(),
+            ..TokenConfig::default()
         });
         assert!(reused.validate_tokens().is_err());
         let mut gateway_reuse = config.clone();
@@ -5356,6 +5381,7 @@ mod loop_guard_config_tests {
             token: "ops-secret".into(),
             role: Role::User,
             group: String::new(),
+            ..TokenConfig::default()
         });
         assert!(token_conflict.validate_tokens().is_err());
         let mut account_conflict = config.clone();
@@ -5364,6 +5390,7 @@ mod loop_guard_config_tests {
             token: "laptop-secret".into(),
             role: Role::User,
             group: String::new(),
+            ..TokenConfig::default()
         });
         account_conflict.accounts[0].name = "laptop".into();
         assert!(account_conflict.validate_accounts().is_err());
@@ -5373,6 +5400,7 @@ mod loop_guard_config_tests {
     }
 
     #[test]
+    #[cfg(feature = "accounts")]
     fn a_plaintext_toml_password_is_hashed_and_moved_into_the_blob() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -5412,6 +5440,7 @@ role = "admin"
     }
 
     #[test]
+    #[cfg(feature = "accounts")]
     fn a_toml_password_replaces_the_stored_hash() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -5449,6 +5478,7 @@ role = "user"
     }
 
     #[test]
+    #[cfg(feature = "accounts")]
     fn a_short_toml_password_is_refused_and_nothing_is_written() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -5468,6 +5498,7 @@ password = "short"
     }
 
     #[test]
+    #[cfg(feature = "accounts")]
     fn account_hashes_round_trip_through_the_secrets_blob() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -5718,9 +5749,20 @@ password = "short"
         assert_eq!(kimi.api_keys.len(), 2);
         assert_eq!(kimi.weights.len(), 2);
 
-        // Both sample sell prices must survive as `provider/model` entries.
-        assert_eq!(config.pricing.models.len(), 2);
-        assert!(config.pricing.models.contains_key("deepseek/deepseek-chat"));
-        assert!(config.pricing.models.contains_key("kimi/moonshot-v1-128k"));
+        assert!(config.pricing.is_default());
+        assert!(config.accounts.is_empty());
+
+        let external = Config::load(&path.with_file_name("config.external.example.toml"))
+            .expect("config.external.example.toml should parse");
+        assert_ne!(config.port, external.port);
+        assert!(external.token_is_public_default());
+        assert_eq!(external.pricing.models.len(), 1);
+        assert!(
+            external
+                .pricing
+                .models
+                .contains_key("deepseek/deepseek-chat")
+        );
+        assert_eq!(external.pricing.multiplier_for("vip"), 0.9);
     }
 }
