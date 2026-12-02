@@ -1,6 +1,18 @@
 //! Token roles, shared by the configuration file and the gateway.
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
+
+/// Generate the secret for a named token: 32 random bytes, base64url, no padding.
+///
+/// The console asks the admin to type one; the CLI uses this so a fresh
+/// secret is never reused across tokens.
+pub fn generate_secret() -> anyhow::Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes)
+        .map_err(|error| anyhow::anyhow!("cannot sample a token secret: {error}"))?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
 
 /// One action a token may be allowed to take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

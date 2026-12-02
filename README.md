@@ -164,6 +164,26 @@ or any account-management response. Static gateway/admin tokens and named
 `[[tokens]]` keep working unchanged, which leaves a bootstrap path if every
 account password is lost.
 
+### Prices and named tokens
+
+The sell-price layer and named `[[tokens]]` are editable from the terminal
+too, which is handy on a headless machine:
+
+```sh
+magpie-lite price set deepseek/deepseek-chat --input 1.5 --output 4 --cache-read 0.15
+magpie-lite price list      # our price next to the upstream list price we know
+magpie-lite price rm deepseek/deepseek-chat
+
+magpie-lite token add ci --role user    # samples a secret and prints it once
+magpie-lite token rotate ci             # a new secret; the old one stops working
+magpie-lite token list
+magpie-lite token rm ci
+```
+
+Our price is the one users see on `/stats` and in the console; the upstream
+list price stays in the admin layer. A model with no entry of ours bills at
+the upstream list price.
+
 ## Streaming timeouts
 
 The root of `config.toml` accepts three gateway-wide streaming safety limits:

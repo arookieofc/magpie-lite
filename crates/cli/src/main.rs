@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use magpie_gateway::{
     AccountConfig, Affinity, Config, GroupConfig, Protocol, ProviderConfig, Role, RoutingPolicy,
-    Rule, config_path, presets,
+    Rule, TokenConfig, config_path, presets,
 };
 use std::io::Read;
 
@@ -70,6 +70,76 @@ enum Command {
         #[command(subcommand)]
         command: AccountCommand,
     },
+    /// Set the price we charge, over the upstream list price.
+    Price {
+        #[command(subcommand)]
+        command: PriceCommand,
+    },
+    /// Manage named gateway tokens.
+    Token {
+        #[command(subcommand)]
+        command: TokenCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum PriceCommand {
+    /// Set or update the sell price for one `provider/model`.
+    Set {
+        /// `provider/model`, for example `deepseek/deepseek-chat`.
+        model: String,
+        /// USD per million input (prompt) tokens.
+        #[arg(long, allow_hyphen_values = true)]
+        input: Option<f64>,
+        /// USD per million output (completion) tokens.
+        #[arg(long, allow_hyphen_values = true)]
+        output: Option<f64>,
+        /// USD per million prompt-cache read tokens.
+        #[arg(long = "cache-read", allow_hyphen_values = true)]
+        cache_read: Option<f64>,
+        /// USD per million prompt-cache write tokens.
+        #[arg(long = "cache-write", allow_hyphen_values = true)]
+        cache_write: Option<f64>,
+    },
+    /// Drop our price, so the model bills at the upstream list price again.
+    Rm {
+        /// `provider/model`.
+        model: String,
+    },
+    /// List our prices next to the upstream list prices we know.
+    List,
+}
+
+#[derive(Subcommand)]
+enum TokenCommand {
+    /// Create a named token and print its secret once.
+    Add {
+        /// 1-40 ASCII letters, digits, '-', or '_'; reserved names stay unavailable.
+        name: String,
+        /// What the holder may do: admin (everything) or user (chat and read).
+        #[arg(long, default_value = "user", value_parser = ["admin", "user"])]
+        role: String,
+        /// Use this secret instead of sampling one (it stays in shell history).
+        #[arg(long)]
+        secret: Option<String>,
+        /// Read the secret from stdin instead of sampling one.
+        #[arg(long)]
+        secret_stdin: bool,
+    },
+    /// Replace a token's secret, keeping its role, and print the new secret once.
+    Rotate {
+        name: String,
+        /// Use this secret instead of sampling one (it stays in shell history).
+        #[arg(long)]
+        secret: Option<String>,
+        /// Read the secret from stdin instead of sampling one.
+        #[arg(long)]
+        secret_stdin: bool,
+    },
+    /// List named tokens (names and roles only, never secrets).
+    List,
+    /// Revoke a named token.
+    Rm { name: String },
 }
 
 #[derive(Subcommand)]
@@ -341,6 +411,37 @@ fn parse_role(value: &str) -> Result<Role> {
         "user" => Ok(Role::User),
         other => anyhow::bail!("--role takes `admin` or `user`, not `{other}`"),
     }
+}
+
+/// A token secret from `--secret` or stdin; `None` asks the caller to sample one.
+fn read_secret(flag: Option<String>, from_stdin: bool) -> Result<Option<String>> {
+    if let Some(secret) = flag {
+        if from_stdin {
+            anyhow::bail!("give either --secret or --secret-stdin, not both");
+        }
+        check_secret(&secret)?;
+        return Ok(Some(secret));
+    }
+    if !from_stdin {
+        return Ok(None);
+    }
+    let mut buffer = String::new();
+    std::io::stdin()
+        .read_to_string(&mut buffer)
+        .context("reading the token secret from stdin")?;
+    let secret = buffer.trim_end_matches(['\r', '\n']).to_owned();
+    check_secret(&secret)?;
+    Ok(Some(secret))
+}
+
+fn check_secret(secret: &str) -> Result<()> {
+    if secret.is_empty() {
+        anyhow::bail!("a token secret cannot be empty");
+    }
+    if secret.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        anyhow::bail!("a token secret cannot contain whitespace or control characters");
+    }
+    Ok(())
 }
 
 fn provider_path(cli: &Option<std::path::PathBuf>) -> Result<std::path::PathBuf> {
@@ -965,6 +1066,163 @@ async fn main() -> Result<()> {
                     println!(
                         "removed password account `{name}`; sign-ins already open stay until the gateway restarts"
                     );
+                }
+            }
+        }
+        Command::Price { command } => {
+            let path = provider_path(&cli.config)?;
+            match command {
+                PriceCommand::Set {
+                    model,
+                    input,
+                    output,
+                    cache_read,
+                    cache_write,
+                } => {
+                    if input.is_none()
+                        && output.is_none()
+                        && cache_read.is_none()
+                        && cache_write.is_none()
+                    {
+                        anyhow::bail!(
+                            "give at least one of --input, --output, --cache-read, --cache-write"
+                        );
+                    }
+                    let mut cfg = Config::load_merged(&path)?;
+                    let price = cfg.pricing.models.entry(model.clone()).or_default();
+                    if let Some(value) = input {
+                        price.input = value;
+                    }
+                    if let Some(value) = output {
+                        price.output = value;
+                    }
+                    if let Some(value) = cache_read {
+                        price.cache_read = value;
+                    }
+                    if let Some(value) = cache_write {
+                        price.cache_write = value;
+                    }
+                    cfg.pricing
+                        .validate()
+                        .map_err(|error| anyhow::anyhow!("{error}"))?;
+                    let price = cfg.pricing.models.get(&model).copied().unwrap_or_default();
+                    save_config(&path, &cfg)?;
+                    println!(
+                        "price for `{model}`: input {} / output {} / cache read {} / cache write {} USD per million tokens",
+                        price.input, price.output, price.cache_read, price.cache_write
+                    );
+                }
+                PriceCommand::Rm { model } => {
+                    let mut cfg = Config::load_merged(&path)?;
+                    if cfg.pricing.models.remove(&model).is_none() {
+                        anyhow::bail!("no sell price for `{model}` in {}", path.display());
+                    }
+                    save_config(&path, &cfg)?;
+                    println!(
+                        "removed our price for `{model}`; it bills at the upstream list price"
+                    );
+                }
+                PriceCommand::List => {
+                    let cfg = Config::load_merged(&path)?;
+                    if cfg.pricing.models.is_empty() {
+                        println!(
+                            "no sell prices set; every model bills at the upstream list price"
+                        );
+                        return Ok(());
+                    }
+                    for (key, price) in &cfg.pricing.models {
+                        let upstream = key
+                            .split_once('/')
+                            .and_then(|(provider, model)| {
+                                cfg.provider(provider).and_then(|provider| {
+                                    magpie_gateway::prices::price_of(&provider.base_url, model)
+                                })
+                            })
+                            .map(|upstream| {
+                                format!("upstream {}/{}", upstream.input, upstream.output)
+                            })
+                            .unwrap_or_else(|| "upstream unpriced".to_owned());
+                        println!(
+                            "{key}  input {}  output {}  cache r/w {}/{}  ({upstream})",
+                            price.input, price.output, price.cache_read, price.cache_write
+                        );
+                    }
+                }
+            }
+        }
+        Command::Token { command } => {
+            let path = provider_path(&cli.config)?;
+            match command {
+                TokenCommand::Add {
+                    name,
+                    role,
+                    secret,
+                    secret_stdin,
+                } => {
+                    let role = parse_role(&role)?;
+                    let secret = match read_secret(secret, secret_stdin)? {
+                        Some(secret) => secret,
+                        None => magpie_gateway::auth::generate_secret()?,
+                    };
+                    let mut cfg = Config::load_merged(&path)?;
+                    if cfg.tokens.iter().any(|token| token.name == name) {
+                        anyhow::bail!(
+                            "token `{name}` already exists; use `magpie-lite token rotate {name}`"
+                        );
+                    }
+                    cfg.tokens.push(TokenConfig {
+                        name: name.clone(),
+                        token: secret.clone(),
+                        role,
+                    });
+                    cfg.validate_tokens_complete()?;
+                    save_config(&path, &cfg)?;
+                    println!(
+                        "created token `{name}` ({})\nsecret: {secret}\nstore it now; it is not shown again",
+                        role.as_str()
+                    );
+                }
+                TokenCommand::Rotate {
+                    name,
+                    secret,
+                    secret_stdin,
+                } => {
+                    let secret = match read_secret(secret, secret_stdin)? {
+                        Some(secret) => secret,
+                        None => magpie_gateway::auth::generate_secret()?,
+                    };
+                    let mut cfg = Config::load_merged(&path)?;
+                    let Some(token) = cfg.tokens.iter_mut().find(|token| token.name == name) else {
+                        anyhow::bail!("no token `{name}` in {}", path.display());
+                    };
+                    token.token = secret.clone();
+                    cfg.validate_tokens_complete()?;
+                    save_config(&path, &cfg)?;
+                    println!(
+                        "rotated token `{name}`\nsecret: {secret}\nthe old secret stops working now"
+                    );
+                }
+                TokenCommand::List => {
+                    let cfg = Config::load_merged(&path)?;
+                    if cfg.tokens.is_empty() {
+                        println!(
+                            "no named tokens; create one: magpie-lite token add <name> --role user"
+                        );
+                        return Ok(());
+                    }
+                    for token in &cfg.tokens {
+                        println!("{:<20} {}", token.name, token.role.as_str());
+                    }
+                }
+                TokenCommand::Rm { name } => {
+                    let mut cfg = Config::load_merged(&path)?;
+                    let before = cfg.tokens.len();
+                    cfg.tokens.retain(|token| token.name != name);
+                    if cfg.tokens.len() == before {
+                        anyhow::bail!("no token `{name}` in {}", path.display());
+                    }
+                    save_config(&path, &cfg)?;
+                    println!("revoked token `{name}`");
                 }
             }
         }

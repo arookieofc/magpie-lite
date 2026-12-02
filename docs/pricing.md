@@ -34,6 +34,11 @@ The Groups page has a Pricing card for the provider/model sell prices. The
 same values are available at `PUT /config/pricing` and appear in the
 `GET /config` snapshot as `pricing`.
 
+From the terminal, `magpie-lite price set deepseek/deepseek-chat --input 1.5
+--output 4` upserts one entry without touching the rest, `price list` shows
+our price next to the upstream list price, and `price rm` drops the entry so
+the model bills upstream again.
+
 The gateway records both layers at finish time. The serving base URL chooses
 `upstream_cost`; the configured sell layer chooses `cost` when it has a
 matching provider/model price, otherwise `cost` falls back to `upstream_cost`.

@@ -22,7 +22,7 @@ pub use magpie_router::{
     billing, classify, cline, config, config_path, continuation, cooldown, deepseek_schema,
     describe, edge_block, gemini_schema, grok_integral, grok_schema, init_retired_store,
     kimi_schema, lanes, maxoutput, model_gone, model_is_retired, model_rest, object_root,
-    oneof_schema, optional_fields, presets, reply_room, retired, roomy, rules, secrets,
+    oneof_schema, optional_fields, presets, prices, reply_room, retired, roomy, rules, secrets,
     stream_empty, stream_keepalive, stream_loop, stream_refusal, stream_status, stream_timeout,
     text_only, tool_loop, tool_schema, unfit_fields, wrong_endpoint,
 };
