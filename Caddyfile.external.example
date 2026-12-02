@@ -1,0 +1,16 @@
+gateway.example.com {
+	header Strict-Transport-Security "max-age=31536000"
+
+	@api path /auth/* /config /config/* /stats /health /v1/* /v1beta/* /api/*
+	handle @api {
+		reverse_proxy 127.0.0.1:3427 {
+			header_up X-Real-IP {http.request.remote.host}
+		}
+	}
+
+	handle {
+		root * /var/www/magpie-external
+		try_files {path} /index.html
+		file_server
+	}
+}

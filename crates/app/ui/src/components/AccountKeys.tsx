@@ -1,12 +1,11 @@
 import { useEffect, useState } from "react";
-import { KeyRound, Wallet } from "lucide-react";
+import { KeyRound } from "lucide-react";
 import * as api from "../api";
 import type { Me } from "../types";
 import { Card } from "./ui";
 import { useT } from "../i18n";
 
-export default function MyBalance({ refreshedAt }: { refreshedAt: string | null }) {
-  const t = useT();
+export default function AccountKeys({ refreshedAt }: { refreshedAt: string | null }) {
   const [me, setMe] = useState<Me | null>(null);
 
   useEffect(() => {
@@ -24,34 +23,10 @@ export default function MyBalance({ refreshedAt }: { refreshedAt: string | null 
     };
   }, [refreshedAt]);
 
-  if (!me) return null;
-  return (
-    <>
-      {me.role !== "admin" && (
-        <Card
-          title={t("myBalance.title")}
-          icon={<Wallet size={16} />}
-          description={t("myBalance.desc")}
-          labelledBy="my-balance-title"
-        >
-          <div className="my-balance">
-            <span className="my-balance-amount mono">
-              {me.balance_unavailable
-                ? t("myBalance.unavailable")
-                : me.balance == null ? t("myBalance.noWallet") : `$${me.balance.toFixed(6)}`}
-            </span>
-            <span className="setting-note">
-              {me.group ? t("myBalance.group", { group: me.group }) : t("myBalance.noGroup")}
-            </span>
-          </div>
-        </Card>
-      )}
-      {me.account_session && <AccountKeys key={me.name} />}
-    </>
-  );
+  return me?.account_session ? <AccountKeySettings key={me.name} /> : null;
 }
 
-function AccountKeys() {
+function AccountKeySettings() {
   const t = useT();
   const [keys, setKeys] = useState<string[]>([]);
   const [name, setName] = useState("");

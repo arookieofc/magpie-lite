@@ -91,7 +91,7 @@ magpie-lite serve --history-file 'D:\magpie\history.jsonl'
 | Binary | Intended deployment | Included capabilities |
 |---|---|---|
 | `magpie-lite` | Internal gateway | Model routing and fallback groups, chat, embeddings, rerank, OCR, token roles, and upstream cost statistics |
-| `magpie-external` | Customer-facing gateway | Chat protocol routes, model routing and fallback groups, password accounts, self-service API keys, selling prices, group multipliers, wallets, and per-route cost audit |
+| `magpie-external` | Customer-facing gateway | Chat protocol routes, model routing and fallback groups, password accounts, self-service API keys, selling prices, group multipliers, and per-key and per-route cost audit |
 
 Build each release in a separate Cargo invocation. Cargo unifies dependency
 features across packages in a single invocation, so requesting both binaries
@@ -108,15 +108,27 @@ magpie-external --config ./external/config.toml serve
 
 The default config directory uses the binary name. Keep each deployment's
 `config.toml`, `secrets.enc`, and `magpie.db` together in a separate
-directory. For an existing installation with accounts, selling prices, or
-balances, start `magpie-external` with `--config` pointing at the existing
+directory. For an existing installation with accounts or selling prices,
+start `magpie-external` with `--config` pointing at the existing
 config. Back up the config directory before upgrading. The external edition
-requires a private gateway token and an available SQLite database. Point the
+requires two distinct private tokens of at least 32 bytes and a writable local SQLite database. Point the
 shared console build at the intended gateway and it displays that edition's
-features. Embeddings, rerank, and OCR are available in the internal edition
-while balance settlement covers the chat protocols.
+features. Embeddings, rerank, and OCR are available in the internal edition.
 
-Serving beyond loopback is opt-in and needs a real token:
+For public deployments, run `magpie-external` on loopback and use an HTTPS
+reverse proxy on the same host. Copy `Caddyfile.external.example`, set the
+domain and the path to the built console, and set
+`[ingress].trusted_proxy = "127.0.0.1"` in the gateway config. Keep the gateway
+port private. The proxy must overwrite `X-Real-IP` with the connecting
+client's address. The gateway ignores this header on other connections.
+
+The external gateway limits login attempts per IP and globally, bounds
+concurrent password verification, and limits inference RPM and concurrency
+per downstream API key or account session. The `[ingress]` settings in the
+external example show the defaults. Rejections return `429` with `Retry-After`.
+An inference slot remains occupied through the response body, including SSE.
+
+The internal edition can opt in to serving beyond loopback with a private token:
 
 ```toml
 token = "a-private-token"        # the default `magpie-lite` is public
@@ -134,8 +146,7 @@ the `user` role and can call the enabled inference APIs and see its own
 usage. On the external edition the user sees the selling price and the
 administrator also sees the upstream cost and margin. `GET /auth/me`
 reports the caller's role and permissions. An empty `admin_token` gives the
-gateway token the admin role. Set a separate private admin token for a
-customer-facing deployment.
+gateway token the admin role in the internal edition.
 
 For one token per device or person, name them in the same file:
 
@@ -196,8 +207,8 @@ account password is lost.
 
 Signed-in accounts can issue or revoke their own API keys in the console or
 through `/auth/keys`. Each key carries the user role and inherits the account's billing group.
-Usage and deductions for all of the account's keys share its wallet. Deleting
-an account revokes its API keys.
+Usage costs are tracked separately for each key. Deleting an account revokes
+its API keys.
 
 ### Prices and named tokens
 
@@ -216,19 +227,14 @@ magpie-lite token rm ci
 ```
 
 Our price is the one users see on `/stats` and in the console; the upstream
-list price stays in the admin layer. A model with no entry of ours bills at
-the known upstream price. Each provider/model in a routing group settles at
+list price stays in the admin layer. A model without a custom rate uses
+the known upstream price. Each provider/model in a routing group uses
 its own price when selected. A configured user group multiplier applies to
 either price.
 
-Create a wallet for each customer account or standalone named token with
-`magpie-external balance set alice --amount 10`. The shared gateway token,
-when given the user role, uses the wallet named `gateway`. Requests without
-enough credit or a wallet receive HTTP 402. An unavailable price or ledger
-blocks dispatch with HTTP 503. The gateway reserves an estimate for the
-highest-priced available candidate and settles on measured usage. The actual
-charge can exceed the estimate and leave a negative balance. Admin requests
-are exempt from balance deductions.
+The external gateway records usage costs without collecting payments. See
+the API key usage table for totals and the Requests page for individual
+calls. For pricing details, see [pricing](docs/pricing.md).
 
 ## Streaming timeouts
 
@@ -518,7 +524,7 @@ for editing; use `serve_with_config_path` to enable it.
 | `crates/core` | The IR and the wire codecs (chat, responses, anthropic, gemini), streaming included |
 | `crates/gateway` | The axum server, model routing, upstream clients, SSE translation |
 | `crates/cli` | The `magpie-lite` gateway and provider/group management binary |
-| `crates/external` | The `magpie-external` gateway and account, price, and balance management binary |
+| `crates/external` | The `magpie-external` gateway with account and pricing management |
 
 ## Design
 

@@ -172,6 +172,7 @@ async fn fixture(vision: Option<&str>, fail_describe: bool) -> Fixture {
         port: 0,
         token: TOKEN.into(),
         admin_token: String::new(),
+        ingress: Default::default(),
         tokens: Vec::new(),
         accounts: Vec::new(),
         key_cooldown_ms: 60_000,

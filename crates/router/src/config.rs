@@ -1607,11 +1607,11 @@ fn is_false(value: &bool) -> bool {
 
 /// Our sell prices, layered over the upstream list prices in [`crate::prices`].
 ///
-/// `models` names the prices we charge, in USD per million tokens, keyed by
-/// `provider/model`. When no entry matches, the upstream list price is used
-/// as-is. The gateway records both layers: `cost` is what we bill,
+/// `models` sets the base sell prices, in USD per million tokens, keyed by
+/// `provider/model`. The upstream list price is the default base rate.
+/// The gateway records both layers: `cost` is what we bill,
 /// `upstream_cost` is the vendor's listed rate for the admin.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct PricingConfig {
     /// Explicit sell prices by `provider/model`, USD per million tokens,
     /// compared case-insensitively. An entry overrides the upstream price.
@@ -1623,34 +1623,137 @@ pub struct PricingConfig {
     /// no entry, pays the full price (multiplier `1.0`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub group_multipliers: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_of_use: Option<TimeOfUsePricing>,
 }
 
-impl Default for PricingConfig {
-    fn default() -> Self {
-        Self {
-            models: BTreeMap::new(),
-            group_multipliers: BTreeMap::new(),
-        }
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TimeOfUsePricing {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    utc_offset: Option<String>,
+    #[serde(default)]
+    pub models: BTreeMap<String, Vec<PricePeriod>>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PricePeriod {
+    pub start: String,
+    pub end: String,
+    pub multiplier: f64,
+}
+
+fn clock_minutes(value: &str) -> Option<i32> {
+    let (hours, minutes) = value.split_once(':')?;
+    if hours.len() != 2
+        || minutes.len() != 2
+        || !hours
+            .bytes()
+            .chain(minutes.bytes())
+            .all(|byte| byte.is_ascii_digit())
+    {
+        return None;
     }
+    let hours: i32 = hours.parse().ok()?;
+    let minutes: i32 = minutes.parse().ok()?;
+    (hours < 24 && minutes < 60).then_some(hours * 60 + minutes)
+}
+
+fn period_contains(start: i32, end: i32, minute: i32) -> bool {
+    if start < end {
+        (start..end).contains(&minute)
+    } else {
+        minute >= start || minute < end
+    }
+}
+
+impl TimeOfUsePricing {
+    fn validate(&self) -> anyhow::Result<()> {
+        if self
+            .utc_offset
+            .as_deref()
+            .is_some_and(|offset| offset != "+08:00")
+        {
+            anyhow::bail!(
+                "pricing time_of_use uses Beijing time (UTC+8); convert the periods and remove utc_offset"
+            );
+        }
+        let mut keys = std::collections::BTreeSet::new();
+        for (key, periods) in &self.models {
+            validate_pricing_key(key)?;
+            if !keys.insert(key.to_ascii_lowercase()) {
+                anyhow::bail!("duplicate time-of-use pricing key `{key}`");
+            }
+            let mut bounds = Vec::new();
+            for period in periods {
+                let (Some(start), Some(end)) =
+                    (clock_minutes(&period.start), clock_minutes(&period.end))
+                else {
+                    anyhow::bail!("pricing periods for `{key}` must use HH:MM");
+                };
+                if start == end {
+                    anyhow::bail!(
+                        "pricing periods for `{key}` must have different start and end times"
+                    );
+                }
+                if !period.multiplier.is_finite() || period.multiplier < 0.0 {
+                    anyhow::bail!(
+                        "pricing period multiplier for `{key}` must be finite and at least 0"
+                    );
+                }
+                if bounds.iter().any(|&(previous_start, previous_end)| {
+                    period_contains(previous_start, previous_end, start)
+                        || period_contains(start, end, previous_start)
+                }) {
+                    anyhow::bail!("pricing periods for `{key}` overlap");
+                }
+                bounds.push((start, end));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "time-pricing")]
+    fn multiplier_at(&self, provider: &str, model: &str, unix_ms: u64) -> Option<f64> {
+        const BEIJING_OFFSET_MINUTES: i32 = 8 * 60;
+        let key = format!("{provider}/{model}");
+        let periods = self.models.get(&key).or_else(|| {
+            self.models
+                .iter()
+                .find(|(id, _)| id.eq_ignore_ascii_case(&key))
+                .map(|(_, periods)| periods)
+        })?;
+        let utc_minute = (unix_ms / 60_000 % 1440) as i32;
+        let minute = (utc_minute + BEIJING_OFFSET_MINUTES) % 1440;
+        periods.iter().find_map(|period| {
+            let start = clock_minutes(&period.start)?;
+            let end = clock_minutes(&period.end)?;
+            period_contains(start, end, minute).then_some(period.multiplier)
+        })
+    }
+}
+
+fn validate_pricing_key(key: &str) -> anyhow::Result<()> {
+    let Some((provider, model)) = key.split_once('/') else {
+        anyhow::bail!("pricing keys must be `provider/model`, got `{key}`");
+    };
+    if provider.is_empty() || model.trim().is_empty() {
+        anyhow::bail!("pricing keys must name both a provider and a model, got `{key}`");
+    }
+    if key.chars().any(char::is_whitespace) {
+        anyhow::bail!("pricing keys must contain no whitespace, got `{key}`");
+    }
+    Ok(())
 }
 
 impl PricingConfig {
     /// Whether the layer changes nothing from the upstream list price.
     pub fn is_default(&self) -> bool {
-        self.models.is_empty() && self.group_multipliers.is_empty()
+        self.models.is_empty() && self.group_multipliers.is_empty() && self.time_of_use.is_none()
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
         for (key, price) in &self.models {
-            let Some((provider, model)) = key.split_once('/') else {
-                anyhow::bail!("pricing keys must be `provider/model`, got `{key}`");
-            };
-            if provider.is_empty() || model.trim().is_empty() {
-                anyhow::bail!("pricing keys must name both a provider and a model, got `{key}`");
-            }
-            if key.chars().any(char::is_whitespace) {
-                anyhow::bail!("pricing keys must contain no whitespace, got `{key}`");
-            }
+            validate_pricing_key(key)?;
             for (field, value) in [
                 ("input", price.input),
                 ("output", price.output),
@@ -1674,6 +1777,9 @@ impl PricingConfig {
                     "pricing multiplier for group `{group}` must be finite and at least 0"
                 );
             }
+        }
+        if let Some(schedule) = &self.time_of_use {
+            schedule.validate()?;
         }
         Ok(())
     }
@@ -1716,7 +1822,7 @@ impl PricingConfig {
             .map(|(_, price)| price)
     }
 
-    /// What we bill for one call: an explicit `provider/model` price when
+    /// The usage cost for one call: an explicit `provider/model` price when
     /// configured, otherwise the upstream list price as-is. `None` when
     /// neither layer can price the call.
     pub fn sell_cost(
@@ -1725,7 +1831,6 @@ impl PricingConfig {
         requested_model: &str,
         upstream_model: &str,
         tokens: (u64, u64, u64, u64),
-        estimated_cache_raw_input: Option<u64>,
         upstream_cost: Option<f64>,
     ) -> Option<f64> {
         self.sell_quote(
@@ -1733,7 +1838,6 @@ impl PricingConfig {
             requested_model,
             upstream_model,
             tokens,
-            estimated_cache_raw_input,
             upstream_cost,
         )
         .map(|(cost, _)| cost)
@@ -1748,7 +1852,6 @@ impl PricingConfig {
         requested_model: &str,
         upstream_model: &str,
         tokens: (u64, u64, u64, u64),
-        estimated_cache_raw_input: Option<u64>,
         upstream_cost: Option<f64>,
     ) -> Option<(f64, bool)> {
         self.sell_quote_with(
@@ -1756,7 +1859,6 @@ impl PricingConfig {
             requested_model,
             upstream_model,
             tokens,
-            estimated_cache_raw_input,
             upstream_cost,
             1.0,
         )
@@ -1765,14 +1867,12 @@ impl PricingConfig {
     /// [`sell_quote`](Self::sell_quote) with a user-group multiplier over
     /// whichever layer set the price. A multiplier of `1.0` is the plain
     /// quote.
-    #[allow(clippy::too_many_arguments)]
     pub fn sell_quote_with(
         &self,
         provider: &str,
         requested_model: &str,
         upstream_model: &str,
         tokens: (u64, u64, u64, u64),
-        estimated_cache_raw_input: Option<u64>,
         upstream_cost: Option<f64>,
         multiplier: f64,
     ) -> Option<(f64, bool)> {
@@ -1786,16 +1886,67 @@ impl PricingConfig {
             .or_else(|| self.explicit(provider, requested_model))
         {
             let (input, output, cache_read, cache_write) = tokens;
-            let (input, cache_read) = match estimated_cache_raw_input {
-                Some(raw) if price.cache_read == 0.0 => (raw, 0),
-                _ => (input, cache_read),
-            };
             return Some((
                 price.cost(input, output, cache_read, cache_write) * multiplier,
                 true,
             ));
         }
         upstream_cost.map(|cost| (cost.max(0.0) * multiplier, false))
+    }
+
+    #[cfg(feature = "time-pricing")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn sell_quote_at(
+        &self,
+        provider: &str,
+        requested_model: &str,
+        upstream_model: &str,
+        tokens: (u64, u64, u64, u64),
+        upstream_cost: Option<f64>,
+        group: &str,
+        started_unix_ms: u64,
+    ) -> Option<(f64, bool)> {
+        let (cost, explicit) = self.sell_quote_with(
+            provider,
+            requested_model,
+            upstream_model,
+            tokens,
+            upstream_cost,
+            self.multiplier_for(group),
+        )?;
+        let multiplier = self
+            .time_of_use
+            .as_ref()
+            .and_then(|schedule| schedule.multiplier_at(provider, upstream_model, started_unix_ms))
+            .unwrap_or(1.0);
+        let cost = cost * multiplier;
+        (cost.is_finite() && cost >= 0.0).then_some((cost, explicit))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IngressConfig {
+    pub trusted_proxy: Option<std::net::IpAddr>,
+    pub login_rpm_per_ip: u32,
+    pub inference_rpm_per_key: u32,
+    pub inference_concurrency_per_key: u32,
+}
+
+impl Default for IngressConfig {
+    fn default() -> Self {
+        Self {
+            trusted_proxy: None,
+            login_rpm_per_ip: 10,
+            inference_rpm_per_key: 60,
+            inference_concurrency_per_key: 4,
+        }
+    }
+}
+
+impl IngressConfig {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
     }
 }
 
@@ -1813,6 +1964,8 @@ pub struct Config {
     /// token sees both layers.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub admin_token: String,
+    #[serde(default, skip_serializing_if = "IngressConfig::is_default")]
+    pub ingress: IngressConfig,
     /// Named tokens. Each carries a role and a secret-free name used by
     /// usage records; the secret itself never reaches a snapshot.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2043,6 +2196,7 @@ impl Default for Config {
             port: default_port(),
             token: default_token(),
             admin_token: String::new(),
+            ingress: IngressConfig::default(),
             tokens: Vec::new(),
             accounts: Vec::new(),
             default_provider: String::new(),
@@ -5588,7 +5742,6 @@ password = "short"
                 "requested",
                 "model",
                 (1_000_000, 0, 0, 0),
-                None,
                 Some(0.25),
             ),
             Some(1.0)
@@ -5599,7 +5752,6 @@ password = "short"
                 "requested",
                 "other",
                 (1_000_000, 0, 0, 0),
-                None,
                 Some(0.5),
             ),
             Some(0.5)
@@ -5611,7 +5763,6 @@ password = "short"
                 "requested",
                 "model",
                 (1_000_000, 0, 0, 0),
-                None,
                 Some(0.5),
             ),
             Some(0.5)
@@ -5635,11 +5786,12 @@ password = "short"
             group_multipliers: [("vip".to_owned(), 0.5), ("free".to_owned(), 0.0)]
                 .into_iter()
                 .collect(),
+            ..PricingConfig::default()
         };
         pricing.validate().unwrap();
         let tokens = (1_000_000, 0, 0, 0);
         assert_eq!(
-            pricing.sell_quote_with("mock", "model", "model", tokens, None, None, 1.0),
+            pricing.sell_quote_with("mock", "model", "model", tokens, None, 1.0),
             Some((2.0, true))
         );
         assert_eq!(
@@ -5648,7 +5800,6 @@ password = "short"
                 "model",
                 "model",
                 tokens,
-                None,
                 None,
                 pricing.multiplier_for("vip"),
             ),
@@ -5665,7 +5816,6 @@ password = "short"
                 "model",
                 "model",
                 tokens,
-                None,
                 Some(0.8),
                 pricing.multiplier_for("vip"),
             ),
@@ -5677,6 +5827,87 @@ password = "short"
             ..PricingConfig::default()
         };
         assert!(bad.validate().is_err());
+    }
+
+    #[cfg(feature = "time-pricing")]
+    #[test]
+    fn time_of_use_prices_use_beijing_time_and_serving_route() {
+        let mut pricing =
+            toml::from_str::<Config>(include_str!("../../../config.external.example.toml"))
+                .unwrap()
+                .pricing;
+        pricing.validate().unwrap();
+        let quote = |model, minute: u64| {
+            pricing.sell_quote_at(
+                "DEEPSEEK",
+                "group/daily",
+                model,
+                (0, 1_000_000, 0, 0),
+                Some(8.0),
+                "VIP",
+                minute * 60_000,
+            )
+        };
+        for (minute, expected) in [
+            (59, 3.6),
+            (60, 4.32),
+            (599, 4.32),
+            (600, 3.6),
+            (900, 2.16),
+            (960, 2.16),
+            (1379, 2.16),
+            (1380, 3.6),
+            (1500, 4.32),
+        ] {
+            let (cost, explicit) = quote("DEEPSEEK-chat", minute).unwrap();
+            assert!((cost - expected).abs() < 1e-9, "minute {minute}: {cost}");
+            assert!(explicit);
+        }
+        assert_eq!(quote("other", 60), Some((7.2, false)));
+
+        pricing.models.clear();
+        let encoded = toml::to_string(&pricing).unwrap();
+        let reloaded: PricingConfig = toml::from_str(&encoded).unwrap();
+        let (cost, explicit) = reloaded
+            .sell_quote_at(
+                "deepseek",
+                "daily",
+                "deepseek-chat",
+                (0, 0, 0, 0),
+                Some(8.0),
+                "vip",
+                60 * 60_000,
+            )
+            .unwrap();
+        assert!((cost - 8.64).abs() < 1e-9);
+        assert!(!explicit);
+    }
+
+    #[cfg(feature = "time-pricing")]
+    #[test]
+    fn time_of_use_rejects_invalid_and_overlapping_periods() {
+        let parse = |offset, start, end, multiplier| {
+            let pricing: PricingConfig = serde_json::from_value(serde_json::json!({
+                "time_of_use": {
+                    "utc_offset": offset,
+                    "models": {
+                        "mock/model": [
+                            { "start": "23:00", "end": "07:00", "multiplier": 0.6 },
+                            { "start": start, "end": end, "multiplier": multiplier },
+                        ],
+                    },
+                },
+            }))
+            .unwrap();
+            pricing.validate()
+        };
+        assert!(parse("+08:00", "07:00", "23:00", 0.0).is_ok());
+        assert!(parse("+08:00", "06:00", "08:00", 1.0).is_err());
+        assert!(parse("+08:00", "22:00", "00:00", 1.0).is_err());
+        assert!(parse("+08:00", "07:00", "07:00", 1.0).is_err());
+        assert!(parse("+08:00", "07:00", "24:00", 1.0).is_err());
+        assert!(parse("+08:00", "07:00", "23:00", -1.0).is_err());
+        assert!(parse("+00:00", "07:00", "23:00", 1.0).is_err());
     }
 
     #[test]
@@ -5704,7 +5935,6 @@ password = "short"
                 "group/daily",
                 model,
                 (1_000_000, 1_000_000, 0, 0),
-                None,
                 Some(0.01),
             )
         };

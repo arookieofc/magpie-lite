@@ -1,6 +1,6 @@
 # Copy to the magpie-external config directory, or pass the copy with --config.
 # Keep this deployment in its own directory with its own magpie.db and secrets.enc.
-# Replace both tokens and fill the provider key before starting the gateway.
+# Set two distinct random tokens of at least 32 bytes and fill the provider key.
 port = 3427
 token = ""
 admin_token = ""
@@ -20,11 +20,9 @@ routes = ["deepseek/deepseek-chat"]
 
 # Create accounts from the console or run:
 # magpie-external --config ./config.toml account add alice --role user --group vip
-# Set the initial credit in the console or run:
-# magpie-external --config ./config.toml balance set alice --amount 10
-# Alice can then sign in and issue API keys that share this balance.
+# Alice can sign in and issue API keys. The console tracks costs per key.
 
-# Optional independent API key. Fund its wallet using the token name.
+# Optional independent API key.
 # [[tokens]]
 # name = "integration"
 # token = "REPLACE_WITH_A_PRIVATE_INTEGRATION_KEY"
@@ -42,3 +40,24 @@ cache_write = 0.0
 
 [pricing.group_multipliers]
 vip = 0.9
+
+# Optional daily sell-price periods in Beijing time (UTC+8).
+# Each period includes its start and excludes its end. Other hours use the base price.
+[[pricing.time_of_use.models."deepseek/deepseek-chat"]]
+start = "09:00"
+end = "18:00"
+multiplier = 1.2
+
+[[pricing.time_of_use.models."deepseek/deepseek-chat"]]
+start = "23:00"
+end = "07:00"
+multiplier = 0.6
+
+# Requests per rolling minute and maximum simultaneous inference calls.
+# Uncomment trusted_proxy when using Caddyfile.external.example. The proxy
+# must overwrite X-Real-IP with its actual client's address.
+[ingress]
+# trusted_proxy = "127.0.0.1"
+login_rpm_per_ip = 10
+inference_rpm_per_key = 60
+inference_concurrency_per_key = 4

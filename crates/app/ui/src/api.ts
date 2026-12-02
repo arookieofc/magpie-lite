@@ -1,7 +1,9 @@
 let localToken = "";
+let credentialVersion = 0;
 let onUnauthorized: (() => void) | undefined;
 
 export function setLocalToken(value: string): void {
+  if (value !== localToken) credentialVersion += 1;
   localToken = value;
 }
 
@@ -14,6 +16,7 @@ export async function request<T = unknown>(
   method = "GET",
   body?: unknown,
 ): Promise<T> {
+  const version = credentialVersion;
   const response = await fetch(path, {
     method,
     headers: {
@@ -31,7 +34,7 @@ export async function request<T = unknown>(
     payload = text as T & { error?: { message?: string } };
   }
   if (!response.ok) {
-    if (response.status === 401) onUnauthorized?.();
+    if (response.status === 401 && version === credentialVersion) onUnauthorized?.();
     const message = (payload as { error?: { message?: string } })?.error?.message
       ?? `Request failed (HTTP ${response.status}).`;
     throw new Error(message);

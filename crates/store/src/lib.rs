@@ -23,6 +23,7 @@ const KEEP_REQUESTS: u64 = 5_000;
 /// a newer version instead of guessing, and migrates older ones forward.
 const CURRENT_SCHEMA_VERSION: i64 = 3;
 const BUILD_SCHEMA_VERSION: i64 = if cfg!(feature = "balances") { 3 } else { 2 };
+const AUDIT_SCHEMA_VERSION: i64 = 4;
 
 /// The database file for a resolved config location: `magpie.db` in the
 /// same directory as the config, so config, affinity and history travel
@@ -55,6 +56,7 @@ fn restrict_secret_file(path: &Path) -> anyhow::Result<()> {
 /// every method takes `&self` and serializes on the connection.
 pub struct Store {
     conn: Mutex<Connection>,
+    audit_path: Option<PathBuf>,
 }
 
 /// Read the stored schema version. Missing or damaged means pre-versioned
@@ -75,12 +77,13 @@ fn stored_schema_version(conn: &Connection) -> anyhow::Result<i64> {
 /// Bring `conn` to [`CURRENT_SCHEMA_VERSION`]. New steps plug in as
 /// `version == N` arms; a newer on-disk version is a hard error so an
 /// old binary never misreads a new schema.
-fn migrate_schema(conn: &mut Connection) -> anyhow::Result<()> {
+fn migrate_schema(conn: &mut Connection, audit: bool) -> anyhow::Result<()> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let version = stored_schema_version(&tx)?;
-    if version > CURRENT_SCHEMA_VERSION {
+    let supported = if audit { AUDIT_SCHEMA_VERSION } else { CURRENT_SCHEMA_VERSION };
+    if version > supported {
         anyhow::bail!(
-            "unsupported magpie.db schema version {version} (this binary knows {CURRENT_SCHEMA_VERSION})"
+            "unsupported magpie.db schema version {version} (this mode knows {supported})"
         );
     }
     #[cfg(feature = "balances")]
@@ -95,10 +98,23 @@ fn migrate_schema(conn: &mut Connection) -> anyhow::Result<()> {
             UPDATE balances SET wallet_id = lower(hex(randomblob(16)));",
         )?;
     }
+    if audit && version < AUDIT_SCHEMA_VERSION {
+        tx.execute_batch(
+            "ALTER TABLE requests ADD COLUMN principal TEXT NOT NULL DEFAULT '';
+             ALTER TABLE requests ADD COLUMN api_key TEXT NOT NULL DEFAULT '';
+             UPDATE requests SET
+                 principal = coalesce(json_extract(body, '$.principal'), ''),
+                 api_key = coalesce(json_extract(body, '$.api_key_name'), '')
+             WHERE json_valid(body);
+             CREATE INDEX idx_requests_principal_started ON requests(principal, started_ms);
+             CREATE INDEX idx_requests_key_started ON requests(principal, api_key, started_ms);",
+        )?;
+    }
+    let target = if audit { AUDIT_SCHEMA_VERSION } else { BUILD_SCHEMA_VERSION };
     tx.execute(
         "INSERT INTO kv(k, v) VALUES ('schema_version', ?1)
          ON CONFLICT(k) DO UPDATE SET v = excluded.v",
-        params![version.max(BUILD_SCHEMA_VERSION).to_string()],
+        params![version.max(target).to_string()],
     )?;
     tx.commit()?;
     Ok(())
@@ -181,6 +197,14 @@ impl Store {
     /// Open (and create when needed) the database, bringing the schema
     /// up to date and trimming rows past [`KEEP_REQUESTS`].
     pub fn open(path: &Path) -> anyhow::Result<Self> {
+        Self::open_mode(path, false)
+    }
+
+    pub fn open_audit(path: &Path) -> anyhow::Result<Self> {
+        Self::open_mode(path, true)
+    }
+
+    fn open_mode(path: &Path, audit: bool) -> anyhow::Result<Self> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -194,7 +218,7 @@ impl Store {
         // WAL keeps readers (the console's /stats poll) from blocking on
         // the write that lands when each request finishes.
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "synchronous", if audit { "FULL" } else { "NORMAL" })?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS requests(
@@ -212,12 +236,98 @@ impl Store {
                 v TEXT NOT NULL
             );",
         )?;
-        migrate_schema(&mut conn)?;
+        migrate_schema(&mut conn, audit)?;
         let store = Self {
             conn: Mutex::new(conn),
+            audit_path: audit.then(|| path.to_owned()),
         };
-        store.prune(KEEP_REQUESTS)?;
+        if !audit {
+            store.prune(KEEP_REQUESTS)?;
+        }
         Ok(store)
+    }
+
+    pub fn reserve_audit(&self, row: &RequestRow, principal: &str, key: &str) -> anyhow::Result<i64> {
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
+        conn.execute(
+            "INSERT INTO requests(started_ms, provider, status, input_tokens, output_tokens, body, principal, api_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![row.started_ms, row.provider, row.status, row.input_tokens, row.output_tokens,
+                row.body_json, principal, key],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn complete_audit(&self, id: i64, row: &RequestRow) -> anyhow::Result<()> {
+        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
+        let updated = conn.execute(
+            "UPDATE requests SET provider = ?2, status = ?3, input_tokens = ?4,
+                 output_tokens = ?5, body = ?6 WHERE id = ?1 AND status = 'incomplete'",
+            params![id, row.provider, row.status, row.input_tokens, row.output_tokens, row.body_json],
+        )?;
+        anyhow::ensure!(updated == 1, "could not finalize audit row {id}");
+        Ok(())
+    }
+
+    pub fn import_audit(
+        &self,
+        source: &Path,
+        rows: impl Iterator<Item = anyhow::Result<(RequestRow, String, String)>>,
+    ) -> anyhow::Result<()> {
+        let marker = format!("audit_import:{}", source.display());
+        let mut conn = self.conn.lock().map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM kv WHERE k = ?1)", [&marker], |row| row.get::<_, bool>(0))? {
+            return Ok(());
+        }
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO requests(started_ms, provider, status, input_tokens, output_tokens, body, principal, api_key)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for row in rows {
+                let (row, principal, key) = row?;
+                stmt.execute(params![row.started_ms, row.provider, row.status, row.input_tokens,
+                    row.output_tokens, row.body_json, principal, key])?;
+            }
+        }
+        tx.execute("INSERT INTO kv(k, v) VALUES (?1, '1')", [&marker])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn scan_audit(
+        &self,
+        from: Option<u64>,
+        to: Option<u64>,
+        scope: Option<(&str, &str)>,
+        mut visit: impl FnMut(String) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let path = self.audit_path.as_ref().context("audit history is not enabled")?;
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        let mut sql = String::from("SELECT body FROM requests WHERE started_ms >= ?1");
+        let mut values: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(from.unwrap_or(0).min(i64::MAX as u64) as i64)];
+        if let Some(to) = to {
+            sql.push_str(" AND started_ms < ?");
+            values.push(Box::new(to.min(i64::MAX as u64) as i64));
+        }
+        if let Some((principal, key)) = scope {
+            sql.push_str(" AND principal = ?");
+            values.push(Box::new(principal));
+            if !key.is_empty() {
+                sql.push_str(" AND (api_key = ? OR (api_key = '' AND principal = ?))");
+                values.push(Box::new(key));
+                values.push(Box::new(key));
+            }
+        }
+        sql.push_str(" ORDER BY started_ms DESC, id DESC");
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(values))?;
+        while let Some(row) = rows.next()? {
+            visit(row.get(0)?)?;
+        }
+        Ok(())
     }
 
     /// Append one finished request. The indexed columns exist for future

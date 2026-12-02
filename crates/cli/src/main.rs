@@ -73,7 +73,7 @@ enum Command {
         #[command(subcommand)]
         command: AccountCommand,
     },
-    /// Set the price we charge, over the upstream list price.
+    /// Set the rate used for customer usage costs.
     #[cfg(feature = "external")]
     Price {
         #[command(subcommand)]
@@ -83,12 +83,6 @@ enum Command {
     Token {
         #[command(subcommand)]
         command: TokenCommand,
-    },
-    /// Manage user balances stored in magpie.db beside the config.
-    #[cfg(feature = "external")]
-    Balance {
-        #[command(subcommand)]
-        command: BalanceCommand,
     },
 }
 
@@ -140,29 +134,6 @@ enum PriceGroupCommand {
     Rm { group: String },
     /// List the configured group multipliers.
     List,
-}
-
-#[derive(Subcommand)]
-#[cfg(feature = "external")]
-enum BalanceCommand {
-    /// List wallets and their remaining credit.
-    List,
-    /// Set a caller's credit, creating a wallet when needed.
-    Set {
-        name: String,
-        /// Remaining USD.
-        #[arg(long)]
-        amount: f64,
-    },
-    /// Add to (or, with a negative value, subtract from) a caller's credit.
-    Add {
-        name: String,
-        /// USD to add; may be negative.
-        #[arg(long, allow_hyphen_values = true)]
-        delta: f64,
-    },
-    /// Remove a caller's wallet and block their paid requests.
-    Rm { name: String },
 }
 
 #[derive(Subcommand)]
@@ -1345,45 +1316,6 @@ pub async fn main() -> Result<()> {
                     }
                     save_config(&path, &cfg)?;
                     println!("revoked token `{name}`");
-                }
-            }
-        }
-        #[cfg(feature = "external")]
-        Command::Balance { command } => {
-            let path = provider_path(&cli.config)?;
-            let db = magpie_store::default_db_path(&path);
-            let store = magpie_store::Store::open(&db)
-                .with_context(|| format!("opening {}", db.display()))?;
-            match command {
-                BalanceCommand::List => {
-                    let rows = store.list_balances()?;
-                    if rows.is_empty() {
-                        println!(
-                            "no wallets; create one: magpie-external balance set <name> --amount 10"
-                        );
-                        return Ok(());
-                    }
-                    for row in rows {
-                        println!("{:<20} ${:.6}", row.name, row.amount);
-                    }
-                }
-                BalanceCommand::Set { name, amount } => {
-                    if amount < 0.0 {
-                        anyhow::bail!("a starting balance must be at least 0");
-                    }
-                    let amount = store.set_balance(&name, amount)?;
-                    println!("`{name}` now has ${amount:.6}");
-                }
-                BalanceCommand::Add { name, delta } => {
-                    let amount = store.add_balance(&name, delta)?;
-                    println!("`{name}` now has ${amount:.6}");
-                }
-                BalanceCommand::Rm { name } => {
-                    if store.remove_balance(&name)? {
-                        println!("removed `{name}`'s wallet; paid requests are blocked");
-                    } else {
-                        anyhow::bail!("no balance for `{name}` in {}", db.display());
-                    }
                 }
             }
         }

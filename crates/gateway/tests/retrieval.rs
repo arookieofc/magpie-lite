@@ -62,6 +62,7 @@ async fn spawn_gateway(
         port: 0,
         token: "magpie-lite".into(),
         admin_token: String::new(),
+        ingress: Default::default(),
         tokens: Vec::new(),
         accounts: Vec::new(),
         key_cooldown_ms: 60_000,

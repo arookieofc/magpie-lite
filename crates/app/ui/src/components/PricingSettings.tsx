@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Coins, Plus, Trash2 } from "lucide-react";
 import * as api from "../api";
-import type { Config, ModelPrice } from "../types";
+import type { Config, ModelPrice, PricePeriod } from "../types";
 import { Card } from "./ui";
 import { Input } from "./Input";
 import { useT } from "../i18n";
@@ -18,6 +18,14 @@ interface PriceRow {
 interface GroupRow {
   id: number;
   group: string;
+  multiplier: string;
+}
+
+interface PeriodRow {
+  id: number;
+  key: string;
+  start: string;
+  end: string;
   multiplier: string;
 }
 
@@ -61,6 +69,7 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
   const t = useT();
   const [rows, setRows] = useState<PriceRow[]>([]);
   const [groupRows, setGroupRows] = useState<GroupRow[]>([]);
+  const [periodRows, setPeriodRows] = useState<PeriodRow[]>([]);
   const [message, setMessage] = useState("");
   const revision = config?.revision ?? -1;
 
@@ -69,6 +78,14 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
     setGroupRows(
       Object.entries(config?.pricing?.group_multipliers ?? {}).map(([group, multiplier]) =>
         groupRowOf(group, multiplier),
+      ),
+    );
+    const schedule = config?.pricing?.time_of_use;
+    setPeriodRows(
+      Object.entries(schedule?.models ?? {}).flatMap(([key, periods]) =>
+        periods.map(({ start, end, multiplier }) =>
+          ({ id: ++rowSeq, key, start, end, multiplier: String(multiplier) }),
+        ),
       ),
     );
     setMessage("");
@@ -80,6 +97,10 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
 
   function patchGroupRow(id: number, patch: Partial<GroupRow>) {
     setGroupRows((prev) => prev.map((row) => (row.id === id ? { ...row, ...patch } : row)));
+  }
+
+  function patchPeriodRow(id: number, patch: Partial<PeriodRow>) {
+    setPeriodRows((prev) => prev.map((row) => (row.id === id ? { ...row, ...patch } : row)));
   }
 
   async function save() {
@@ -119,10 +140,29 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
       }
       group_multipliers[group] = multiplier;
     }
+    const periodModels: Record<string, PricePeriod[]> = {};
+    for (const row of periodRows) {
+      const key = row.key.trim();
+      if (!/^[^/\s]+\/\S+$/.test(key)) {
+        setMessage(t("pricing.badKey", { key }));
+        return;
+      }
+      if (!row.start || !row.end || row.start === row.end) {
+        setMessage(t("pricing.badPeriod", { key }));
+        return;
+      }
+      const multiplier = Number(row.multiplier);
+      if (!row.multiplier.trim() || !Number.isFinite(multiplier) || multiplier < 0) {
+        setMessage(t("pricing.badMultiplier", { group: key }));
+        return;
+      }
+      (periodModels[key] ??= []).push({ start: row.start, end: row.end, multiplier });
+    }
+    const time_of_use = periodRows.length ? { models: periodModels } : null;
     setBusy(true);
     setMessage(t("pricing.saving"));
     try {
-      await api.put("/config/pricing", { models, group_multipliers });
+      await api.put("/config/pricing", { models, group_multipliers, time_of_use });
       setMessage(t("pricing.saved"));
       onChanged();
     } catch (err) {
@@ -232,7 +272,6 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
             ))}
           </div>
         )}
-        <p className="setting-note" role="status" aria-live="polite">{message}</p>
       </div>
 
       <div className="pricing-models">
@@ -298,6 +337,63 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
           </div>
         )}
       </div>
+
+      <div className="pricing-models">
+        <div className="pricing-models-head">
+          <div>
+            <span className="field-label">{t("pricing.periods")}</span>
+            <p className="setting-note">{t("pricing.periodsDesc")}</p>
+          </div>
+          <button
+            type="button"
+            className="btn sm ghost"
+            disabled={busy}
+            onClick={() => setPeriodRows((prev) => [
+              ...prev, { id: ++rowSeq, key: "", start: "09:00", end: "18:00", multiplier: "1" },
+            ])}
+          >
+            <Plus size={14} aria-hidden="true" />
+            {t("pricing.addPeriod")}
+          </button>
+        </div>
+        {periodRows.length > 0 && (
+          <div className="pricing-table">
+            <div className="pricing-row pricing-row-period pricing-row-head" aria-hidden="true">
+              <span>{t("pricing.key")}</span>
+              <span>{t("pricing.periodStart")}</span>
+              <span>{t("pricing.periodEnd")}</span>
+              <span>{t("pricing.multiplier")}</span>
+              <span />
+            </div>
+            {periodRows.map((row) => (
+              <div className="pricing-row pricing-row-period" key={row.id}>
+                <Input mono size="sm" aria-label={t("pricing.key")} placeholder={t("pricing.keyPh")}
+                  spellCheck={false} value={row.key} disabled={busy}
+                  onChange={(e) => patchPeriodRow(row.id, { key: e.target.value })} />
+                <Input size="sm" type="time" aria-label={t("pricing.periodStart")}
+                  value={row.start} disabled={busy}
+                  onChange={(e) => patchPeriodRow(row.id, { start: e.target.value })} />
+                <Input size="sm" type="time" aria-label={t("pricing.periodEnd")}
+                  value={row.end} disabled={busy}
+                  onChange={(e) => patchPeriodRow(row.id, { end: e.target.value })} />
+                <Input size="sm" type="number" min="0" step="any" aria-label={t("pricing.multiplier")}
+                  value={row.multiplier} disabled={busy}
+                  onChange={(e) => patchPeriodRow(row.id, { multiplier: e.target.value })} />
+                <button
+                  type="button"
+                  className="icon-btn tiny"
+                  aria-label={t("pricing.removePeriod")}
+                  disabled={busy}
+                  onClick={() => setPeriodRows((prev) => prev.filter((item) => item.id !== row.id))}
+                >
+                  <Trash2 size={14} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+      <p className="setting-note" role="status" aria-live="polite">{message}</p>
     </Card>
   );
 }

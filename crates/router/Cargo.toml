@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 accounts = ["dep:argon2"]
+time-pricing = []
 
 [dependencies]
 magpie-core = { path = "../core" }

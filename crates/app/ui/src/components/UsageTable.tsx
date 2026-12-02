@@ -60,7 +60,7 @@ export default function UsageTable({
                 <th scope="col" className="num">{t("usage.output")}</th>
                 <th scope="col" className="num" title={t("usage.hitTitle")}>{t("usage.hitRate")}</th>
                 <th scope="col" className="num">{t("usage.cost")}</th>
-                <th scope="col" className="num">{t("usage.upstreamCost")}</th>
+                {admin && <th scope="col" className="num">{t("usage.upstreamCost")}</th>}
                 <th scope="col" className="num" title={t("usage.speedTitle")}>{t("usage.speed")}</th>
               </tr>
             </thead>
@@ -94,20 +94,20 @@ export default function UsageTable({
                     >
                       {fmtCost(u.cost, u.unpriced, (u.estimated ?? 0) > 0)}
                     </td>
-                    <td
-                      className={`num${admin && u.upstream_cost != null ? "" : " text-muted"}`}
+                    {admin && <td
+                      className={`num${u.upstream_cost != null ? "" : " text-muted"}`}
                       title={
-                        admin && u.upstream_estimated
+                        u.upstream_estimated
                           ? t("usage.upstreamEstimatedTitle")
-                          : admin && u.upstream_unpriced
+                          : u.upstream_unpriced
                             ? t("usage.upstreamUnpricedTitle", { n: fmt(u.upstream_unpriced) })
                             : undefined
                       }
                     >
-                      {admin && u.upstream_cost != null
+                      {u.upstream_cost != null
                         ? fmtCost(u.upstream_cost, u.upstream_unpriced, (u.upstream_estimated ?? 0) > 0)
                         : "—"}
-                    </td>
+                    </td>}
                     <td className={`num${speed ? "" : " text-muted"}`} title={u.decode_n ? t("usage.speedCount", { n: fmt(u.decode_n) }) : undefined}>
                       {speed ? t("usage.tps", { n: fmt(Math.round(speed)) }) : "—"}
                     </td>

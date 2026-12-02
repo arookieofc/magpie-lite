@@ -9,8 +9,12 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "external")]
+use anyhow::Context;
 use axum::body::{Body, Bytes};
 use axum::extract::{Extension, Path, Query, State};
+#[cfg(feature = "external")]
+use axum::http::Method;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -79,6 +83,9 @@ pub struct AppState {
 #[cfg(feature = "external")]
 struct SessionCredential(String);
 
+#[cfg(feature = "external")]
+const CHAT_ERROR_WIRE: ClientWire = ClientWire::Chat { include_usage: false };
+
 /// Build the router around a state; what `serve` runs and tests drive.
 pub fn build_router(state: Arc<AppState>) -> Router {
     let routes = Router::new()
@@ -146,30 +153,33 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             axum::routing::delete(delete_account_key),
         )
         .route("/config/pricing", put(update_pricing))
-        .route("/config/balances", get(list_balances))
-        .route(
-            "/config/balances/{name}",
-            put(set_balance).delete(delete_balance),
-        )
-        .route("/config/balances/{name}/add", post(add_balance))
         .route("/config/accounts", get(list_accounts).post(create_account))
         .route(
             "/config/accounts/{name}",
             put(update_account).delete(delete_account),
         );
-    routes
-        .layer(middleware::from_fn_with_state(state.clone(), authenticate))
-        .with_state(state)
+    let routes = routes.layer(middleware::from_fn_with_state(state.clone(), authenticate));
+    #[cfg(feature = "external")]
+    let routes = routes.layer(Extension(Arc::new(crate::ingress::Ingress::default())));
+    routes.with_state(state)
 }
 
 async fn authenticate(
     State(state): State<Arc<AppState>>,
+    #[cfg(feature = "external")] Extension(ingress): Extension<Arc<crate::ingress::Ingress>>,
     mut request: axum::http::Request<Body>,
     next: Next,
 ) -> Response {
-    if request.uri().path() == "/health"
-        || (crate::EXTERNAL_BUILD && request.uri().path() == "/auth/login")
-    {
+    if request.uri().path() == "/health" {
+        return next.run(request).await;
+    }
+    #[cfg(feature = "external")]
+    if request.uri().path() == "/auth/login" && request.method() == Method::POST {
+        let config = state.config.load();
+        let address = crate::ingress::client_ip(&request, config.ingress.trusted_proxy);
+        if let Err(seconds) = ingress.login(address, config.ingress.login_rpm_per_ip) {
+            return ingress_rejected(CHAT_ERROR_WIRE, "too many login attempts", seconds);
+        }
         return next.run(request).await;
     }
 
@@ -212,12 +222,45 @@ async fn authenticate(
                 ),
             );
         }
+        #[cfg(feature = "external")]
+        let permit = if request.method() == Method::POST
+            && let Some(wire) = inference_wire(request.uri().path())
+        {
+            let config = state.config.load();
+            match ingress.inference(
+                format!("{}/{}", principal.name, principal.api_key_name),
+                config.ingress.inference_rpm_per_key,
+                config.ingress.inference_concurrency_per_key,
+            ) {
+                Ok(permit) => Some(permit),
+                Err(seconds) => return ingress_rejected(wire, "API key request limit reached", seconds),
+            }
+        } else {
+            None
+        };
         request.extensions_mut().insert(principal);
         #[cfg(feature = "external")]
         if let Some(session) = authenticated.session {
             request.extensions_mut().insert(SessionCredential(session));
         }
-        next.run(request).await
+        let private = matches!(request.uri().path(), "/stats" | "/api/trace");
+        let mut response = next.run(request).await;
+        if private {
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                header::HeaderValue::from_static("no-store"),
+            );
+        }
+        #[cfg(feature = "external")]
+        if let Some(permit) = permit {
+            return response.map(|body| {
+                Body::from_stream(body.into_data_stream().map(move |item| {
+                    let _hold_permit = &permit;
+                    item
+                }))
+            });
+        }
+        response
     } else {
         let message = "missing or invalid gateway token";
         let body = match request.uri().path() {
@@ -232,6 +275,27 @@ async fn authenticate(
         };
         err_response(StatusCode::UNAUTHORIZED, body)
     }
+}
+
+#[cfg(feature = "external")]
+fn inference_wire(path: &str) -> Option<ClientWire> {
+    match path {
+        "/v1/chat/completions" => Some(CHAT_ERROR_WIRE),
+        "/v1/messages" => Some(ClientWire::Anthropic),
+        "/v1/responses" => Some(ClientWire::Responses),
+        path if path.starts_with("/v1beta/models/") => Some(ClientWire::Gemini),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "external")]
+fn ingress_rejected(wire: ClientWire, message: &str, seconds: u64) -> Response {
+    let status = StatusCode::TOO_MANY_REQUESTS;
+    let mut response = err_response(status, wire.error_body(status, message));
+    if let Ok(value) = header::HeaderValue::from_str(&seconds.to_string()) {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
 }
 
 /// What a route needs from its caller. Unknown paths need the strongest
@@ -257,21 +321,27 @@ pub async fn serve(config: Config, port: Option<u16>) -> anyhow::Result<()> {
     serve_with_config_path(config, port, None, None).await
 }
 
-/// Open the request history: the JSONL file when one is configured
-/// (an explicit override wins over the config), else the embedded SQLite
-/// database beside the resolved config. A broken database never blocks
-/// startup: the gateway warns and runs with a memory-only log.
+/// Open the internal request history or the external SQLite audit log.
+/// The external edition imports a configured JSONL history and mirrors new records to it.
 fn open_request_log(
     history_path: Option<&std::path::PathBuf>,
     config: &Config,
     shared_store: Option<std::sync::Arc<magpie_store::Store>>,
 ) -> anyhow::Result<RequestLog> {
+    #[cfg(feature = "external")]
+    {
+        let store = shared_store.context("the external gateway requires an audit database")?;
+        return RequestLog::open_audit(store, history_path.or(config.history_path.as_ref()).map(|path| path.as_path()));
+    }
+    #[cfg(not(feature = "external"))]
+    {
     if let Some(path) = history_path.or(config.history_path.as_ref()) {
         return RequestLog::open(path);
     }
     match shared_store {
         Some(store) => RequestLog::open_with_store(store),
         None => Ok(RequestLog::default()),
+    }
     }
 }
 
@@ -301,6 +371,8 @@ pub async fn serve_on(
     history_path: Option<std::path::PathBuf>,
 ) -> anyhow::Result<()> {
     crate::validate_deployment(&config)?;
+    #[cfg(feature = "external")]
+    anyhow::ensure!(host.is_loopback(), "bind the external gateway to loopback and serve it through an HTTPS reverse proxy");
     // The console, the config editor, and every provider key live behind
     // one token. Off loopback that token has to be ours, not the public
     // default the README shows.
@@ -318,15 +390,17 @@ pub async fn serve_on(
         Some(path) => path.clone(),
         None => crate::deployment_config_path()?,
     };
-    // One embedded database serves request history and conversation
-    // affinity together. A broken database never blocks startup: history
-    // runs memory-only and affinity falls back to its JSON file.
+    // One embedded database serves request history and conversation affinity.
     let db_path = magpie_store::default_db_path(&agent_config);
-    let shared_store = match magpie_store::Store::open(&db_path) {
+    #[cfg(feature = "external")]
+    let sqlite = magpie_store::Store::open_audit(&db_path);
+    #[cfg(not(feature = "external"))]
+    let sqlite = magpie_store::Store::open(&db_path);
+    let shared_store = match sqlite {
         Ok(store) => Some(std::sync::Arc::new(store)),
         Err(error) => {
             #[cfg(feature = "external")]
-            return Err(error.context("the external gateway requires a working balance database"));
+            return Err(error.context("the external gateway requires a working history database"));
             #[cfg(not(feature = "external"))]
             {
                 tracing::warn!(
@@ -361,7 +435,7 @@ pub async fn serve_on(
     };
     let watch_path = config_path.clone();
     let state = Arc::new(AppState {
-        config: ConfigStore::with_store(config, config_path, shared_store.clone()),
+        config: ConfigStore::new(config, config_path),
         http,
         requests,
         key_rotation: crate::config::KeyRotator::default(),
@@ -378,11 +452,8 @@ pub async fn serve_on(
     println!("{} gateway listening on http://{addr}", crate::BIN_NAME);
     // Stop on Ctrl-C, writing what affinity has waiting so the next start
     // (or a handover) reads every answer.
-    let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(shutdown_signal())
         .await?;
     state.affinity.flush();
     state
@@ -391,6 +462,18 @@ pub async fn serve_on(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .flush();
     Ok(())
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    if let Ok(mut terminate) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = terminate.recv() => {},
+        }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 /// How often the gateway checks the config files for outside edits.
@@ -457,8 +540,15 @@ fn spawn_config_watcher(state: Arc<AppState>, path: std::path::PathBuf) {
     });
 }
 
-async fn health() -> Json<Value> {
-    Json(json!({"status": "ok", "edition": crate::EDITION}))
+async fn health(State(_state): State<Arc<AppState>>) -> Response {
+    #[cfg(feature = "external")]
+    if !_state.requests.lock().unwrap_or_else(|error| error.into_inner()).audit_healthy() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"status": "degraded", "edition": crate::EDITION, "usage_audit": "unavailable"})),
+        ).into_response();
+    }
+    Json(json!({"status": "ok", "edition": crate::EDITION})).into_response()
 }
 
 /// Optional Unix-millisecond bounds for the recent-history part of `/stats`.
@@ -468,12 +558,16 @@ async fn health() -> Json<Value> {
 struct StatsQuery {
     from: Option<u64>,
     to: Option<u64>,
+    #[cfg(feature = "external")]
+    #[serde(default)]
+    offset: usize,
 }
 
 /// GET /stats — totals and recent request metadata, token-protected.
 async fn stats(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
+    #[cfg(feature = "external")] Extension(ingress): Extension<Arc<crate::ingress::Ingress>>,
     Query(query): Query<StatsQuery>,
 ) -> Response {
     if let (Some(from), Some(to)) = (query.from, query.to)
@@ -485,11 +579,52 @@ async fn stats(
         );
     }
 
-    let mut snapshot = state
-        .requests
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .snapshot_filtered(query.from, query.to);
+    let mut snapshot = {
+        let log = state.requests.lock().unwrap_or_else(|error| error.into_inner());
+        log.snapshot_filtered(query.from, query.to)
+    };
+    #[cfg(feature = "external")]
+    let audit = state.requests.lock().unwrap_or_else(|error| error.into_inner()).audit_store();
+    #[cfg(feature = "external")]
+    if let Some(store) = audit {
+        let Ok(slot) = Arc::clone(&ingress.reports).try_acquire_owned() else {
+            return ingress_rejected(CHAT_ERROR_WIRE, "too many usage queries", 1);
+        };
+        let scope = (!principal.sees_upstream_cost())
+            .then(|| (principal.name.clone(), principal.api_key_name.clone()));
+        match tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            crate::usage::load_audit(
+                &store, query.from, query.to,
+                scope.as_ref().map(|(name, key)| (name.as_str(), key.as_str())),
+                query.offset,
+            )
+        }).await {
+            Ok(Ok((summary, records, next_offset))) => {
+                snapshot.recent_usage = summary;
+                snapshot.recent_requests = records;
+                snapshot.next_offset = next_offset;
+            }
+            Ok(Err(error)) => {
+                tracing::error!(%error, "could not query usage audit");
+                return group_error(StatusCode::SERVICE_UNAVAILABLE, "usage audit unavailable");
+            }
+            Err(error) => {
+                tracing::error!(%error, "usage query task failed");
+                return group_error(StatusCode::SERVICE_UNAVAILABLE, "usage audit unavailable");
+            }
+        }
+        if !principal.sees_upstream_cost() {
+            snapshot.scope_totals();
+            snapshot.hide_upstream_costs();
+            return Json(snapshot).into_response();
+        }
+    }
+    if !principal.sees_upstream_cost() {
+        snapshot.retain_principal(&principal.name, &principal.api_key_name);
+        snapshot.hide_upstream_costs();
+        return Json(snapshot).into_response();
+    }
     snapshot.key_cooldowns = state.key_rotation.cooldown_snapshot(&state.config.load());
     snapshot.lanes = state
         .lanes
@@ -509,35 +644,14 @@ async fn stats(
         .map(|(who, used)| crate::usage::RpmSnapshot { who, used })
         .collect();
     snapshot.classifier_status = crate::classify::failures();
-    if !principal.sees_upstream_cost() {
-        snapshot.retain_principal(&principal.name);
-        snapshot.hide_upstream_costs();
-    }
     Json(snapshot).into_response()
 }
 
 /// GET `/auth/me` — who the presented token is and what it may do.
 async fn auth_me(
-    #[cfg(feature = "external")] State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     #[cfg(feature = "external")] session: Option<Extension<SessionCredential>>,
 ) -> Json<Value> {
-    // Admins are never metered, so a leftover row named after one would
-    // only mislead the console.
-    #[cfg(feature = "external")]
-    let (balance, balance_unavailable) = if principal.is_admin() {
-        (None, false)
-    } else {
-        match state.config.balances().balance(&principal.name) {
-            Ok(balance) => (balance, false),
-            Err(error) => {
-                tracing::warn!(%error, "could not read balance");
-                (None, true)
-            }
-        }
-    };
-    #[cfg(not(feature = "external"))]
-    let (balance, balance_unavailable): (Option<f64>, bool) = (None, false);
     #[cfg(feature = "external")]
     let account_session = session.is_some();
     #[cfg(not(feature = "external"))]
@@ -546,8 +660,6 @@ async fn auth_me(
         "name": principal.name,
         "group": principal.group,
         "role": principal.role.as_str(),
-        "balance": balance,
-        "balance_unavailable": balance_unavailable,
         "account_session": account_session,
         "edition": crate::EDITION,
         "permissions": principal
@@ -589,7 +701,11 @@ fn dummy_password_hash() -> String {
 
 /// POST /auth/login — exchange an account password for a session token.
 #[cfg(feature = "external")]
-async fn login(State(state): State<Arc<AppState>>, Json(body): Json<LoginBody>) -> Response {
+async fn login(
+    State(state): State<Arc<AppState>>,
+    Extension(ingress): Extension<Arc<crate::ingress::Ingress>>,
+    Json(body): Json<LoginBody>,
+) -> Response {
     let name = body.name.trim().to_owned();
     if name.is_empty()
         || body.password.is_empty()
@@ -604,11 +720,17 @@ async fn login(State(state): State<Arc<AppState>>, Json(body): Json<LoginBody>) 
             .iter()
             .find(|account| account.name == name)
             .map(|account| account.password_hash.clone())
-            .unwrap_or_else(dummy_password_hash)
     };
+    let Ok(permit) = Arc::clone(&ingress.passwords).try_acquire_owned() else {
+        return ingress_rejected(CHAT_ERROR_WIRE, "too many concurrent logins", 1);
+    };
+    let expected = password_hash.clone();
     let password = body.password;
-    let verified =
-        tokio::task::spawn_blocking(move || crate::password::verify(&password_hash, &password))
+    let verified = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let password_hash = password_hash.unwrap_or_else(dummy_password_hash);
+        crate::password::verify(&password_hash, &password)
+    })
             .await
             .unwrap_or(false);
     if !verified {
@@ -621,7 +743,7 @@ async fn login(State(state): State<Arc<AppState>>, Json(body): Json<LoginBody>) 
         .load()
         .accounts
         .iter()
-        .find(|account| account.name == name)
+        .find(|account| account.name == name && Some(&account.password_hash) == expected.as_ref())
         .cloned()
     else {
         return login_rejected();
@@ -639,7 +761,7 @@ async fn login(State(state): State<Arc<AppState>>, Json(body): Json<LoginBody>) 
             );
         }
     };
-    Json(json!({
+    ([(header::CACHE_CONTROL, "no-store")], Json(json!({
         "token": session.token,
         "name": account.name,
         "role": account.role.as_str(),
@@ -650,7 +772,7 @@ async fn login(State(state): State<Arc<AppState>>, Json(body): Json<LoginBody>) 
             .map(Permission::as_str)
             .collect::<Vec<_>>(),
         "expires_at": session.expires_unix_ms,
-    }))
+    })))
     .into_response()
 }
 
@@ -810,25 +932,15 @@ async fn trace(
 ) -> Response {
     const TRACE_WAIT: Duration = Duration::from_secs(25);
     let after = query.after.unwrap_or(0);
+    let scope = (!principal.sees_upstream_cost())
+        .then_some((principal.name.as_str(), principal.api_key_name.as_str()));
     let mut receiver = {
         let log = state
             .requests
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if log.seq() > after || query.wait.is_none() {
-            let (seq, routes) = log.trace_since(after);
-            let routes = mask_trace(&principal, routes);
-            return Json(json!({
-                "seq": seq,
-                "routes": routes,
-                "totals": {
-                    "requests": log.snapshot().total_requests,
-                    "errors": log.snapshot().errors,
-                    "rerouted": routes.iter().filter(|r| r.tries.len() > 1).count() as u64,
-                },
-                "now": unix_ms_now(),
-            }))
-            .into_response();
+        if log.trace_totals(scope).0 != after || query.wait.is_none() {
+            return trace_response(&log, scope, after);
         }
         log.trace_subscribe()
     };
@@ -839,7 +951,8 @@ async fn trace(
             if receiver.changed().await.is_err() {
                 return;
             }
-            if *receiver.borrow() > after {
+            let log = state.requests.lock().unwrap_or_else(|error| error.into_inner());
+            if log.trace_totals(scope).0 != after {
                 return;
             }
         }
@@ -849,15 +962,17 @@ async fn trace(
         .requests
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (seq, routes) = log.trace_since(after);
-    let routes = mask_trace(&principal, routes);
-    let snapshot = log.snapshot();
+    trace_response(&log, scope, after)
+}
+
+fn trace_response(log: &RequestLog, scope: Option<(&str, &str)>, after: u64) -> Response {
+    let (requests, errors, routes) = log.trace_view(after, scope);
     Json(json!({
-        "seq": seq,
+        "seq": requests,
         "routes": routes,
         "totals": {
-            "requests": snapshot.total_requests,
-            "errors": snapshot.errors,
+            "requests": requests,
+            "errors": errors,
             "rerouted": routes.iter().filter(|r| r.tries.len() > 1).count() as u64,
         },
         "now": unix_ms_now(),
@@ -871,21 +986,6 @@ fn unix_ms_now() -> u64 {
         .unwrap_or(Duration::ZERO)
         .as_millis()
         .min(u64::MAX as u128) as u64
-}
-
-/// A user-scoped trace reply carries no upstream price; the sell cost
-/// and everything else stay as recorded.
-fn mask_trace(
-    principal: &Principal,
-    mut routes: Vec<crate::usage::RequestRecord>,
-) -> Vec<crate::usage::RequestRecord> {
-    if !principal.sees_upstream_cost() {
-        routes.retain(|route| route.principal == principal.name);
-        for route in &mut routes {
-            route.upstream_cost = None;
-        }
-    }
-    routes
 }
 
 /// Parse the optional optimistic-concurrency precondition used by management writes.
@@ -1285,7 +1385,7 @@ async fn update_pricing(
         Err(_) => {
             return group_error(
                 StatusCode::BAD_REQUEST,
-                "expected JSON with a `models` object keyed by provider/model",
+                "expected a JSON pricing configuration",
             );
         }
     };
@@ -1311,161 +1411,6 @@ async fn update_pricing(
             .await
     };
     group_update_response(result, StatusCode::OK)
-}
-
-/// GET /config/balances — every metered caller and their remaining credit.
-#[cfg(feature = "external")]
-async fn list_balances(State(state): State<Arc<AppState>>) -> Response {
-    let ledger = state.config.balances();
-    match ledger.list() {
-        Ok(balances) => Json(json!({
-            "enabled": ledger.enabled(),
-            "balances": balances,
-        }))
-        .into_response(),
-        Err(error) => {
-            tracing::error!(%error, "could not list balances");
-            group_error(StatusCode::INTERNAL_SERVER_ERROR, "could not read balances")
-        }
-    }
-}
-
-/// Body for a balance write: an absolute `amount` or an additive `delta`.
-#[derive(Debug, serde::Deserialize)]
-#[cfg(feature = "external")]
-struct BalanceBody {
-    #[serde(default)]
-    amount: Option<f64>,
-    #[serde(default)]
-    delta: Option<f64>,
-}
-
-#[cfg(feature = "external")]
-fn balance_name(raw: &str) -> Result<String, (StatusCode, String)> {
-    let name = raw.trim();
-    if name.is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "a balance needs a caller name".into(),
-        ));
-    }
-    Ok(name.to_owned())
-}
-
-#[cfg(feature = "external")]
-fn balance_value(value: f64, field: &str) -> Result<f64, (StatusCode, String)> {
-    if !value.is_finite() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!("`{field}` must be a finite number of USD"),
-        ));
-    }
-    Ok(value)
-}
-
-/// PUT /config/balances/{name} — set a caller's credit, which also starts
-/// metering them. Idempotent: retries store the same amount.
-#[cfg(feature = "external")]
-async fn set_balance(
-    State(state): State<Arc<AppState>>,
-    Path(name): Path<String>,
-    bytes: Bytes,
-) -> Response {
-    let name = match balance_name(&name) {
-        Ok(name) => name,
-        Err((status, message)) => return group_error(status, &message),
-    };
-    let body: BalanceBody = match serde_json::from_slice(&bytes) {
-        Ok(value) => value,
-        Err(_) => {
-            return group_error(
-                StatusCode::BAD_REQUEST,
-                "expected JSON with an `amount` in USD",
-            );
-        }
-    };
-    let Some(amount) = body.amount else {
-        return group_error(StatusCode::BAD_REQUEST, "expected an `amount` in USD");
-    };
-    let amount = match balance_value(amount, "amount") {
-        Ok(value) => value,
-        Err((status, message)) => return group_error(status, &message),
-    };
-    if amount < 0.0 {
-        return group_error(
-            StatusCode::BAD_REQUEST,
-            "a starting balance must be at least 0",
-        );
-    }
-    match state.config.balances().set(&name, amount) {
-        Ok(amount) => Json(json!({"name": name, "amount": amount})).into_response(),
-        Err(error) => {
-            tracing::error!(%error, %name, "could not set balance");
-            group_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "could not store the balance",
-            )
-        }
-    }
-}
-
-/// POST /config/balances/{name}/add — top up (or, with a negative delta,
-/// adjust) a caller's credit. Not idempotent: a retried call adds again.
-#[cfg(feature = "external")]
-async fn add_balance(
-    State(state): State<Arc<AppState>>,
-    Path(name): Path<String>,
-    bytes: Bytes,
-) -> Response {
-    let name = match balance_name(&name) {
-        Ok(name) => name,
-        Err((status, message)) => return group_error(status, &message),
-    };
-    let body: BalanceBody = match serde_json::from_slice(&bytes) {
-        Ok(value) => value,
-        Err(_) => {
-            return group_error(
-                StatusCode::BAD_REQUEST,
-                "expected JSON with a `delta` in USD",
-            );
-        }
-    };
-    let Some(delta) = body.delta else {
-        return group_error(StatusCode::BAD_REQUEST, "expected a `delta` in USD");
-    };
-    let delta = match balance_value(delta, "delta") {
-        Ok(value) => value,
-        Err((status, message)) => return group_error(status, &message),
-    };
-    match state.config.balances().add(&name, delta) {
-        Ok(amount) => Json(json!({"name": name, "amount": amount})).into_response(),
-        Err(error) => {
-            tracing::error!(%error, %name, "could not add balance");
-            group_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "could not store the balance",
-            )
-        }
-    }
-}
-
-/// DELETE /config/balances/{name} — remove the wallet and remaining credit.
-#[cfg(feature = "external")]
-async fn delete_balance(State(state): State<Arc<AppState>>, Path(name): Path<String>) -> Response {
-    let name = match balance_name(&name) {
-        Ok(name) => name,
-        Err((status, message)) => return group_error(status, &message),
-    };
-    match state.config.balances().remove(&name) {
-        Ok(removed) => Json(json!({"name": name, "removed": removed})).into_response(),
-        Err(error) => {
-            tracing::error!(%error, %name, "could not remove balance");
-            group_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "could not remove the balance",
-            )
-        }
-    }
 }
 
 /// Body for creating a password account.
@@ -5255,48 +5200,6 @@ impl Drop for AffinityOpening {
     }
 }
 
-#[cfg(feature = "external")]
-const HOLD_DEFAULT_OUTPUT_TOKENS: u64 = 1024;
-
-#[cfg(feature = "external")]
-fn hold_estimate(
-    config: &Config,
-    request: &magpie_core::ir::CompletionRequest,
-    input: u64,
-    initial: &UpstreamRoute,
-    group_plan: Option<&GroupRoutePlan>,
-    group: &str,
-) -> Option<f64> {
-    let multiplier = config.pricing.multiplier_for(group);
-    let estimate = |provider: &ProviderConfig, model: &str| {
-        let output = request.max_tokens.unwrap_or(HOLD_DEFAULT_OUTPUT_TOKENS);
-        let upstream = magpie_router::prices::quote_of(&provider.base_url, model)
-            .map(|quote| quote.price.cost(input, output, 0, 0));
-        config
-            .pricing
-            .sell_quote_with(
-                &provider.id,
-                &request.model,
-                model,
-                (input, output, 0, 0),
-                None,
-                upstream,
-                multiplier,
-            )
-            .map(|(cost, _)| cost)
-            .filter(|cost| cost.is_finite() && *cost >= 0.0)
-    };
-    let mut maximum = estimate(&initial.provider, &initial.model)?;
-    if let Some(plan) = group_plan {
-        for (_, reference) in plan.routes.iter().skip(1) {
-            if let Some((provider, model, _)) = config.resolve_member(reference) {
-                maximum = maximum.max(estimate(provider, &model)?);
-            }
-        }
-    }
-    Some(maximum)
-}
-
 async fn proxy(
     state: Arc<AppState>,
     headers: HeaderMap,
@@ -5342,7 +5245,7 @@ pub(crate) async fn proxy_parsed(
     if config.stream_loop_guard
         && let Some(loop_) = tool_loop::detect(&creq.messages)
     {
-        return local_tool_loop_response(&state, wire, &creq, loop_);
+        return local_tool_loop_response(&state, wire, &creq, &caller, loop_);
     }
     let (creq, initial, group_plan, affinity_scope) =
         match prepare(&config, &state.key_rotation, creq, wire) {
@@ -5393,55 +5296,26 @@ pub(crate) async fn proxy_parsed(
             &initial.model,
             0,
         );
-        let fingerprint = crate::usage::PromptFingerprint::from_request(&creq);
+        tracker.set_api_key_name(&caller.api_key_name);
         #[cfg(feature = "external")]
         {
             tracker.set_pricing(&config.pricing);
             tracker.set_group(&caller.group);
-            if !caller.admin {
-                let Some(estimate) = hold_estimate(
-                    &config,
-                    &creq,
-                    fingerprint.estimated_input_tokens(),
-                    &initial,
-                    group_plan.as_ref(),
-                    &caller.group,
-                ) else {
-                    tracker.finish_rejected("price_unavailable");
-                    return Err(ProxyFailure::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "model price unavailable",
-                    ));
-                };
-                let ledger = state.config.balances();
-                match ledger.hold(&caller.name, estimate) {
-                    Ok(magpie_store::Hold::Held(hold)) => tracker.set_balance(ledger, hold),
-                    Ok(magpie_store::Hold::MissingWallet) => {
-                        tracker.finish_rejected("wallet_required");
-                        return Err(ProxyFailure::new(
-                            StatusCode::PAYMENT_REQUIRED,
-                            "a balance wallet is required",
-                        ));
-                    }
-                    Ok(magpie_store::Hold::Insufficient { available }) => {
-                        tracker.finish_rejected("insufficient_balance");
-                        let message = format!(
-                            "insufficient balance: estimated ${estimate:.6}, available ${available:.6}"
-                        );
-                        return Err(ProxyFailure::new(StatusCode::PAYMENT_REQUIRED, message));
-                    }
-                    Err(error) => {
-                        tracing::error!(%error, "could not reserve balance");
-                        tracker.finish_rejected("balance_unavailable");
-                        return Err(ProxyFailure::new(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "balance temporarily unavailable",
-                        ));
-                    }
-                }
+            let audit = state.requests.lock().unwrap_or_else(|error| error.into_inner()).audit_store();
+            if audit.is_some() {
+                tracker = tokio::task::spawn_blocking(move || {
+                    tracker.reserve_audit()?;
+                    Ok::<_, anyhow::Error>(tracker)
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result)
+                .map_err(|error| {
+                    tracing::error!(%error, "could not reserve usage audit");
+                    ProxyFailure::new(StatusCode::SERVICE_UNAVAILABLE, "usage audit unavailable")
+                })?;
             }
         }
-        tracker.set_prompt_fingerprint(fingerprint);
         let (reply, candidate, decision) = match send_with_fallback(
             &state,
             &config,
@@ -5475,6 +5349,10 @@ pub(crate) async fn proxy_parsed(
                 // was out. A failed request has no stream to own the guard, so
                 // end that count here or it would hold a seat until expiry.
                 state.affinity.opened(&decision.key);
+                #[cfg(feature = "external")]
+                if tracker.audit_commit_failed() {
+                    return Err(ProxyFailure::new(StatusCode::SERVICE_UNAVAILABLE, "usage audit unavailable"));
+                }
                 return Err(response);
             }
         };
@@ -5517,6 +5395,10 @@ pub(crate) async fn proxy_parsed(
                     );
                 }
                 tracker.finish("ok", &Usage::default());
+                #[cfg(feature = "external")]
+                if tracker.audit_commit_failed() {
+                    return Err(ProxyFailure::new(StatusCode::SERVICE_UNAVAILABLE, "usage audit unavailable"));
+                }
                 if !whole_as_stream {
                     // A whole JSON reply has no body stream to own the guard.
                     drop(opening.take());
@@ -5843,6 +5725,17 @@ pub(crate) async fn proxy_parsed(
                                 .unanswered(&decision.key, &reask_candidate.who);
                         }
                         tracker.finish(status, &Usage::default());
+                        #[cfg(feature = "external")]
+                        if tracker.audit_commit_failed() {
+                            let error = StreamEvent::Error {
+                                message: "usage audit unavailable".to_owned(),
+                                code: None,
+                            };
+                            if let Some(frame) = encoder.encode(&error) {
+                                yield Ok::<Bytes, std::io::Error>(Bytes::from(frame));
+                            }
+                            return;
+                        }
                         if !suppress_start && let Some(frame) = encoder.encode(&event) {
                             liveness.responses_quiet.observe_event();
                             yield Ok::<Bytes, std::io::Error>(Bytes::from(frame));
@@ -5877,18 +5770,20 @@ fn local_tool_loop_response(
     state: &AppState,
     wire: ClientWire,
     request: &CompletionRequest,
+    caller: &Caller,
     loop_: tool_loop::ToolLoop,
 ) -> Response {
     let why = loop_.why();
     let mut tracker = RequestTracker::new(
         state.requests.clone(),
         wire.name(),
-        "magpie",
+        &caller.name,
         request,
         "magpie",
         &request.model,
         0,
     );
+    tracker.set_api_key_name(&caller.api_key_name);
     tracker.finish_rejected(&why);
 
     let reply = CompletionResponse {
@@ -6525,16 +6420,13 @@ async fn gemini_generate(
     proxy_parsed(state, headers, value, bytes, wire, &caller).await
 }
 
-/// Who a request bills and discounts as: the authenticated principal's
-/// name and group, or an empty caller when an extractor ran without the
-/// authentication layer (tests, or a future local call).
+/// The authenticated identity used for request accounting.
 #[derive(Debug, Clone)]
 pub(crate) struct Caller {
     pub name: String,
+    pub api_key_name: String,
     #[cfg(feature = "external")]
     pub group: String,
-    #[cfg(feature = "external")]
-    pub admin: bool,
 }
 
 impl Caller {
@@ -6542,10 +6434,9 @@ impl Caller {
     fn magpie() -> Self {
         Self {
             name: "magpie".to_owned(),
+            api_key_name: String::new(),
             #[cfg(feature = "external")]
             group: String::new(),
-            #[cfg(feature = "external")]
-            admin: true,
         }
     }
 }
@@ -6555,17 +6446,15 @@ fn caller_of(principal: &Option<Extension<Principal>>) -> Caller {
         .as_ref()
         .map(|Extension(principal)| Caller {
             name: principal.name.clone(),
+            api_key_name: principal.api_key_name.clone(),
             #[cfg(feature = "external")]
             group: principal.group.clone(),
-            #[cfg(feature = "external")]
-            admin: principal.is_admin(),
         })
         .unwrap_or(Caller {
             name: String::new(),
+            api_key_name: String::new(),
             #[cfg(feature = "external")]
             group: String::new(),
-            #[cfg(feature = "external")]
-            admin: false,
         })
 }
 
@@ -6750,10 +6639,9 @@ mod tests {
             let body = Bytes::from(json!({"model":requested,"stream":stream,"messages":[{"role":"user","content":"private prompt"}]}).to_string());
             let caller = Caller {
                 name: "tester".to_owned(),
+                api_key_name: String::new(),
                 #[cfg(feature = "external")]
                 group: String::new(),
-                #[cfg(feature = "external")]
-                admin: true,
             };
             let task = tokio::spawn(async move {
                 proxy(
@@ -6832,10 +6720,9 @@ mod tests {
         };
         let caller = Caller {
             name: "tester".to_owned(),
+            api_key_name: String::new(),
             #[cfg(feature = "external")]
             group: String::new(),
-            #[cfg(feature = "external")]
-            admin: true,
         };
         // One request consumes the minute at once.
         proxy(state.clone(), HeaderMap::default(), body(), wire(), &caller).await;

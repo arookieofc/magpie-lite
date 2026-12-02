@@ -2164,13 +2164,10 @@ button.sel.open .sel-chev { transform: rotate(180deg); }
   grid-template-columns: minmax(160px, 1fr) minmax(120px, 0.6fr) auto;
   min-width: 380px;
 }
-.pricing-row-balance {
-  grid-template-columns: minmax(120px, 1fr) minmax(110px, 0.8fr) minmax(190px, 1.4fr) auto;
-  min-width: 560px;
+.pricing-row-period {
+  grid-template-columns: minmax(165px, 1.5fr) repeat(2, minmax(110px, 1fr)) minmax(74px, .65fr) 32px;
+  min-width: 525px;
 }
-
-.my-balance { display: flex; align-items: baseline; gap: 12px; padding: 4px 2px; }
-.my-balance-amount { font-size: 26px; font-weight: 600; letter-spacing: -0.02em; }
 
 .group-grid { display: grid; gap: 10px; }
 .group-card {

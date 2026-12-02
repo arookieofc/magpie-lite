@@ -23,7 +23,6 @@ import { Badge, Card, Empty, Field, FormSection, Notice, PageHeader, Sheet, Swit
 import Select from "./Select";
 import { Input, Textarea } from "./Input";
 import PricingSettings from "./PricingSettings";
-import BalanceSettings from "./BalanceSettings";
 import TokenSettings from "./TokenSettings";
 import AccountSettings from "./AccountSettings";
 import { useT, type TFunc } from "../i18n";
@@ -776,12 +775,6 @@ export default function Groups({ external, config, stats, busy, setBusy, onChang
       </Card>
 
       {external && <PricingSettings config={config} busy={busy} setBusy={setBusy} onChanged={onChanged} />}
-      {external && <BalanceSettings
-        revision={config?.revision ?? 0}
-        busy={busy}
-        setBusy={setBusy}
-        onChanged={onChanged}
-      />}
       <TokenSettings external={external} config={config} busy={busy} setBusy={setBusy} onChanged={onChanged} />
       {external && <AccountSettings config={config} busy={busy} setBusy={setBusy} onChanged={onChanged} />}
 

@@ -127,6 +127,7 @@ async fn gateway(free: ProviderConfig, paid: ProviderConfig) -> String {
         port: 0,
         token: "magpie-lite".into(),
         admin_token: String::new(),
+        ingress: Default::default(),
         tokens: Vec::new(),
         accounts: Vec::new(),
         key_cooldown_ms: 60_000,

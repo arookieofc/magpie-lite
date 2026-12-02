@@ -1,9 +1,9 @@
 //! magpie-gateway: the local server agents talk to.
 
-#[cfg(feature = "external")]
-pub mod balance;
 pub mod config_store;
 pub mod icons;
+#[cfg(feature = "external")]
+mod ingress;
 #[cfg(feature = "external")]
 pub mod password;
 pub mod provider_tools;
@@ -40,8 +40,22 @@ pub fn deployment_config_path() -> anyhow::Result<std::path::PathBuf> {
 
 pub(crate) fn validate_deployment(config: &Config) -> anyhow::Result<()> {
     #[cfg(feature = "external")]
-    if config.token_is_public_default() {
-        anyhow::bail!("the external gateway requires a private gateway token");
+    {
+        anyhow::ensure!(
+            !config.token_is_public_default() && config.token.len() >= 32,
+            "the external gateway requires a private gateway token of at least 32 bytes"
+        );
+        anyhow::ensure!(
+            config.admin_token.len() >= 32 && config.admin_token != config.token,
+            "the external gateway requires a distinct private admin_token of at least 32 bytes"
+        );
+        anyhow::ensure!(
+            (1..=120).contains(&config.ingress.login_rpm_per_ip)
+                && (1..=10_000).contains(&config.ingress.inference_rpm_per_key)
+                && (1..=256).contains(&config.ingress.inference_concurrency_per_key)
+                && config.ingress.trusted_proxy.is_none_or(|ip| ip.to_canonical().is_loopback()),
+            "invalid external ingress limits or non-loopback trusted_proxy"
+        );
     }
     #[cfg(not(feature = "external"))]
     if !config.accounts.is_empty()

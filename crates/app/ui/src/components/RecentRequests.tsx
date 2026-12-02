@@ -15,6 +15,7 @@ function Details({ r }: { r: RequestRecord }) {
   const facts: [string, string][] = [];
   facts.push([t("req.dProtocol"), r.client_protocol || "—"]);
   if (r.principal) facts.push([t("req.dPrincipal"), r.principal]);
+  if (r.api_key_name) facts.push([t("req.dApiKey"), r.api_key_name]);
   facts.push([t("req.dStream"), r.stream ? t("req.yes") : t("req.no")]);
   facts.push([t("req.dKeySlot"), r.key_slot === undefined ? "—" : t("req.dKeySlotV", { n: r.key_slot })]);
   if (r.classified?.intent) facts.push([t("req.dIntent"), r.classified.intent]);
@@ -90,7 +91,8 @@ interface Props {
   stats: Stats | null;
   statsRange: StatsRange | null;
   setStatsRange: (r: StatsRange | null) => void;
-  onApplied: () => void;
+  statsOffset: number;
+  setStatsOffset: (offset: number) => void;
 }
 
 const PRESETS = [
@@ -99,7 +101,7 @@ const PRESETS = [
   { key: "req.preset24h", ms: 24 * 3600_000 },
 ] as const;
 
-export default function RecentRequests({ stats, statsRange, setStatsRange, onApplied }: Props) {
+export default function RecentRequests({ stats, statsRange, setStatsRange, statsOffset, setStatsOffset }: Props) {
   const t = useT();
   const [from, setFrom] = useState<Date | null>(null);
   const [to, setTo] = useState<Date | null>(null);
@@ -108,20 +110,27 @@ export default function RecentRequests({ stats, statsRange, setStatsRange, onApp
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState<Set<number>>(new Set());
   const requests = useMemo(() => stats?.recent_requests ?? [], [stats]);
-  const latest = useMemo(() => requests.slice(-100).reverse(), [requests]);
-  const errorCount = latest.filter((r) => r.status !== "ok").length;
+  const errorCount = requests.filter((r) => r.status !== "ok").length;
 
-  const shown = useMemo(() => {
+  const matching = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return latest.filter((r) => {
+    return requests.filter((r) => {
       if (status === "ok" && r.status !== "ok") return false;
       if (status === "errors" && r.status === "ok") return false;
       if (!q) return true;
-      return [r.requested_model, r.client_protocol, r.provider, r.upstream_model, r.status]
-        .filter(Boolean)
-        .some((v) => v.toLowerCase().includes(q));
+      return [
+        r.requested_model,
+        r.client_protocol,
+        r.provider,
+        r.upstream_model,
+        r.status,
+        r.principal,
+        r.api_key_name,
+        r.principal && r.api_key_name ? `${r.principal}/${r.api_key_name}` : undefined,
+      ].some((value) => value?.toLowerCase().includes(q));
     });
-  }, [latest, status, query]);
+  }, [requests, status, query]);
+  const shown = matching.slice(-100).reverse();
 
   function apply(e: React.FormEvent) {
     e.preventDefault();
@@ -133,7 +142,6 @@ export default function RecentRequests({ stats, statsRange, setStatsRange, onApp
     }
     setRangeError("");
     setStatsRange(f === null && tt === null ? null : { from: f, to: tt });
-    onApplied();
   }
 
   function applyPreset(ms: number) {
@@ -143,7 +151,6 @@ export default function RecentRequests({ stats, statsRange, setStatsRange, onApp
     setTo(now);
     setRangeError("");
     setStatsRange({ from: start.getTime(), to: now.getTime() });
-    onApplied();
   }
 
   function clear() {
@@ -151,7 +158,11 @@ export default function RecentRequests({ stats, statsRange, setStatsRange, onApp
     setTo(null);
     setRangeError("");
     setStatsRange(null);
-    onApplied();
+  }
+
+  function movePage(offset: number) {
+    setOpen(new Set());
+    setStatsOffset(offset);
   }
 
   function toggle(key: number) {
@@ -227,9 +238,11 @@ export default function RecentRequests({ stats, statsRange, setStatsRange, onApp
         icon={<ScrollText size={16} />}
         description={
           requests.length
-            ? statsRange
-              ? t("req.logDescRange", { shown: fmt(latest.length), total: fmt(requests.length) })
-              : t("req.logDesc", { shown: fmt(latest.length), total: fmt(requests.length) })
+            ? (statsOffset > 0 || stats?.next_offset != null)
+              ? t("req.logDescPage", { shown: fmt(shown.length) })
+              : statsRange
+              ? t("req.logDescRange", { shown: fmt(shown.length), total: fmt(matching.length) })
+              : t("req.logDesc", { shown: fmt(shown.length), total: fmt(matching.length) })
             : undefined
         }
         flush
@@ -375,6 +388,18 @@ export default function RecentRequests({ stats, statsRange, setStatsRange, onApp
           </div>
         )}
       </Card>
+      {(statsOffset > 0 || stats?.next_offset != null) && (
+        <div className="toolbar-card">
+          <nav className="preset-pills" aria-label={t("req.pages")}>
+            <button className="btn sm ghost" type="button" disabled={statsOffset === 0} onClick={() => movePage(Math.max(0, statsOffset - 100))}>
+              {t("req.newer")}
+            </button>
+            <button className="btn sm ghost" type="button" disabled={stats?.next_offset == null} onClick={() => { if (stats?.next_offset != null) movePage(stats.next_offset); }}>
+              {t("req.older")}
+            </button>
+          </nav>
+        </div>
+      )}
     </>
   );
 }

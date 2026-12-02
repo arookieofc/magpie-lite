@@ -18,7 +18,8 @@ import NoticeBanner from "./components/NoticeBanner";
 import Tooltip from "./components/Tooltip";
 import { useT } from "./i18n";
 import StatsGauge from "./components/StatsGauge";
-import MyBalance from "./components/MyBalance";
+import AccountKeys from "./components/AccountKeys";
+import UsageByApiKey from "./components/UsageByApiKey";
 import Activity from "./components/Activity";
 import Gateway from "./components/Gateway";
 import ProviderTotals from "./components/ProviderTotals";
@@ -107,6 +108,8 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [statsRange, setStatsRange] = useState<StatsRange | null>(null);
+  const [statsOffset, setStatsOffset] = useState(0);
+  const statsRunId = useRef(0);
   const [busy, setBusy] = useState(false);
   const [view, setView] = useState<View>(viewFromHash);
   const [theme, setTheme] = useState<ThemeChoice>(storedTheme);
@@ -161,18 +164,40 @@ export default function App() {
   const traceSeq = useRef(0);
   const traceRunId = useRef(0);
 
+  useEffect(() => {
+    api.setLocalToken(localToken);
+  }, [localToken]);
+
+  const changeToken = useCallback((token: string) => {
+    statsRunId.current += 1;
+    traceRunId.current += 1;
+    traceSeq.current = 0;
+    setData({ stats: null, models: null, config: null, lastUpdate: null });
+    setPresets(null);
+    setTrace(null);
+    setStatsRange(null);
+    setStatsOffset(0);
+    setMessage("");
+    setRefreshFailed(false);
+    setRefreshing(false);
+    setBusy(false);
+    api.setLocalToken(token);
+    setLocalToken(token);
+  }, []);
+
   const statsPath = useCallback(() => {
-    if (!statsRange) return "/stats";
     const params = new URLSearchParams();
-    if (statsRange.from !== null) params.set("from", String(statsRange.from));
-    if (statsRange.to !== null) params.set("to", String(statsRange.to));
+    if (statsRange?.from != null) params.set("from", String(statsRange.from));
+    if (statsRange?.to != null) params.set("to", String(statsRange.to));
+    if (statsOffset && view === "requests") params.set("offset", String(statsOffset));
     const qs = params.toString();
     return qs ? `/stats?${qs}` : "/stats";
-  }, [statsRange]);
+  }, [statsRange, statsOffset, view]);
 
   const update = useCallback(
     async (silent: boolean) => {
       if (!localToken) return false;
+      const run = ++statsRunId.current;
       if (!silent) setRefreshing(true);
       try {
         const [stats, models, config] = await Promise.all([
@@ -180,6 +205,7 @@ export default function App() {
           api.get<ModelsResponse>("/v1/models"),
           api.get<Config>("/config"),
         ]);
+        if (run !== statsRunId.current) return false;
         setData({
           stats,
           models,
@@ -190,11 +216,12 @@ export default function App() {
         if (!silent) setMessage("");
         return true;
       } catch (e) {
+        if (run !== statsRunId.current) return false;
         setRefreshFailed(true);
         if (!silent) setMessage((e as Error).message || "Could not refresh gateway data.");
         return false;
       } finally {
-        if (!silent) setRefreshing(false);
+        if (run === statsRunId.current) setRefreshing(false);
       }
     },
     [statsPath, localToken],
@@ -220,6 +247,7 @@ export default function App() {
           const res = await api.get<TraceResponse>(
             `/api/trace?after=${traceSeq.current}&wait=1`,
           );
+          if (stopped || run !== traceRunId.current) return;
           const restarted = res.seq < traceSeq.current;
           if (restarted) traceSeq.current = 0;
           traceSeq.current = res.seq;
@@ -245,15 +273,16 @@ export default function App() {
 
   useEffect(() => {
     update(true);
+    return () => { statsRunId.current += 1; };
   }, [update]);
 
   useEffect(() => {
-    if (!autoRefresh || !localToken) return;
+    if (!autoRefresh || !localToken || (view === "requests" && statsOffset > 0)) return;
     const timer = setInterval(() => {
       if (document.visibilityState === "visible") update(true);
     }, 5000);
     return () => clearInterval(timer);
-  }, [autoRefresh, localToken, update]);
+  }, [autoRefresh, localToken, statsOffset, update, view]);
 
   useEffect(() => {
     let cancelled = false;
@@ -340,23 +369,18 @@ export default function App() {
   }, [localToken]);
 
   useEffect(() => {
-    api.setLocalToken(localToken);
-  }, [localToken]);
-
-  useEffect(() => {
     api.setUnauthorizedHandler(() => {
-      setLocalToken("");
+      changeToken("");
       setAuthError(true);
     });
-  }, []);
+  }, [changeToken]);
 
   async function loginWithPassword(name: string, password: string) {
     setAuthError(false);
     try {
       const reply = await api.post<{ token: string }>("/auth/login", { name, password });
       if (!reply.token) throw new Error("The gateway did not return a session token.");
-      api.setLocalToken(reply.token);
-      setLocalToken(reply.token);
+      changeToken(reply.token);
     } catch {
       setAuthError(true);
     }
@@ -371,8 +395,7 @@ export default function App() {
         onPasswordSubmit={external ? loginWithPassword : undefined}
         onTokenSubmit={(token) => {
           setAuthError(false);
-          api.setLocalToken(token);
-          setLocalToken(token);
+          changeToken(token);
         }}
       />
     );
@@ -394,7 +417,7 @@ export default function App() {
           onSignOut={() => {
             if (external) void api.post("/auth/logout").catch(() => undefined);
             setAuthError(false);
-            setLocalToken("");
+            changeToken("");
           }}
         />
       }
@@ -450,7 +473,7 @@ export default function App() {
             subtitle={t("page.overviewSub")}
           />
           <StatsGauge stats={data.stats} />
-          {external && <MyBalance refreshedAt={data.lastUpdate} />}
+          {external && <AccountKeys refreshedAt={data.lastUpdate} />}
           <div className="grid-main-side">
             <Activity stats={data.stats} />
             <ProviderTotals stats={data.stats} config={data.config} presets={presets} />
@@ -458,6 +481,7 @@ export default function App() {
           <Routing trace={trace} config={data.config} stats={data.stats} />
           <UsageByModel stats={data.stats} />
           <UsageByRoute stats={data.stats} />
+          {external && <UsageByApiKey stats={data.stats} />}
           <UsageByPrincipal stats={data.stats} />
         </section>
 
@@ -469,8 +493,12 @@ export default function App() {
           <RecentRequests
             stats={data.stats}
             statsRange={statsRange}
-            setStatsRange={setStatsRange}
-            onApplied={refreshAll}
+            setStatsRange={(range) => {
+              setStatsRange(range);
+              setStatsOffset(0);
+            }}
+            statsOffset={statsOffset}
+            setStatsOffset={setStatsOffset}
           />
           <p className="footnote">
             <ShieldCheck size={14} aria-hidden="true" />

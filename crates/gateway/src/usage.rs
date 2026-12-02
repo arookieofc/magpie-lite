@@ -2,7 +2,7 @@
 //! without persisting conversation content or credentials.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use magpie_core::effort::Effort;
-use magpie_core::ir::{CompletionRequest, Part, Role, Usage};
+use magpie_core::ir::{CompletionRequest, Part, Usage};
 use magpie_store::{RequestRow, Store};
 use serde::{Deserialize, Serialize};
 
@@ -22,10 +22,6 @@ const DB_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 const DB_QUEUE_CAP: usize = 8_192;
 /// How long shutdown waits for queued history before giving up.
 const DB_FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
-const PREFIX_CACHE_TTL: Duration = Duration::from_secs(600);
-const PREFIX_CACHE_MAX_BLOCKS: usize = 16_384;
-const PREFIX_CACHE_MIN_TOKENS: u64 = 128;
-const PREFIX_BLOCK_BYTES: usize = 256;
 
 fn count_text_chars(text: &str) -> (u64, u64) {
     let mut ascii = 0u64;
@@ -44,87 +40,34 @@ fn estimate_tokens_from_counts(ascii: u64, non_ascii: u64) -> u64 {
     ascii.div_ceil(4) + non_ascii
 }
 
-/// Cumulative FNV-1a block checkpoints of a decoded prompt, used to estimate
-/// KV prefix reuse when an upstream omits `cached_tokens` from `usage`.
-#[derive(Debug, Clone, Default)]
-pub struct PromptFingerprint {
-    blocks: Vec<(u64, u32)>,
-    est_input_tokens: u64,
-}
-
-#[cfg(feature = "external")]
-impl PromptFingerprint {
-    /// The locally estimated prompt size in tokens, for upper-bound holds.
-    pub fn estimated_input_tokens(&self) -> u64 {
-        self.est_input_tokens
-    }
-}
-
-struct PrefixHasher {
-    hash: u64,
-    bytes_since_block: usize,
+#[derive(Default)]
+struct PromptSize {
     ascii: u64,
     non_ascii: u64,
-    blocks: Vec<(u64, u32)>,
 }
 
-impl PrefixHasher {
-    fn new() -> Self {
-        Self {
-            hash: 0xcbf2_9ce4_8422_2325,
-            bytes_since_block: 0,
-            ascii: 0,
-            non_ascii: 0,
-            blocks: Vec::new(),
+impl PromptSize {
+    fn estimate(request: &CompletionRequest) -> u64 {
+        let mut size = Self::default();
+        for part in request
+            .system
+            .iter()
+            .chain(request.messages.iter().flat_map(|message| &message.parts))
+        {
+            size.feed_part(part);
         }
-    }
-
-    fn est_tokens(&self) -> u64 {
-        estimate_tokens_from_counts(self.ascii, self.non_ascii)
-    }
-
-    fn checkpoint(&mut self) {
-        let tok = self.est_tokens().min(u32::MAX as u64) as u32;
-        self.blocks.push((self.hash, tok));
-        self.bytes_since_block = 0;
-    }
-
-    fn feed_tag(&mut self, tag: &[u8]) {
-        for &b in tag {
-            self.hash ^= b as u64;
-            self.hash = self.hash.wrapping_mul(0x0100_0000_01b3);
-        }
-        self.hash ^= 0xff;
-        self.hash = self.hash.wrapping_mul(0x0100_0000_01b3);
+        estimate_tokens_from_counts(size.ascii, size.non_ascii)
     }
 
     fn feed_text(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        let mut buf = [0u8; 4];
-        for ch in text.chars() {
-            if ch.is_ascii() {
-                self.ascii += 1;
-            } else {
-                self.non_ascii += 1;
-            }
-            let bytes = ch.encode_utf8(&mut buf).as_bytes();
-            for &b in bytes {
-                self.hash ^= b as u64;
-                self.hash = self.hash.wrapping_mul(0x0100_0000_01b3);
-            }
-            self.bytes_since_block += bytes.len();
-            if self.bytes_since_block >= PREFIX_BLOCK_BYTES {
-                self.checkpoint();
-            }
-        }
+        let (ascii, non_ascii) = count_text_chars(text);
+        self.ascii += ascii;
+        self.non_ascii += non_ascii;
     }
 
     fn feed_part(&mut self, part: &Part) {
         self.feed_text(&part.text);
         if !part.name.is_empty() {
-            self.feed_tag(b"tool");
             self.feed_text(&part.name);
         }
         if !part.id.is_empty() {
@@ -145,79 +88,6 @@ impl PrefixHasher {
         for img in &part.images {
             self.feed_part(img);
         }
-    }
-}
-
-impl PromptFingerprint {
-    /// Build cumulative prefix block hashes from a normalized request IR.
-    pub fn from_request(req: &CompletionRequest) -> Self {
-        let mut hasher = PrefixHasher::new();
-        if !req.system.is_empty() {
-            hasher.feed_tag(b"sys");
-            for part in &req.system {
-                hasher.feed_part(part);
-            }
-            hasher.checkpoint();
-        }
-        for msg in &req.messages {
-            let role_tag = match msg.role {
-                Role::User => b"usr" as &[u8],
-                Role::Assistant => b"ast",
-            };
-            hasher.feed_tag(role_tag);
-            for part in &msg.parts {
-                hasher.feed_part(part);
-            }
-            hasher.checkpoint();
-        }
-        let est_input_tokens = hasher.est_tokens();
-        Self {
-            blocks: hasher.blocks,
-            est_input_tokens,
-        }
-    }
-}
-
-#[derive(Debug, Default)]
-struct PrefixCache {
-    entries: HashMap<(String, String, u64), Instant>,
-}
-
-impl PrefixCache {
-    fn match_and_record(
-        &mut self,
-        provider: &str,
-        model: &str,
-        fp: &PromptFingerprint,
-    ) -> Option<(u64, u64)> {
-        if fp.blocks.is_empty() || fp.est_input_tokens == 0 {
-            return None;
-        }
-        let now = Instant::now();
-        let mut matched_tokens = 0u64;
-        for &(hash, cum_tokens) in &fp.blocks {
-            let key = (provider.to_owned(), model.to_owned(), hash);
-            if let Some(&seen) = self.entries.get(&key)
-                && now.saturating_duration_since(seen) <= PREFIX_CACHE_TTL
-            {
-                matched_tokens = matched_tokens.max(cum_tokens as u64);
-            }
-        }
-        for &(hash, _) in &fp.blocks {
-            self.entries
-                .insert((provider.to_owned(), model.to_owned(), hash), now);
-        }
-        if self.entries.len() > PREFIX_CACHE_MAX_BLOCKS {
-            self.entries
-                .retain(|_, seen| now.saturating_duration_since(*seen) <= PREFIX_CACHE_TTL);
-            if self.entries.len() > PREFIX_CACHE_MAX_BLOCKS {
-                let mut stamps: Vec<Instant> = self.entries.values().copied().collect();
-                stamps.sort_unstable();
-                let cutoff = stamps[stamps.len() / 2];
-                self.entries.retain(|_, seen| *seen >= cutoff);
-            }
-        }
-        (matched_tokens >= PREFIX_CACHE_MIN_TOKENS).then_some((matched_tokens, fp.est_input_tokens))
     }
 }
 
@@ -262,10 +132,13 @@ pub struct RequestRecord {
     pub started_unix_ms: u64,
     /// The protocol the agent used.
     pub client_protocol: String,
-    /// The named token that sent the request, when the gateway knows it.
-    /// The admin console groups usage by it; a user sees only their own.
+    /// The account or standalone token that owns the request.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub principal: String,
+    /// The configured key name, without its secret. Empty for sessions and
+    /// historical requests whose key was not recorded.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub api_key_name: String,
     /// The user group whose sell-price multiplier applied to this call.
     /// Absent when the caller had no group. Older history lines predate it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -326,18 +199,16 @@ pub struct RequestRecord {
     /// matched. Older history lines predate it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<crate::rules::RuleTrace>,
-    /// What we bill for the call in USD, after the pricing layer; absent
-    /// when neither an explicit sell price nor an upstream price can price
-    /// the call.
+    /// Recorded usage cost in USD after the pricing layer. Absent when
+    /// both the explicit and upstream rates are unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<f64>,
     /// The serving provider's listed cost in USD; absent when the model
     /// has no known upstream price.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_cost: Option<f64>,
-    /// Some tokens behind `usage` were estimated locally (streamed text
-    /// without a usage frame, a prompt-length guess, or a prefix-cache
-    /// split) rather than reported by the provider.
+    /// Some tokens behind `usage` were estimated locally, such as streamed
+    /// text without a usage frame or input estimated from prompt length.
     #[serde(default, skip_serializing_if = "is_false")]
     pub usage_estimated: bool,
     /// `cost` is an estimate: it fell back to the upstream list price, or
@@ -359,6 +230,18 @@ const MIN_DECODE_MS: u64 = 100;
 const MAX_DECODE_SPEED: u64 = 10_000;
 
 impl RequestRecord {
+    pub(crate) fn belongs_to(&self, principal: &str, api_key_name: &str) -> bool {
+        self.principal == principal
+            && (api_key_name.is_empty()
+                || self.api_key_name == api_key_name
+                || (self.api_key_name.is_empty() && principal == api_key_name))
+    }
+
+    pub(crate) fn hide_upstream_cost(&mut self) {
+        self.upstream_cost = None;
+        self.upstream_cost_estimated = false;
+    }
+
     /// Answer tokens and the ms they took, when this record tells a
     /// speed: streamed (ttft known), some tokens written, window long
     /// enough, not impossibly fast. A reply that reasoned counts only
@@ -514,8 +397,7 @@ pub struct RecentUsageStats {
 }
 
 impl RecentUsageStats {
-    /// Drop the admin layer: what the vendor lists is not a user's
-    /// business, and the sell `cost` already says what they are charged.
+    /// Remove provider cost fields from a user-scoped summary.
     pub fn hide_upstream(&mut self) {
         self.upstream_cost = 0.0;
         self.upstream_unpriced = 0;
@@ -608,10 +490,12 @@ pub struct RecentUsageSummary {
     /// across its members. Cleared from user-scoped replies.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub by_route: BTreeMap<String, RecentUsageStats>,
-    /// Admin audit layer: totals by the named token that sent the request.
+    /// Admin audit layer: totals by account or standalone token.
     /// Cleared from user-scoped replies.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub by_principal: BTreeMap<String, RecentUsageStats>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_api_key: BTreeMap<String, RecentUsageStats>,
 }
 
 impl RecentUsageSummary {
@@ -622,6 +506,9 @@ impl RecentUsageSummary {
             stats.hide_upstream();
         }
         for stats in self.by_model.values_mut() {
+            stats.hide_upstream();
+        }
+        for stats in self.by_api_key.values_mut() {
             stats.hide_upstream();
         }
         self.by_route.clear();
@@ -695,6 +582,8 @@ pub struct StatsSnapshot {
     pub recent_usage: RecentUsageSummary,
     /// The most recent records, oldest first.
     pub recent_requests: Vec<RequestRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
     /// Classifiers that could not say when last asked, oldest first: a
     /// group whose classifier fails says so on its card.
     pub classifier_status: Vec<crate::classify::ClassifierStatus>,
@@ -702,10 +591,24 @@ pub struct StatsSnapshot {
 
 impl StatsSnapshot {
     /// Narrow the recent window to one caller's records.
-    pub fn retain_principal(&mut self, name: &str) {
+    pub fn retain_principal(&mut self, name: &str, api_key_name: &str) {
         self.recent_requests
-            .retain(|record| record.principal == name);
+            .retain(|record| record.belongs_to(name, api_key_name));
         self.recent_usage = summarize_recent(&self.recent_requests);
+        self.scope_totals();
+    }
+
+    pub fn scope_totals(&mut self) {
+        self.total_requests = self.recent_usage.totals.requests;
+        self.errors = self.recent_usage.totals.errors;
+        self.providers.clear();
+        self.key_cooldowns.clear();
+        self.lanes.clear();
+        self.rpm.clear();
+        self.classifier_status.clear();
+        for record in &mut self.recent_requests {
+            record.seq = 0;
+        }
     }
 
     /// A user-scoped reply keeps the sell layer only: the upstream price
@@ -714,7 +617,7 @@ impl StatsSnapshot {
         self.admin = false;
         self.recent_usage.hide_upstream();
         for record in &mut self.recent_requests {
-            record.upstream_cost = None;
+            record.hide_upstream_cost();
         }
     }
 }
@@ -937,6 +840,11 @@ pub struct RequestLog {
     sink: Option<File>,
     /// Background batch writer for the embedded history database.
     db_writer: Option<DbWriter>,
+    #[cfg(feature = "external")]
+    audit: Option<Arc<Store>>,
+    #[cfg(feature = "external")]
+    audit_failed: bool,
+    scoped_trace: BTreeMap<String, BTreeMap<String, (u64, u64)>>,
     /// Monotonic counter bumped on every finished request, for the
     /// `/api/trace` long-poll: a page asks for what changed `after` its
     /// last seq. Process-local; a restarted log starts at 0 and the
@@ -946,9 +854,6 @@ pub struct RequestLog {
     /// held here so `record` notifies under the same lock; receivers are
     /// cheap clones handed out per request.
     trace_wake: tokio::sync::watch::Sender<u64>,
-    /// Local prefix cache tracker used to estimate prompt prefix reuse when
-    /// an upstream omits `cached_tokens`.
-    prefix_cache: PrefixCache,
 }
 
 impl Default for RequestLog {
@@ -960,14 +865,100 @@ impl Default for RequestLog {
             recent_requests: VecDeque::new(),
             sink: None,
             db_writer: None,
+            #[cfg(feature = "external")]
+            audit: None,
+            #[cfg(feature = "external")]
+            audit_failed: false,
+            scoped_trace: BTreeMap::new(),
             seq: 0,
             trace_wake: tokio::sync::watch::channel(0).0,
-            prefix_cache: PrefixCache::default(),
         }
     }
 }
 
 impl RequestLog {
+    #[cfg(feature = "external")]
+    pub fn open_audit(store: Arc<Store>, history: Option<&Path>) -> anyhow::Result<Self> {
+        use std::io::{BufRead, BufReader};
+        let sink = if let Some(path) = history {
+            if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+                fs::create_dir_all(parent)?;
+            }
+            let input = OpenOptions::new().read(true).append(true).create(true).open(path)?;
+            let source = path.canonicalize()?;
+            store.import_audit(&source, BufReader::new(input).lines().filter_map(|line| {
+                match line {
+                    Ok(line) if line.trim().is_empty() => None,
+                    Ok(line) => match serde_json::from_str::<RequestRecord>(&line) {
+                        Ok(record) => Some(audit_row(&record).map(|row| (row, record.principal, record.api_key_name))),
+                        Err(error) => {
+                            tracing::warn!(%error, "skipping damaged legacy JSONL usage record");
+                            None
+                        }
+                    },
+                    Err(error) => Some(Err(error.into())),
+                }
+            }))?;
+            Some(OpenOptions::new().append(true).open(path)?)
+        } else {
+            None
+        };
+        let recent_requests = store
+            .load_recent(RECENT_LIMIT)?
+            .into_iter()
+            .filter_map(|body| serde_json::from_value(body).ok())
+            .collect();
+        Ok(Self {
+            recent_requests,
+            audit: Some(store),
+            sink,
+            ..Self::default()
+        })
+    }
+
+    #[cfg(feature = "external")]
+    pub fn audit_store(&self) -> Option<Arc<Store>> {
+        self.audit.clone()
+    }
+
+    #[cfg(feature = "external")]
+    pub fn audit_healthy(&self) -> bool {
+        !self.audit_failed
+    }
+
+    #[cfg(feature = "external")]
+    fn reserve_audit(&mut self, record: &RequestRecord) -> anyhow::Result<Option<i64>> {
+        anyhow::ensure!(self.audit_healthy(), "usage audit requires attention");
+        let Some(store) = &self.audit else {
+            return Ok(None);
+        };
+        let reservation = audit_row(record).and_then(|row| {
+            store.reserve_audit(&row, &record.principal, &record.api_key_name)
+        });
+        if reservation.is_err() {
+            self.audit_failed = true;
+        }
+        reservation.map(Some)
+    }
+
+    #[cfg(feature = "external")]
+    fn finish_audit(&mut self, id: Option<i64>, record: &RequestRecord) -> bool {
+        let Some(store) = &self.audit else {
+            return true;
+        };
+        let result = audit_row(record).and_then(|row| match id {
+            Some(id) => store.complete_audit(id, &row),
+            None => store
+                .reserve_audit(&row, &record.principal, &record.api_key_name)
+                .map(|_| ()),
+        });
+        if let Err(error) = result {
+            self.audit_failed = true;
+            tracing::error!(?id, %error, "could not commit usage audit");
+            return false;
+        }
+        true
+    }
     /// Subscribe to `seq` changes for `/api/trace?wait=1`.
     pub fn trace_subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
         self.trace_wake.subscribe()
@@ -1038,15 +1029,6 @@ impl RequestLog {
         }
     }
 
-    fn match_and_record_prefix(
-        &mut self,
-        provider: &str,
-        model: &str,
-        fp: &PromptFingerprint,
-    ) -> Option<(u64, u64)> {
-        self.prefix_cache.match_and_record(provider, model, fp)
-    }
-
     /// Record one concrete upstream key attempt. Finished request totals are
     /// counted separately by [`RequestLog::record`].
     pub fn record_attempt(&mut self, provider: &str, key_slot: usize, status: &str) {
@@ -1076,7 +1058,15 @@ impl RequestLog {
     }
 
     /// Add one finished record and update every aggregate.
-    pub fn record(&mut self, mut record: RequestRecord) {
+    pub fn record(&mut self, record: RequestRecord) {
+        #[cfg(feature = "external")]
+        if !self.finish_audit(None, &record) {
+            return;
+        }
+        self.record_finished(record);
+    }
+
+    fn record_finished(&mut self, mut record: RequestRecord) {
         self.seq = self.seq.saturating_add(1);
         record.seq = self.seq;
         self.persist(&record);
@@ -1088,6 +1078,10 @@ impl RequestLog {
         if !ok {
             self.errors = self.errors.saturating_add(1);
         }
+        let scoped = self.scoped_trace.entry(record.principal.clone()).or_default();
+        let totals = scoped.entry(record.api_key_name.clone()).or_default();
+        totals.0 = totals.0.saturating_add(1);
+        totals.1 = totals.1.saturating_add(u64::from(!ok));
 
         let stats = if let Some(existing) = self.providers.get_mut(record.provider.as_str()) {
             existing
@@ -1118,6 +1112,38 @@ impl RequestLog {
     /// then one more per record. Read with [`RequestLog::trace_since`].
     pub fn seq(&self) -> u64 {
         self.seq
+    }
+
+    pub fn trace_totals(&self, scope: Option<(&str, &str)>) -> (u64, u64) {
+        let Some((name, key)) = scope else {
+            return (self.total_requests, self.errors);
+        };
+        self.scoped_trace
+            .get(name)
+            .into_iter()
+            .flat_map(|keys| keys.iter())
+            .filter(|(candidate, _)| key.is_empty() || candidate.as_str() == key
+                || (candidate.is_empty() && key == name))
+            .fold((0u64, 0u64), |(requests, errors), (_, totals)| {
+                (requests.saturating_add(totals.0), errors.saturating_add(totals.1))
+            })
+    }
+
+    pub fn trace_view(&self, after: u64, scope: Option<(&str, &str)>) -> (u64, u64, Vec<RequestRecord>) {
+        let (requests, errors) = self.trace_totals(scope);
+        let Some((name, key)) = scope else {
+            return (requests, errors, self.trace_since(if after > requests { 0 } else { after }).1);
+        };
+        let (_, mut routes) = self.trace_since(0);
+        routes.retain(|record| record.belongs_to(name, key));
+        let first = requests.saturating_sub(routes.len() as u64);
+        let after = if after > requests { 0 } else { after };
+        let routes = routes.into_iter().enumerate().filter_map(|(index, mut record)| {
+            record.seq = first + index as u64 + 1;
+            record.hide_upstream_cost();
+            (record.seq > after).then_some(record)
+        }).collect();
+        (requests, errors, routes)
     }
 
     /// The records that finished after `after`: everything when the log
@@ -1170,6 +1196,7 @@ impl RequestLog {
             rpm: Vec::new(),
             recent_usage: summarize_recent(&recent_requests),
             recent_requests,
+            next_offset: None,
             classifier_status: Vec::new(),
         }
     }
@@ -1195,6 +1222,15 @@ impl RequestLog {
 fn summarize_recent(records: &[RequestRecord]) -> RecentUsageSummary {
     let mut summary = RecentUsageSummary::default();
     for record in records {
+        summary.absorb(record);
+    }
+    summary.finish();
+    summary
+}
+
+impl RecentUsageSummary {
+    fn absorb(&mut self, record: &RequestRecord) {
+        let summary = self;
         summary.totals.absorb(record);
         summary
             .by_provider
@@ -1218,7 +1254,18 @@ fn summarize_recent(records: &[RequestRecord]) -> RecentUsageSummary {
                 .or_default()
                 .absorb(record);
         }
+        if !record.api_key_name.is_empty() {
+            let key = if record.principal == record.api_key_name {
+                record.api_key_name.clone()
+            } else {
+                format!("{}/{}", record.principal, record.api_key_name)
+            };
+            summary.by_api_key.entry(key).or_default().absorb(record);
+        }
     }
+
+    fn finish(&mut self) {
+    let summary = self;
     summary.totals.finish();
     for stats in summary.by_provider.values_mut() {
         stats.finish();
@@ -1232,7 +1279,50 @@ fn summarize_recent(records: &[RequestRecord]) -> RecentUsageSummary {
     for stats in summary.by_principal.values_mut() {
         stats.finish();
     }
-    summary
+    for stats in summary.by_api_key.values_mut() {
+        stats.finish();
+    }
+    }
+}
+
+#[cfg(feature = "external")]
+pub fn load_audit(
+    store: &Store,
+    from: Option<u64>,
+    to: Option<u64>,
+    scope: Option<(&str, &str)>,
+    offset: usize,
+) -> anyhow::Result<(RecentUsageSummary, Vec<RequestRecord>, Option<usize>)> {
+    const PAGE_SIZE: usize = 100;
+    let mut summary = RecentUsageSummary::default();
+    let mut details = Vec::new();
+    store.scan_audit(from, to, scope, |body| {
+        let mut record: RequestRecord = serde_json::from_str(&body)?;
+        let index = summary.totals.requests;
+        summary.absorb(&record);
+        if index >= offset as u64 && details.len() < PAGE_SIZE {
+            record.seq = 0;
+            details.push(record);
+        }
+        Ok(())
+    })?;
+    summary.finish();
+    details.reverse();
+    let next = offset.saturating_add(PAGE_SIZE);
+    let next = ((next as u64) < summary.totals.requests).then_some(next);
+    Ok((summary, details, next))
+}
+
+#[cfg(feature = "external")]
+fn audit_row(record: &RequestRecord) -> anyhow::Result<RequestRow> {
+    Ok(RequestRow {
+        started_ms: record.started_unix_ms as i64,
+        provider: record.provider.clone(),
+        status: record.status.clone(),
+        input_tokens: record.usage.input.unwrap_or(0) as i64,
+        output_tokens: record.usage.output.unwrap_or(0) as i64,
+        body_json: serde_json::to_string(record)?,
+    })
 }
 
 /// The route that actually served a record, so a group request audits per
@@ -1265,8 +1355,7 @@ pub struct RequestTracker {
     first_token: Option<Instant>,
     /// First visible answer text timing within this attempt.
     first_text: Option<Instant>,
-    /// Prefix fingerprint captured at request start for local cache estimation.
-    prompt_fp: Option<PromptFingerprint>,
+    estimated_input: u64,
     /// Streamed output character counts accumulated when upstream omits `usage`.
     stream_out_ascii: u64,
     stream_out_non_ascii: u64,
@@ -1275,11 +1364,11 @@ pub struct RequestTracker {
     /// of the same candidate keeps its try (the reference's Try).
     try_index: Option<usize>,
     try_started: Option<Instant>,
-    /// The balance ledger this call is metered with, when the caller has
-    /// one, and the amount taken before the send.
-    #[cfg(feature = "external")]
-    balance_hold: Option<(crate::balance::BalanceLedger, magpie_store::BalanceHold)>,
     finished: bool,
+    #[cfg(feature = "external")]
+    audit_id: Option<i64>,
+    #[cfg(feature = "external")]
+    audit_commit_failed: bool,
 }
 
 impl RequestTracker {
@@ -1301,6 +1390,7 @@ impl RequestTracker {
                 started_unix_ms: unix_ms(),
                 client_protocol: client_protocol.to_owned(),
                 principal: principal.to_owned(),
+                api_key_name: String::new(),
                 group: String::new(),
                 requested_model: request.model.clone(),
                 provider: provider.to_owned(),
@@ -1333,37 +1423,27 @@ impl RequestTracker {
             first_content: None,
             first_token: None,
             first_text: None,
-            prompt_fp: None,
+            estimated_input: PromptSize::estimate(request),
             stream_out_ascii: 0,
             stream_out_non_ascii: 0,
             try_index: None,
             try_started: None,
-            #[cfg(feature = "external")]
-            balance_hold: None,
             finished: false,
+            #[cfg(feature = "external")]
+            audit_id: None,
+            #[cfg(feature = "external")]
+            audit_commit_failed: false,
         }
     }
 
-    /// Store the request's prompt prefix fingerprint for local cache estimation.
-    pub fn set_prompt_fingerprint(&mut self, fp: PromptFingerprint) {
-        self.prompt_fp = Some(fp);
+    pub fn set_api_key_name(&mut self, name: &str) {
+        self.record.api_key_name = name.to_owned();
     }
 
     /// Name the user group whose sell-price multiplier applies to this call.
     #[cfg(feature = "external")]
     pub fn set_group(&mut self, group: &str) {
         self.record.group = group.to_owned();
-    }
-
-    /// Bill this call against a metered balance: `held` USD was already
-    /// taken, so finishing refunds it and charges the recorded cost.
-    #[cfg(feature = "external")]
-    pub fn set_balance(
-        &mut self,
-        ledger: crate::balance::BalanceLedger,
-        held: magpie_store::BalanceHold,
-    ) {
-        self.balance_hold = Some((ledger, held));
     }
 
     /// Observe a non-empty streamed output fragment (text, thinking, or tool args)
@@ -1546,6 +1626,26 @@ impl RequestTracker {
         self.finished
     }
 
+    #[cfg(feature = "external")]
+    pub fn audit_commit_failed(&self) -> bool {
+        self.audit_commit_failed
+    }
+
+    #[cfg(feature = "external")]
+    pub fn reserve_audit(&mut self) -> anyhow::Result<()> {
+        let result = lock(&self.log).reserve_audit(&self.record);
+        match result {
+            Ok(id) => {
+                self.audit_id = id;
+                Ok(())
+            }
+            Err(error) => {
+                self.finished = true;
+                Err(error)
+            }
+        }
+    }
+
     /// Record the final status. Later calls (including Drop) are no-ops.
     pub fn finish(&mut self, status: &str, usage: &Usage) {
         if self.finished {
@@ -1556,7 +1656,6 @@ impl RequestTracker {
         self.record.latency_ms = elapsed_ms(self.started_at.elapsed());
         self.usage.merge(usage);
         let mut total = self.total_usage();
-        let prompt_fp = self.prompt_fp.take();
         let mut usage_estimated = false;
         if status == "ok" {
             if self.record.stream
@@ -1569,11 +1668,12 @@ impl RequestTracker {
                 );
                 usage_estimated = true;
             }
-            if total.input.is_none()
-                && let Some(fp) = &prompt_fp
-                && fp.est_input_tokens > 0
-            {
-                total.input = Some(fp.est_input_tokens);
+            if total.input.is_none() && self.estimated_input > 0 {
+                total.input = Some(
+                    self.estimated_input
+                        .saturating_sub(total.cache_read.unwrap_or(0))
+                        .saturating_sub(total.cache_write.unwrap_or(0)),
+                );
                 usage_estimated = true;
             }
         }
@@ -1601,84 +1701,44 @@ impl RequestTracker {
                 .map(|started| elapsed_ms(started.elapsed()))
                 .unwrap_or(0);
         }
-        let mut log = lock(&self.log);
-        let mut estimated_cache_raw_input = None;
-        if status == "ok"
-            && let Some(fp) = prompt_fp
-            && !self.record.provider.is_empty()
-            && !self.record.upstream_model.is_empty()
-            && let Some((matched, est_total)) =
-                log.match_and_record_prefix(&self.record.provider, &self.record.upstream_model, &fp)
-            && total.cache_read.is_none()
-        {
-            let raw_input = total.input.unwrap_or(est_total);
-            let ratio = (matched as f64 / est_total as f64).min(0.98);
-            let est_cache = ((raw_input as f64) * ratio).round() as u64;
-            if est_cache > 0 {
-                total.cache_read = Some(est_cache);
-                total.input = Some(raw_input.saturating_sub(est_cache));
-                estimated_cache_raw_input = Some(raw_input);
-                usage_estimated = true;
-            }
-        }
         self.record.usage = UsageSnapshot::from(&total);
         let quote = if !self.base_url.is_empty() {
             magpie_router::prices::quote_of(&self.base_url, &self.record.upstream_model)
         } else {
             None
         };
-        let upstream_cost = quote.map(|q| {
-            let p = q.price;
-            if let Some(raw_in) = estimated_cache_raw_input
-                && p.cache_read == 0.0
-            {
-                p.cost(
-                    raw_in,
-                    total.output.unwrap_or(0),
-                    0,
-                    total.cache_write.unwrap_or(0),
-                )
-            } else {
-                p.cost(
-                    total.input.unwrap_or(0),
-                    total.output.unwrap_or(0),
-                    total.cache_read.unwrap_or(0),
-                    total.cache_write.unwrap_or(0),
-                )
-            }
-        });
+        let tokens = (
+            total.input.unwrap_or(0),
+            total.output.unwrap_or(0),
+            total.cache_read.unwrap_or(0),
+            total.cache_write.unwrap_or(0),
+        );
+        let upstream_cost = quote.map(|q| q.price.cost(tokens.0, tokens.1, tokens.2, tokens.3));
         self.record.upstream_cost = upstream_cost;
         self.record.upstream_cost_estimated =
             upstream_cost.is_some() && !quote.is_some_and(|q| q.listed);
         #[cfg(feature = "external")]
-        let sell = self.pricing.sell_quote_with(
+        let sell = self.pricing.sell_quote_at(
             &self.record.provider,
             &self.record.requested_model,
             &self.record.upstream_model,
-            (
-                total.input.unwrap_or(0),
-                total.output.unwrap_or(0),
-                total.cache_read.unwrap_or(0),
-                total.cache_write.unwrap_or(0),
-            ),
-            estimated_cache_raw_input,
+            tokens,
             upstream_cost,
-            self.pricing.multiplier_for(&self.record.group),
+            &self.record.group,
+            self.record.started_unix_ms,
         );
         #[cfg(not(feature = "external"))]
         let sell = upstream_cost.map(|cost| (cost, false));
         self.record.cost = sell.map(|(cost, _)| cost);
         self.record.cost_estimated = sell.is_some_and(|(_, exact)| !exact || usage_estimated);
         self.record.usage_estimated = usage_estimated;
+        let mut log = lock(&self.log);
         #[cfg(feature = "external")]
-        if let Some((ledger, held)) = self.balance_hold.take() {
-            ledger.settle(
-                &self.record.principal,
-                held,
-                self.record.cost.unwrap_or(0.0),
-            );
+        if !log.finish_audit(self.audit_id, &self.record) {
+            self.audit_commit_failed = true;
+            return;
         }
-        log.record(self.record.clone());
+        log.record_finished(self.record.clone());
     }
 
     /// Record a request stopped locally without an upstream send.
@@ -1735,6 +1795,7 @@ fn elapsed_ms(duration: Duration) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use magpie_core::ir::Role;
     use std::path::PathBuf;
 
     fn history_path(label: &str) -> PathBuf {
@@ -1754,6 +1815,7 @@ mod tests {
             started_unix_ms: index,
             client_protocol: "chat".into(),
             principal: "tester".into(),
+            api_key_name: String::new(),
             group: String::new(),
             requested_model: format!("mock/model-{index}"),
             provider: "mock".into(),
@@ -1828,7 +1890,7 @@ mod tests {
         assert_eq!(view.recent_usage.by_principal["laptop"].requests, 1);
         assert_eq!(view.recent_usage.by_principal["phone"].requests, 1);
 
-        view.retain_principal("laptop");
+        view.retain_principal("laptop", "laptop");
         view.hide_upstream_costs();
         assert_eq!(view.recent_requests.len(), 1);
         assert_eq!(view.recent_requests[0].principal, "laptop");
@@ -2058,6 +2120,87 @@ mod tests {
         assert_eq!(snapshot.recent_usage.totals.input_tokens, 30);
         assert_eq!(snapshot.recent_usage.totals.output_tokens, 32);
     }
+
+    #[test]
+    #[cfg(feature = "external")]
+    fn audit_migration_retains_rows_beyond_the_recent_window_and_pages_by_scope() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("magpie.db");
+        let legacy = Store::open(&path).unwrap();
+        let rows = (1..=5_100).map(|index| {
+            let mut entry = record(index, "ok");
+            entry.principal = "alice".into();
+            entry.api_key_name = if index <= 105 { "old" } else { "new" }.into();
+            entry.cost = Some(0.25);
+            audit_row(&entry).unwrap()
+        }).collect::<Vec<_>>();
+        legacy.append_requests(&rows).unwrap();
+        drop(legacy);
+        let store = Store::open_audit(&path).unwrap();
+        let (summary, details, next) = load_audit(&store, Some(1), Some(106), Some(("alice", "old")), 0).unwrap();
+        assert_eq!(summary.totals.requests, 105);
+        assert_eq!(summary.totals.cost, 26.25);
+        assert_eq!(details.len(), 100);
+        assert_eq!(next, Some(100));
+        let (_, details, next) = load_audit(&store, Some(1), Some(106), Some(("alice", "old")), 100).unwrap();
+        assert_eq!(details.len(), 5);
+        assert_eq!(next, None);
+        assert_eq!(load_audit(&store, None, None, Some(("bob", "")), 0).unwrap().0.totals.requests, 0);
+        drop(store);
+        assert!(Store::open(&path).is_err());
+        let reopened = Store::open_audit(&path).unwrap();
+        assert_eq!(load_audit(&reopened, None, None, None, 0).unwrap().0.totals.requests, 5_100);
+    }
+
+    #[test]
+    #[cfg(feature = "external")]
+    fn audit_reservation_survives_restart_and_finalizes_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("magpie.db");
+        let store = Store::open_audit(&path).unwrap();
+        let mut entry = record(1, "incomplete");
+        entry.principal = "alice".into();
+        entry.api_key_name = "test".into();
+        let id = store.reserve_audit(&audit_row(&entry).unwrap(), "alice", "test").unwrap();
+        drop(store);
+        let store = Store::open_audit(&path).unwrap();
+        let (_, details, _) = load_audit(&store, None, None, None, 0).unwrap();
+        assert_eq!(details[0].status, "incomplete");
+        entry.status = "ok".into();
+        let row = audit_row(&entry).unwrap();
+        store.complete_audit(id, &row).unwrap();
+        assert!(store.complete_audit(id, &row).is_err());
+        let (_, details, _) = load_audit(&store, None, None, None, 0).unwrap();
+        assert_eq!(details.len(), 1);
+        assert_eq!(details[0].status, "ok");
+    }
+
+    #[test]
+    #[cfg(feature = "external")]
+    fn audit_imports_a_legacy_jsonl_file_once_across_restarts() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("magpie.db");
+        let history = directory.path().join("history.jsonl");
+        let mut entry = record(1, "ok");
+        entry.principal = "alice".into();
+        entry.api_key_name = "laptop".into();
+        RequestLog::open(&history).unwrap().record(entry.clone());
+
+        let store = Arc::new(Store::open_audit(&db).unwrap());
+        let mut log = RequestLog::open_audit(store, Some(&history)).unwrap();
+        entry.started_unix_ms = 2;
+        log.record(entry);
+        drop(log);
+
+        let store = Arc::new(Store::open_audit(&db).unwrap());
+        let _log = RequestLog::open_audit(store.clone(), Some(&history)).unwrap();
+        let (summary, details, _) =
+            load_audit(&store, None, None, Some(("alice", "laptop")), 0).unwrap();
+        assert_eq!(summary.totals.requests, 2);
+        assert_eq!(details[0].started_unix_ms, 1);
+        assert_eq!(details[1].started_unix_ms, 2);
+    }
+
     fn tracker(log: Arc<Mutex<RequestLog>>) -> RequestTracker {
         RequestTracker::new(
             log,
@@ -2412,6 +2555,37 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "external")]
+    fn time_of_use_prices_the_final_route_at_request_start() {
+        let log = Arc::new(Mutex::new(RequestLog::default()));
+        let mut t = tracker(log.clone());
+        let pricing = toml::from_str(
+            r#"
+            [[time_of_use.models."deepseek/deepseek-v4-pro"]]
+            start = "08:00"
+            end = "08:01"
+            multiplier = 0.5
+            "#,
+        )
+        .unwrap();
+        t.record.started_unix_ms = 0;
+        t.set_pricing(&pricing);
+        t.set_route("deepseek", "deepseek-v4-pro", 0);
+        t.set_base_url("https://api.deepseek.com/v1");
+        t.observe_usage(&Usage {
+            input: Some(1_000_000),
+            output: Some(1_000_000),
+            ..Usage::default()
+        });
+        t.finish("ok", &Usage::default());
+
+        let record = &log.lock().unwrap().snapshot().recent_requests[0];
+        assert_eq!(record.provider, "deepseek");
+        assert_eq!(record.upstream_cost, Some(0.66 + 1.98));
+        assert_eq!(record.cost, Some((0.66 + 1.98) * 0.5));
+    }
+
+    #[test]
     fn a_fallback_upstream_rate_is_marked_estimated() {
         let log = Arc::new(Mutex::new(RequestLog::default()));
         let mut t = tracker(log.clone());
@@ -2494,12 +2668,18 @@ mod tests {
     }
 
     #[test]
-    fn local_prefix_cache_estimates_cache_read_when_upstream_omits_it() {
+    fn repeated_prompts_without_reported_cache_reads_pay_the_full_input_rate() {
         let log = Arc::new(Mutex::new(RequestLog::default()));
         let sys_text = "Rule ".repeat(300);
+        let base_url = "https://api.deepseek.com/v1";
+        let model = "deepseek-v4-pro";
+        let price = magpie_router::prices::quote_of(base_url, model)
+            .unwrap()
+            .price;
+        assert!(price.input > price.cache_read);
 
         let mut req1 = CompletionRequest {
-            model: "qwen/Qwen3.8-27B".into(),
+            model: format!("deepseek/{model}"),
             system: vec![Part::text(sys_text.clone())],
             messages: vec![magpie_core::ir::Message {
                 role: Role::User,
@@ -2507,16 +2687,9 @@ mod tests {
             }],
             ..CompletionRequest::default()
         };
-        let mut t1 = RequestTracker::new(
-            log.clone(),
-            "chat",
-            "tester",
-            &req1,
-            "qwen",
-            "Qwen3.8-27B",
-            0,
-        );
-        t1.set_prompt_fingerprint(PromptFingerprint::from_request(&req1));
+        let mut t1 =
+            RequestTracker::new(log.clone(), "chat", "tester", &req1, "deepseek", model, 0);
+        t1.set_base_url(base_url);
         t1.finish(
             "ok",
             &Usage {
@@ -2534,16 +2707,9 @@ mod tests {
             role: Role::User,
             parts: vec![Part::text("Turn two question")],
         });
-        let mut t2 = RequestTracker::new(
-            log.clone(),
-            "chat",
-            "tester",
-            &req1,
-            "qwen",
-            "Qwen3.8-27B",
-            0,
-        );
-        t2.set_prompt_fingerprint(PromptFingerprint::from_request(&req1));
+        let mut t2 =
+            RequestTracker::new(log.clone(), "chat", "tester", &req1, "deepseek", model, 0);
+        t2.set_base_url(base_url);
         t2.finish(
             "ok",
             &Usage {
@@ -2553,16 +2719,9 @@ mod tests {
             },
         );
 
-        let mut t3 = RequestTracker::new(
-            log.clone(),
-            "chat",
-            "tester",
-            &req1,
-            "qwen",
-            "Qwen3.8-27B",
-            0,
-        );
-        t3.set_prompt_fingerprint(PromptFingerprint::from_request(&req1));
+        let mut t3 =
+            RequestTracker::new(log.clone(), "chat", "tester", &req1, "deepseek", model, 0);
+        t3.set_base_url(base_url);
         t3.finish(
             "ok",
             &Usage {
@@ -2575,14 +2734,19 @@ mod tests {
 
         let snap = log.lock().unwrap().snapshot();
         assert_eq!(snap.recent_requests[0].usage.cache_read, None);
-        let r2_cache = snap.recent_requests[1]
-            .usage
-            .cache_read
-            .expect("turn 2 estimated cache");
-        assert!(r2_cache > 0);
-        assert_eq!(snap.recent_requests[1].usage.input.unwrap() + r2_cache, 420);
+        assert_eq!(snap.recent_requests[1].usage.cache_read, None);
+        assert_eq!(snap.recent_requests[1].usage.input, Some(420));
+        assert!(!snap.recent_requests[1].usage_estimated);
+        assert_eq!(
+            snap.recent_requests[1].cost,
+            Some(price.cost(420, 20, 0, 0))
+        );
         assert_eq!(snap.recent_requests[2].usage.cache_read, Some(77));
         assert_eq!(snap.recent_requests[2].usage.input, Some(343));
+        assert_eq!(
+            snap.recent_requests[2].cost,
+            Some(price.cost(343, 20, 77, 0))
+        );
     }
 
     #[test]
@@ -2606,7 +2770,6 @@ mod tests {
             "Qwen3.8-27B",
             0,
         );
-        t.set_prompt_fingerprint(PromptFingerprint::from_request(&req));
         t.first_bytes();
         std::thread::sleep(Duration::from_millis(120));
         t.observe_stream_delta("你好世界，这是一段用于测试流式输出估算的回复文本。");

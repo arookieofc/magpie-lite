@@ -23,6 +23,8 @@ pub use magpie_router::auth::{Permission, Role};
 pub struct Principal {
     /// A stable, secret-free name for the caller.
     pub name: String,
+    /// The configured key name. Empty for account sessions.
+    pub api_key_name: String,
     /// What the caller may do.
     pub role: Role,
     /// The user group whose sell-price multiplier applies; empty means none.
@@ -48,11 +50,6 @@ impl Principal {
     pub fn sees_upstream_cost(&self) -> bool {
         self.allows(Permission::SeeUpstreamCost)
     }
-
-    /// Whether this caller is the operator, who is not metered.
-    pub fn is_admin(&self) -> bool {
-        self.role == Role::Admin
-    }
 }
 
 #[derive(Clone)]
@@ -66,8 +63,6 @@ struct Inner {
     next_key_generation: AtomicU64,
     #[cfg(feature = "external")]
     sessions: SessionStore,
-    #[cfg(feature = "external")]
-    balances: crate::balance::BalanceLedger,
 }
 
 pub type ConfigError = (StatusCode, String);
@@ -250,19 +245,7 @@ fn acquire_config_lock(path: &Path) -> Result<File, ConfigError> {
 }
 
 impl ConfigStore {
-    pub fn new(config: Config, path: Option<PathBuf>) -> Self {
-        Self::with_store(config, path, None)
-    }
-
-    /// Like [`new`](Self::new), with the database that holds user balances.
-    /// In the external gateway, `None` leaves the balance ledger unavailable.
-    pub fn with_store(
-        mut config: Config,
-        path: Option<PathBuf>,
-        #[cfg_attr(not(feature = "external"), allow(unused_variables))] store: Option<
-            Arc<magpie_store::Store>,
-        >,
-    ) -> Self {
+    pub fn new(mut config: Config, path: Option<PathBuf>) -> Self {
         for (index, provider) in config.provider.iter_mut().enumerate() {
             provider.key_generation = index as u64 + 1;
         }
@@ -279,15 +262,7 @@ impl ConfigStore {
             next_key_generation,
             #[cfg(feature = "external")]
             sessions: SessionStore::default(),
-            #[cfg(feature = "external")]
-            balances: crate::balance::BalanceLedger::new(store),
         }))
-    }
-
-    /// The balance ledger sharing this store's database.
-    #[cfg(feature = "external")]
-    pub fn balances(&self) -> crate::balance::BalanceLedger {
-        self.0.balances.clone()
     }
 
     /// Cheap O(1) snapshot handle for request paths without deep-cloning Config.
@@ -317,6 +292,7 @@ impl ConfigStore {
         if admin {
             return Some(Principal {
                 name: "admin".to_owned(),
+                api_key_name: "admin".to_owned(),
                 role: Role::Admin,
                 group: String::new(),
             });
@@ -334,6 +310,7 @@ impl ConfigStore {
                         .find(|account| account.name == token.account)
                         .map(|account| Principal {
                             name: account.name.clone(),
+                            api_key_name: token.name.clone(),
                             role: Role::User,
                             group: account.group.clone(),
                         });
@@ -344,6 +321,7 @@ impl ConfigStore {
                 }
                 return Some(Principal {
                     name: token.name.clone(),
+                    api_key_name: token.name.clone(),
                     role: token.role,
                     group: token.group.clone(),
                 });
@@ -356,12 +334,14 @@ impl ConfigStore {
         Some(if admin_configured {
             Principal {
                 name: "gateway".to_owned(),
+                api_key_name: "gateway".to_owned(),
                 role: Role::User,
                 group: String::new(),
             }
         } else {
             Principal {
                 name: "admin".to_owned(),
+                api_key_name: "admin".to_owned(),
                 role: Role::Admin,
                 group: String::new(),
             }
@@ -402,6 +382,7 @@ impl ConfigStore {
             .find(|account| account.name == name)
             .map(|account| Principal {
                 name: account.name.clone(),
+                api_key_name: String::new(),
                 role: account.role,
                 group: account.group.clone(),
             })
@@ -1290,7 +1271,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.toml");
         let mut initial = Config {
-            token: "test-reload-credential".into(),
+            token: "test-gateway-token-for-config-reloading".into(),
+            admin_token: "test-administrator-token-for-config-reloading".into(),
             ..Config::default()
         };
         initial.provider.push(reload_provider("a"));

@@ -44,6 +44,7 @@ export interface RequestRecord {
   client_protocol: string;
   /** The named token that sent the request, when known. */
   principal?: string;
+  api_key_name?: string;
   requested_model: string;
   provider: string;
   upstream_model: string;
@@ -105,6 +106,7 @@ export interface RecentUsageSummary {
   by_route?: Record<string, RecentUsageStats>;
   /** Admin audit layer: usage per named token. */
   by_principal?: Record<string, RecentUsageStats>;
+  by_api_key?: Record<string, RecentUsageStats>;
 }
 
 export interface ProviderStats {
@@ -146,6 +148,7 @@ export interface Stats {
   rpm?: RpmSnapshot[];
   recent_usage: RecentUsageSummary;
   recent_requests: RequestRecord[];
+  next_offset?: number;
   classifier_status: ClassifierStatus[];
 }
 
@@ -272,17 +275,19 @@ export interface ModelPrice {
   cache_write?: number;
 }
 
-export interface PricingConfig {
-  models: Record<string, ModelPrice>;
-  // Sell-price multipliers by user group; a caller with no entry pays 1.0.
-  group_multipliers?: Record<string, number>;
+export interface PricePeriod {
+  start: string;
+  end: string;
+  multiplier: number;
 }
 
-// One metered caller, from GET /config/balances.
-export interface BalanceEntry {
-  name: string;
-  amount: number;
-  updated_ms: number;
+export interface PricingConfig {
+  models?: Record<string, ModelPrice>;
+  // Sell-price multipliers by user group; a caller with no entry pays 1.0.
+  group_multipliers?: Record<string, number>;
+  time_of_use?: {
+    models: Record<string, PricePeriod[]>;
+  };
 }
 
 // GET /auth/me: the caller behind the current token.
@@ -290,8 +295,6 @@ export interface Me {
   name: string;
   role: "admin" | "user";
   group?: string;
-  balance?: number | null;
-  balance_unavailable?: boolean;
   account_session?: boolean;
   permissions: string[];
 }

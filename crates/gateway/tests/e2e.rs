@@ -9,9 +9,11 @@ use axum::extract::{Path, State};
 use axum::routing::post;
 use axum::{Json, Router};
 use magpie_gateway::{
-    AppState, Config, ConfigStore, GroupConfig, Protocol, ProviderConfig, Role, RoutingPolicy,
-    TokenConfig, build_router, init_retired_store, model_is_retired,
+    AppState, Config, ConfigStore, GroupConfig, Protocol, ProviderConfig, RoutingPolicy,
+    build_router, init_retired_store, model_is_retired,
 };
+#[cfg(not(feature = "external"))]
+use magpie_gateway::{Role, TokenConfig};
 use serde_json::{Value, json};
 
 /// The console and every provider key sit behind one token, so a
@@ -457,7 +459,7 @@ async fn password_accounts_login_and_keep_hashes_private() {
     assert_eq!(me["name"], "alice", "{me}");
     assert_eq!(me["role"], "user", "{me}");
     assert_eq!(me["edition"], "external", "{me}");
-    assert_eq!(me["balance_unavailable"], true, "{me}");
+    assert!(me.get("balance").is_none(), "{me}");
 
     let mut keys = Vec::new();
     for name in ["alice-laptop", "alice-tablet"] {
@@ -972,6 +974,7 @@ async fn spawn_gateway_with_scope(
         port: 0,
         token: "magpie-lite".into(),
         admin_token,
+        ingress: Default::default(),
         tokens: Vec::new(),
         accounts: Vec::new(),
         key_cooldown_ms: 60_000,
@@ -2153,6 +2156,7 @@ async fn spawn_zen_pair(replies: Vec<(u16, Value)>) -> (String, Arc<Mutex<usize>
         port: 0,
         token: "magpie-lite".into(),
         admin_token: String::new(),
+        ingress: Default::default(),
         tokens: Vec::new(),
         accounts: Vec::new(),
         key_cooldown_ms: 60_000,
@@ -2661,6 +2665,7 @@ async fn spawn_gateway_with_key_pool(primary: String, backup: Option<String>) ->
         port: 0,
         token: "magpie-lite".into(),
         admin_token: String::new(),
+        ingress: Default::default(),
         tokens: Vec::new(),
         accounts: Vec::new(),
         key_cooldown_ms: 60_000,
@@ -2712,6 +2717,7 @@ async fn spawn_gateway_with_fallback_named(
         port: 0,
         token: "magpie-lite".into(),
         admin_token: String::new(),
+        ingress: Default::default(),
         tokens: Vec::new(),
         accounts: Vec::new(),
         key_cooldown_ms: 60_000,
@@ -2830,6 +2836,7 @@ async fn spawn_gateway_with_same_provider_group(upstream: String) -> String {
         port: 0,
         token: "magpie-lite".into(),
         admin_token: String::new(),
+        ingress: Default::default(),
         tokens: Vec::new(),
         accounts: Vec::new(),
         key_cooldown_ms: 60_000,
@@ -2944,6 +2951,7 @@ async fn spawn_gateway_with_group_routes(
         port: 0,
         token: "magpie-lite".into(),
         admin_token: String::new(),
+        ingress: Default::default(),
         tokens: Vec::new(),
         accounts: Vec::new(),
         key_cooldown_ms: 60_000,
@@ -4267,6 +4275,7 @@ async fn spawn_gateway_with_models(
         port: 0,
         token: "magpie-lite".into(),
         admin_token: String::new(),
+        ingress: Default::default(),
         tokens: Vec::new(),
         accounts: Vec::new(),
         key_cooldown_ms: 60_000,
@@ -4699,27 +4708,23 @@ async fn usage_records_the_effort_each_try_was_sent_at() {
     assert_eq!(tries[1]["status"], "ok");
 }
 
-/// A metered caller holds an estimated cost before the send, settles the
-/// real price (after the group multiplier) when the reply lands, and is
-/// refused with 402 when the hold cannot be covered.
 #[tokio::test]
 #[cfg(feature = "external")]
-async fn balances_hold_settle_and_refuse_an_underfunded_call() {
+async fn account_api_keys_track_separate_usage_costs_without_wallets() {
     let (upstream, last_request) = spawn_mock().await;
     let directory = tempfile::tempdir().unwrap();
-    let store = Arc::new(magpie_store::Store::open(&directory.path().join("magpie.db")).unwrap());
-    store.set_balance("laptop", 1.0).unwrap();
+    let path = directory.path().join("config.toml");
+    let db = directory.path().join("magpie.db");
+    let store = Arc::new(magpie_store::Store::open_audit(&db).unwrap());
+    let requests = Arc::new(Mutex::new(
+        magpie_gateway::usage::RequestLog::open_audit(store.clone(), None).unwrap(),
+    ));
 
+    let admin_token = "test-admin";
     let mut config = Config {
         port: 0,
         token: "magpie-lite".into(),
-        tokens: vec![TokenConfig {
-            name: "laptop".into(),
-            token: "laptop-secret".into(),
-            role: Role::User,
-            group: "vip".into(),
-            ..TokenConfig::default()
-        }],
+        admin_token: admin_token.into(),
         provider: vec![ProviderConfig {
             id: "mock".into(),
             name: "Mock".into(),
@@ -4751,17 +4756,20 @@ async fn balances_hold_settle_and_refuse_an_underfunded_call() {
         default_provider: "mock".into(),
         ..Config::default()
     };
+    config.ingress.login_rpm_per_ip = 1;
+    config.ingress.inference_rpm_per_key = 2;
     config.pricing.models.insert(
         "mock/mock-model".into(),
         magpie_gateway::prices::ModelPrice {
             input: 1.0,
             output: 2.0,
-            cache_read: 0.0,
+            cache_read: 0.1,
             cache_write: 0.0,
         },
     );
     config.pricing.group_multipliers.insert("vip".into(), 0.5);
     config.provider[0].models.push("premium".into());
+    config.provider[0].models.push("unpriced".into());
     config.group.push(GroupConfig {
         id: "priced".into(),
         name: String::new(),
@@ -4782,16 +4790,30 @@ async fn balances_hold_settle_and_refuse_an_underfunded_call() {
         "mock/premium".into(),
         magpie_gateway::prices::ModelPrice {
             input: 0.0,
-            output: 1000.0,
+            output: 500.0,
             cache_read: 0.0,
             cache_write: 0.0,
         },
     );
+    let mut pricing = serde_json::to_value(&config.pricing).unwrap();
+    pricing["time_of_use"] = json!({
+        "models": {
+            "mock/mock-model": [
+                { "start": "00:00", "end": "12:00", "multiplier": 0.5 },
+                { "start": "12:00", "end": "00:00", "multiplier": 0.5 },
+            ],
+            "mock/premium": [
+                { "start": "00:00", "end": "12:00", "multiplier": 2.0 },
+                { "start": "12:00", "end": "00:00", "multiplier": 2.0 },
+            ],
+        },
+    });
+    config.save_merged(&path, 1).unwrap();
 
     let state = Arc::new(AppState {
-        config: ConfigStore::with_store(config, None, Some(store.clone())),
+        config: ConfigStore::new(Config::load_merged(&path).unwrap(), Some(path.clone())),
         http: magpie_gateway::upstream::http_client().unwrap(),
-        requests: Arc::new(Mutex::new(magpie_gateway::usage::RequestLog::default())),
+        requests: requests.clone(),
         key_rotation: Default::default(),
         affinity: Default::default(),
         lanes: Default::default(),
@@ -4805,66 +4827,161 @@ async fn balances_hold_settle_and_refuse_an_underfunded_call() {
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let gw = format!("http://{addr}");
     let client = reqwest::Client::new();
-    let body = json!({
-        "model": "mock/mock-model",
-        "messages": [{"role": "user", "content": "hi"}],
-    });
-
-    let mut group_body = body.clone();
-    group_body["model"] = json!("group/priced");
-    group_body["max_tokens"] = json!(4096);
-    let refused = client
-        .post(format!("{gw}/v1/chat/completions"))
-        .bearer_auth("laptop-secret")
-        .json(&group_body)
+    let updated = client
+        .put(format!("{gw}/config/pricing"))
+        .bearer_auth(admin_token)
+        .json(&pricing)
         .send()
         .await
         .unwrap();
-    assert_eq!(refused.status(), StatusCode::PAYMENT_REQUIRED);
-    assert!(last_request.lock().unwrap().is_none());
-    assert_eq!(store.balance_of("laptop").unwrap(), Some(1.0));
-
-    let reply = client
-        .post(format!("{gw}/v1/chat/completions"))
-        .bearer_auth("laptop-secret")
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(reply.status(), StatusCode::OK);
-
-    // 31 prompt + 12 completion tokens at $1/$2 per million, halved for
-    // the `vip` group: $0.0000275.
-    let settled = store.balance_of("laptop").unwrap().unwrap();
-    assert!(
-        (settled - (1.0 - 0.000_027_5)).abs() < 1e-9,
-        "unexpected settled balance {settled}"
+    assert_eq!(
+        updated.status(),
+        StatusCode::OK,
+        "{}",
+        updated.text().await.unwrap()
     );
+    let persisted = Config::load_merged(&path).unwrap();
+    assert_eq!(serde_json::to_value(persisted.pricing).unwrap(), pricing);
 
-    // Below the estimated hold, the next call never reaches the vendor.
-    store.set_balance("laptop", 0.000_001).unwrap();
-    let refused = client
-        .post(format!("{gw}/v1/chat/completions"))
-        .bearer_auth("laptop-secret")
-        .json(&body)
+    let password = "a local test password";
+    let account = client
+        .post(format!("{gw}/config/accounts"))
+        .bearer_auth(admin_token)
+        .json(&json!({"name": "alice", "password": password, "group": "vip"}))
         .send()
         .await
         .unwrap();
-    assert_eq!(refused.status(), StatusCode::PAYMENT_REQUIRED);
-    let message = refused.text().await.unwrap();
-    assert!(message.contains("insufficient balance"), "{message}");
-    assert_eq!(store.balance_of("laptop").unwrap(), Some(0.000_001));
+    assert_eq!(account.status(), StatusCode::CREATED);
+    let login: Value = client
+        .post(format!("{gw}/auth/login"))
+        .json(&json!({"name": "alice", "password": password}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session = login["token"].as_str().unwrap();
+    let mut keys = Vec::new();
+    for name in ["laptop", "phone"] {
+        let response = client
+            .post(format!("{gw}/auth/keys"))
+            .bearer_auth(session)
+            .json(&json!({"name": name}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let key: Value = response.json().await.unwrap();
+        keys.push(key["token"].as_str().unwrap().to_owned());
+    }
 
-    store.remove_balance("laptop").unwrap();
+    for (key, model) in [
+        (&keys[0], "group/priced"),
+        (&keys[1], "mock/mock-model"),
+        (&keys[1], "mock/unpriced"),
+    ] {
+        let reply = client
+            .post(format!("{gw}/v1/chat/completions"))
+            .bearer_auth(key)
+            .json(&json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "shared prefix ".repeat(100)}],
+                "max_tokens": 4096,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+    }
+    assert!(last_request.lock().unwrap().is_some());
+
+    let stats_for = |credential: &str| {
+        let request = client.get(format!("{gw}/stats")).bearer_auth(credential);
+        async move { request.send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    let admin_stats = stats_for(admin_token).await;
+    let summary = &admin_stats["recent_usage"];
+    assert_eq!(summary["by_principal"]["alice"]["requests"], 3);
+    assert_eq!(summary["by_api_key"]["alice/laptop"]["requests"], 1);
+    assert_eq!(summary["by_api_key"]["alice/phone"]["requests"], 2);
+    assert_eq!(summary["by_api_key"]["alice/phone"]["unpriced"], 1);
+    for key in ["alice/laptop", "alice/phone"] {
+        let cost = summary["by_api_key"][key]["cost"].as_f64().unwrap();
+        assert!((cost - 0.000_013_75).abs() < 1e-12, "{key}: {cost}");
+        assert_eq!(summary["by_api_key"][key]["cache_read_tokens"], 0);
+    }
+    let entries = admin_stats["recent_requests"].as_array().unwrap();
+    assert_eq!(entries[0]["api_key_name"], "laptop");
+    assert_eq!(entries[0]["requested_model"], "group/priced");
+    assert_eq!(entries[0]["upstream_model"], "mock-model");
+    assert_eq!(entries[1]["usage"]["input"], 31);
+    assert!(entries[1]["usage"]["cache_read"].is_null());
+    assert!(entries[2]["cost"].is_null());
+
+    let own = stats_for(&keys[0]).await;
+    assert_eq!(own["recent_requests"].as_array().unwrap().len(), 1);
+    assert_eq!(own["total_requests"], 1);
+    assert_eq!(own["providers"], json!({}));
+    assert_eq!(own["key_cooldowns"], json!({}));
+    let trace: Value = client
+        .get(format!("{gw}/api/trace"))
+        .bearer_auth(&keys[0])
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(trace["seq"], 1);
+    assert_eq!(trace["totals"]["requests"], 1);
+    assert_eq!(trace["routes"].as_array().unwrap().len(), 1);
+    assert_eq!(trace["routes"][0]["seq"], 1);
+    assert!(
+        own["recent_usage"]["by_api_key"]
+            .get("alice/phone")
+            .is_none()
+    );
+    assert!(own["recent_usage"].get("by_route").is_none());
+    let account_stats = stats_for(session).await;
+    assert_eq!(
+        account_stats["recent_requests"].as_array().unwrap().len(),
+        3
+    );
+    assert_eq!(
+        account_stats["recent_usage"]["by_api_key"]["alice/phone"]["requests"],
+        2
+    );
+    for key in &keys {
+        assert!(!admin_stats.to_string().contains(key));
+    }
+    let limited = client.post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth(&keys[1])
+        .json(&json!({"model": "mock/mock-model", "messages": [{"role": "user", "content": "hi"}]}))
+        .send().await.unwrap();
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(limited.headers().contains_key("retry-after"));
+    let limited_login = client.post(format!("{gw}/auth/login"))
+        .header("x-real-ip", "203.0.113.9")
+        .json(&json!({"name": "alice", "password": password}))
+        .send().await.unwrap();
+    assert_eq!(limited_login.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    let reopened = Arc::new(magpie_store::Store::open_audit(&db).unwrap());
+    let reloaded = magpie_gateway::usage::RequestLog::open_audit(reopened, None).unwrap().snapshot();
+    assert_eq!(reloaded.recent_usage.by_api_key["alice/phone"].requests, 2);
+
+    let fault = rusqlite::Connection::open(&db).unwrap();
+    fault.execute_batch(
+        "CREATE TRIGGER reject_audit_insert BEFORE INSERT ON requests
+         BEGIN SELECT RAISE(ABORT, 'simulated audit write failure'); END;",
+    ).unwrap();
     last_request.lock().unwrap().take();
-    let refused = client
-        .post(format!("{gw}/v1/chat/completions"))
-        .bearer_auth("laptop-secret")
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(refused.status(), StatusCode::PAYMENT_REQUIRED);
-    assert!(refused.text().await.unwrap().contains("wallet is required"));
+    let inference = |credential: &str| client.post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth(credential)
+        .json(&json!({"model": "mock/mock-model", "messages": [{"role": "user", "content": "hi"}]}));
+    let failed = inference(&keys[0]).send().await.unwrap();
+    assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let health = client.get(format!("{gw}/health")).send().await.unwrap();
+    assert_eq!(health.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(health.json::<Value>().await.unwrap()["usage_audit"], "unavailable");
+    fault.execute_batch("DROP TRIGGER reject_audit_insert").unwrap();
+    let stopped = inference(admin_token).send().await.unwrap();
+    assert_eq!(stopped.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(last_request.lock().unwrap().is_none());
 }
