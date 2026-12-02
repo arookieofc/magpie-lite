@@ -1,0 +1,59 @@
+# GitLab CI/CD
+
+Branch, merge request, and tag pipelines build the console, run the SQLite,
+retrieval, and external gateway tests, and publish Linux x86-64 archives for
+each edition. Each Cargo release job builds its own edition and checks the
+running binary's `/health` response. Download an archive from the
+`linux-release-internal` or `linux-release-external` job's artifacts. It
+contains `bin/` and `web/`.
+
+The pipeline expects a Linux x86-64 Docker executor that can reach GitLab and
+pull its job images. A protected default branch offers `deploy-staging`.
+A protected tag such as `v0.1.0` offers `deploy-production`. Both jobs are
+manual and use the external archive built by the same pipeline.
+
+## Provision one deployment instance
+
+Install `magpie-external@.service` in `/etc/systemd/system/`. Create a dedicated
+unprivileged `magpie` runtime account and a separate SSH deploy account. For
+staging, use instance name `magpie-external-staging`. For production, use
+`magpie-external`. On a shared host, assign each instance a unique loopback
+port with a systemd drop-in containing `[Service]` and
+`Environment=MAGPIE_PORT=3428` or another free port. Reload systemd after
+installing the unit and its drop-ins.
+
+- Make `/opt/<instance>` writable by the deploy account and readable by the
+  runtime and reverse proxy accounts.
+- Create `/var/lib/<instance>` with owner `magpie:magpie` and mode `0700`.
+  Copy `config.external.example.toml` to `config.toml` in that directory, set
+  the two distinct credentials, and add the upstream providers.
+- Give the deploy account passwordless sudo for `/usr/bin/systemctl restart
+  magpie-external@<instance>.service` and `/usr/bin/systemctl stop
+  magpie-external@<instance>.service` for that instance.
+- Configure HTTPS using `Caddyfile.external.example`. Set the domain, use
+  `/opt/<instance>/current/web` as the document root, and use the instance's
+  loopback port as the upstream. Configure the corresponding trusted proxy
+  address in the gateway TOML.
+
+## Configure GitLab variables
+
+Add protected variables scoped to `staging` or `production`. Give each
+environment its own SSH credential.
+
+| Variable | Value |
+| --- | --- |
+| `DEPLOY_HOST` | Server address reachable by the Runner |
+| `DEPLOY_USER` | SSH deploy account |
+| `DEPLOY_DIR` | `/opt/magpie-external` or `/opt/magpie-external-<name>` |
+| `DEPLOY_SSH_PRIVATE_KEY` | File variable containing the dedicated deploy key |
+| `DEPLOY_SSH_KNOWN_HOSTS` | File variable containing the server's verified SSH host key |
+
+Protect the default branch and `v*` tags in GitLab to enable the corresponding
+deployment jobs. Deploy an archive by running the appropriate manual job.
+The job installs the archive under `releases/<commit>`, switches `current`,
+restarts the instance and checks `/health`. It restores the previous release
+link if startup or health checks fail. Configuration and SQLite state live
+under `/var/lib/<instance>`. Back up that directory before a schema upgrade.
+Rolling back binaries across an incompatible schema change also requires
+restoring the pre-upgrade data. Keep the active release and at least one
+known-good release when pruning older archives.

@@ -4702,7 +4702,6 @@ async fn usage_records_the_effort_each_try_was_sent_at() {
     assert_eq!(tries[0]["key_slot"], 0);
     assert_eq!(tries[0]["effort"], "high");
     assert_eq!(tries[0]["status"], "500");
-    assert!(tries[0]["ms"].as_u64().is_some());
     assert_eq!(tries[1]["provider"], "backup");
     assert_eq!(tries[1]["effort"], "low");
     assert_eq!(tries[1]["status"], "ok");

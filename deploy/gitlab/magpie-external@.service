@@ -1,0 +1,24 @@
+[Unit]
+Description=Magpie external gateway (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=magpie
+Group=magpie
+StateDirectory=%i
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/%i
+Environment=MAGPIE_PORT=3427
+ExecStart=/opt/%i/current/bin/magpie-external --config /var/lib/%i/config.toml serve --port ${MAGPIE_PORT}
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -98,6 +98,9 @@ features across packages in a single invocation, so requesting both binaries
 together produces an internal binary that refuses to run. `GET /health`
 reports the running `edition`.
 
+The [GitLab pipeline and deployment guide](deploy/gitlab/README.md) covers
+Linux release artifacts and HTTPS deployment of the external edition.
+
 ```sh
 cargo build --release -p magpie-lite
 cargo build --release -p magpie-external
