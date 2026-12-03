@@ -173,10 +173,13 @@ tokens (`/config/tokens`).
 
 ### Password accounts and API keys
 
-The external console supports account/password logins. Sign in with
-an admin credential, open **Groups → Password accounts**, and create an
-account with a role. Accounts can be managed from the terminal instead, which
-works without a running console:
+The external console supports account/password logins. On a new installation,
+run `magpie-external account init-admin` to create the `BaiZhi` administrator.
+Set its initial password at the hidden terminal prompts. Running the command
+again preserves the administrator's current password. Sign in through the
+**Account** tab, then use **Groups → Password accounts** to change the password
+or create other users. Changing the password ends the account's active sessions.
+Accounts can also be managed without a running console:
 
 ```sh
 magpie-external account add alice --role user   # prompts twice, input hidden

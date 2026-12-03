@@ -35,6 +35,18 @@ installing the unit and its drop-ins.
   loopback port as the upstream. Configure the corresponding trusted proxy
   address in the gateway TOML.
 
+After the first release is installed, run the following on the host with
+`instance` set to the deployment's instance name. Enter the initial password
+at the hidden prompts. Rerunning the command preserves the current password.
+
+```sh
+sudo -u magpie "/opt/$instance/current/bin/magpie-external" \
+  --config "/var/lib/$instance/config.toml" account init-admin
+```
+
+Sign in through the **Account** tab as `BaiZhi`. To change the password, use
+**Groups → Password accounts → BaiZhi → Reset password**, then sign in again.
+
 ## Configure GitLab variables
 
 Add protected variables scoped to `staging` or `production`. Give each

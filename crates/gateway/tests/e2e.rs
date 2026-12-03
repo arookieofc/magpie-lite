@@ -4851,6 +4851,61 @@ async fn account_api_keys_track_separate_usage_costs_without_wallets() {
         .await
         .unwrap();
     assert_eq!(account.status(), StatusCode::CREATED);
+    let issue = |owner: &str, name: &str| {
+        client
+            .post(format!("{gw}/config/accounts/{owner}/keys"))
+            .json(&json!({"name": name}))
+    };
+    let missing_owner = issue("missing", "laptop")
+        .bearer_auth(admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_owner.status(), StatusCode::NOT_FOUND);
+
+    let issued = issue("alice", "laptop")
+        .bearer_auth(admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(issued.status(), StatusCode::CREATED);
+    assert_eq!(issued.headers()["cache-control"], "no-store");
+    let issued: Value = issued.json().await.unwrap();
+    assert_eq!(issued["name"], "laptop");
+    let laptop_key = issued["token"].as_str().unwrap();
+
+    let duplicate = issue("alice", "laptop")
+        .bearer_auth(admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+    let unauthorized = issue("alice", "extra")
+        .bearer_auth(laptop_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::FORBIDDEN);
+
+    let persisted = ConfigStore::new(Config::load_merged(&path).unwrap(), None);
+    let principal = persisted.principal_of(laptop_key).unwrap();
+    assert_eq!(principal.name, "alice");
+    assert_eq!(principal.api_key_name, "laptop");
+    assert_eq!(principal.group, "vip");
+
+    let complete = |key: &str, model: &str| {
+        client
+            .post(format!("{gw}/v1/chat/completions"))
+            .bearer_auth(key)
+            .json(&json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "shared prefix ".repeat(100)}],
+                "max_tokens": 4096,
+            }))
+    };
+    let reply = complete(laptop_key, "group/priced").send().await.unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+
     let login: Value = client
         .post(format!("{gw}/auth/login"))
         .json(&json!({"name": "alice", "password": password}))
@@ -4861,36 +4916,29 @@ async fn account_api_keys_track_separate_usage_costs_without_wallets() {
         .await
         .unwrap();
     let session = login["token"].as_str().unwrap();
-    let mut keys = Vec::new();
-    for name in ["laptop", "phone"] {
-        let response = client
-            .post(format!("{gw}/auth/keys"))
-            .bearer_auth(session)
-            .json(&json!({"name": name}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::CREATED);
-        let key: Value = response.json().await.unwrap();
-        keys.push(key["token"].as_str().unwrap().to_owned());
-    }
+    let own_keys: Value = client
+        .get(format!("{gw}/auth/keys"))
+        .bearer_auth(session)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(own_keys["keys"], json!(["laptop"]));
+    let response = client
+        .post(format!("{gw}/auth/keys"))
+        .bearer_auth(session)
+        .json(&json!({"name": "phone"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let phone: Value = response.json().await.unwrap();
+    let phone_key = phone["token"].as_str().unwrap();
 
-    for (key, model) in [
-        (&keys[0], "group/priced"),
-        (&keys[1], "mock/mock-model"),
-        (&keys[1], "mock/unpriced"),
-    ] {
-        let reply = client
-            .post(format!("{gw}/v1/chat/completions"))
-            .bearer_auth(key)
-            .json(&json!({
-                "model": model,
-                "messages": [{"role": "user", "content": "shared prefix ".repeat(100)}],
-                "max_tokens": 4096,
-            }))
-            .send()
-            .await
-            .unwrap();
+    for model in ["mock/mock-model", "mock/unpriced"] {
+        let reply = complete(phone_key, model).send().await.unwrap();
         assert_eq!(reply.status(), StatusCode::OK);
     }
     assert!(last_request.lock().unwrap().is_some());
@@ -4918,14 +4966,14 @@ async fn account_api_keys_track_separate_usage_costs_without_wallets() {
     assert!(entries[1]["usage"]["cache_read"].is_null());
     assert!(entries[2]["cost"].is_null());
 
-    let own = stats_for(&keys[0]).await;
+    let own = stats_for(laptop_key).await;
     assert_eq!(own["recent_requests"].as_array().unwrap().len(), 1);
     assert_eq!(own["total_requests"], 1);
     assert_eq!(own["providers"], json!({}));
     assert_eq!(own["key_cooldowns"], json!({}));
     let trace: Value = client
         .get(format!("{gw}/api/trace"))
-        .bearer_auth(&keys[0])
+        .bearer_auth(laptop_key)
         .send().await.unwrap().json().await.unwrap();
     assert_eq!(trace["seq"], 1);
     assert_eq!(trace["totals"]["requests"], 1);
@@ -4946,11 +4994,11 @@ async fn account_api_keys_track_separate_usage_costs_without_wallets() {
         account_stats["recent_usage"]["by_api_key"]["alice/phone"]["requests"],
         2
     );
-    for key in &keys {
+    for key in [laptop_key, phone_key] {
         assert!(!admin_stats.to_string().contains(key));
     }
     let limited = client.post(format!("{gw}/v1/chat/completions"))
-        .bearer_auth(&keys[1])
+        .bearer_auth(phone_key)
         .json(&json!({"model": "mock/mock-model", "messages": [{"role": "user", "content": "hi"}]}))
         .send().await.unwrap();
     assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -4974,7 +5022,7 @@ async fn account_api_keys_track_separate_usage_costs_without_wallets() {
     let inference = |credential: &str| client.post(format!("{gw}/v1/chat/completions"))
         .bearer_auth(credential)
         .json(&json!({"model": "mock/mock-model", "messages": [{"role": "user", "content": "hi"}]}));
-    let failed = inference(&keys[0]).send().await.unwrap();
+    let failed = inference(laptop_key).send().await.unwrap();
     assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
     let health = client.get(format!("{gw}/health")).send().await.unwrap();
     assert_eq!(health.status(), StatusCode::SERVICE_UNAVAILABLE);

@@ -1,8 +1,8 @@
-import { useEffect, useState } from "react";
-import { RefreshCw, Trash2, Users } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { KeyRound, RefreshCw, Trash2, Users } from "lucide-react";
 import * as api from "../api";
 import type { AccountEntry, Config } from "../types";
-import { Card } from "./ui";
+import { Card, Field, Notice, Sheet } from "./ui";
 import { Input } from "./Input";
 import Select from "./Select";
 import { useT } from "../i18n";
@@ -24,6 +24,7 @@ export default function AccountSettings({ config, busy, setBusy, onChanged }: Pr
   const [group, setGroup] = useState("");
   const [message, setMessage] = useState("");
   const [resetting, setResetting] = useState<string | null>(null);
+  const [issuingFor, setIssuingFor] = useState<string | null>(null);
   const [newPassword, setNewPassword] = useState("");
   const [groups, setGroups] = useState<Record<string, string>>({});
   const revision = config?.revision ?? -1;
@@ -180,6 +181,16 @@ export default function AccountSettings({ config, busy, setBusy, onChanged }: Pr
                   <span className="setting-note">{t("accounts.hidden")}</span>
                 )}
                 <div className="token-actions">
+                  <button
+                    type="button"
+                    className="btn sm ghost"
+                    disabled={busy}
+                    aria-label={t("accounts.issueKeyFor", { name: account.name })}
+                    onClick={() => setIssuingFor(account.name)}
+                  >
+                    <KeyRound size={13} aria-hidden="true" />
+                    {t("accounts.issueKey")}
+                  </button>
                   {resetting === account.name ? (
                     <button
                       type="button"
@@ -269,6 +280,109 @@ export default function AccountSettings({ config, busy, setBusy, onChanged }: Pr
           </p>
         ) : null}
       </div>
+      {issuingFor !== null && (
+        <AccountKeySheet
+          account={issuingFor}
+          onClose={() => setIssuingFor(null)}
+          onIssued={onChanged}
+        />
+      )}
     </Card>
+  );
+}
+
+function AccountKeySheet({ account, onClose, onIssued }: {
+  account: string;
+  onClose: () => void;
+  onIssued: () => void;
+}) {
+  const t = useT();
+  const [name, setName] = useState("");
+  const [secret, setSecret] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const secretInput = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (secret) secretInput.current?.focus();
+  }, [secret]);
+
+  async function issueKey() {
+    if (busy || secret) return;
+    const trimmed = name.trim();
+    if (!/^[A-Za-z0-9_-]{1,40}$/.test(trimmed)) {
+      setError(t("accounts.keyNameHelp"));
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      const result = await api.post<{ name: string; token: string }>(
+        `/config/accounts/${encodeURIComponent(account)}/keys`,
+        { name: trimmed },
+      );
+      setSecret(result.token);
+      onIssued();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function copyKey() {
+    try {
+      await navigator.clipboard.writeText(secret);
+      setCopied(true);
+    } catch {
+      secretInput.current?.focus();
+      secretInput.current?.select();
+    }
+  }
+
+  return (
+    <Sheet
+      open
+      onClose={onClose}
+      title={t("accounts.issueKeyFor", { name: account })}
+      icon={<KeyRound size={16} aria-hidden="true" />}
+      busy={busy}
+      onSubmit={(event) => {
+        event.preventDefault();
+        void issueKey();
+      }}
+      footer={secret ? (
+        <>
+          <button type="button" className="btn primary" onClick={() => void copyKey()} aria-live="polite">
+            {t(copied ? "gw.copied" : "gw.copy")}
+          </button>
+          <button type="button" className="btn" onClick={onClose}>{t("add.close")}</button>
+        </>
+      ) : (
+        <>
+          <button type="submit" className="btn primary" disabled={busy}>
+            {t(busy ? "accounts.issuingKey" : "accounts.issueKey")}
+          </button>
+          <button type="button" className="btn" disabled={busy} onClick={onClose}>{t("common.cancel")}</button>
+        </>
+      )}
+    >
+      {secret ? (
+        <Field label={t("accounts.keySecret")} htmlFor="managed-account-key-secret">
+          <Input id="managed-account-key-secret" ref={secretInput} mono readOnly value={secret}
+            aria-describedby="managed-account-key-once" onFocus={(event) => event.currentTarget.select()} />
+          <p id="managed-account-key-once" className="help" role="status">{t("myKeys.saveSecret")}</p>
+        </Field>
+      ) : (
+        <Field label={t("accounts.keyName")} htmlFor="managed-account-key-name">
+          <Input id="managed-account-key-name" mono required maxLength={40} spellCheck={false}
+            value={name} disabled={busy} aria-describedby="managed-account-key-name-help"
+            onChange={(event) => setName(event.target.value)} />
+          <p id="managed-account-key-name-help" className="help">{t("accounts.keyNameHelp")}</p>
+        </Field>
+      )}
+      {error && <Notice tone="bad" live>{error}</Notice>}
+    </Sheet>
   );
 }

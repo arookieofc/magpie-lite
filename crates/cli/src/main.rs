@@ -175,6 +175,12 @@ enum TokenCommand {
 #[derive(Subcommand)]
 #[cfg(feature = "external")]
 enum AccountCommand {
+    /// Create the initial BaiZhi administrator if it does not already exist.
+    InitAdmin {
+        /// Read the initial password from stdin instead of prompting twice.
+        #[arg(long)]
+        password_stdin: bool,
+    },
     /// Create a password account, or update an existing one's role and password.
     Add {
         /// 1-40 ASCII letters, digits, '-', or '_'; the console's reserved
@@ -1033,6 +1039,36 @@ pub async fn main() -> Result<()> {
         Command::Account { command } => {
             let path = provider_path(&cli.config)?;
             match command {
+                AccountCommand::InitAdmin { password_stdin } => {
+                    let name = "BaiZhi";
+                    let cfg = Config::load_merged(&path)?;
+                    if let Some(account) = cfg.accounts.iter().find(|account| account.name == name) {
+                        anyhow::ensure!(
+                            account.role == Role::Admin,
+                            "account `{name}` already exists without the admin role"
+                        );
+                        println!("administrator account `{name}` already exists");
+                        return Ok(());
+                    }
+                    let password = read_new_password(password_stdin)?;
+                    let account = AccountConfig {
+                        name: name.to_owned(),
+                        password_hash: magpie_gateway::password::hash(&password)?,
+                        role: Role::Admin,
+                        ..Default::default()
+                    };
+                    let mut next = cfg.clone();
+                    next.accounts.push(account.clone());
+                    next.validate_accounts_complete()?;
+                    magpie_gateway::ConfigStore::new(cfg, Some(path))
+                        .update(move |config| {
+                            config.accounts.push(account);
+                            Ok(())
+                        })
+                        .await
+                        .map_err(|(_, message)| anyhow::anyhow!(message))?;
+                    println!("created administrator account `{name}`");
+                }
                 AccountCommand::Add {
                     name,
                     role,
@@ -1091,7 +1127,7 @@ pub async fn main() -> Result<()> {
                     let cfg = Config::load_merged(&path)?;
                     if cfg.accounts.is_empty() {
                         println!(
-                            "no password accounts; create one: magpie-external account add <name> --role admin"
+                            "no password accounts; initialize BaiZhi: magpie-external account init-admin"
                         );
                         return Ok(());
                     }

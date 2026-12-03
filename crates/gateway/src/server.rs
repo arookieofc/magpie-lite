@@ -155,6 +155,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/config/pricing", put(update_pricing))
         .route("/config/accounts", get(list_accounts).post(create_account))
         .route(
+            "/config/accounts/{name}/keys",
+            post(create_managed_account_key),
+        )
+        .route(
             "/config/accounts/{name}",
             put(update_account).delete(delete_account),
         );
@@ -819,7 +823,21 @@ async fn create_account_key(
     Extension(_session): Extension<SessionCredential>,
     Json(body): Json<AccountKeyBody>,
 ) -> Response {
-    let name = body.name.trim().to_owned();
+    issue_account_key(&state, principal.name, body.name).await
+}
+
+#[cfg(feature = "external")]
+async fn create_managed_account_key(
+    State(state): State<Arc<AppState>>,
+    Path(account): Path<String>,
+    Json(body): Json<AccountKeyBody>,
+) -> Response {
+    issue_account_key(&state, account, body.name).await
+}
+
+#[cfg(feature = "external")]
+async fn issue_account_key(state: &AppState, account: String, name: String) -> Response {
+    let name = name.trim().to_owned();
     let secret = match crate::auth::generate_secret() {
         Ok(secret) => secret,
         Err(error) => {
@@ -832,13 +850,20 @@ async fn create_account_key(
     };
     let key = crate::auth::TokenConfig {
         name: name.clone(),
-        account: principal.name,
+        account,
         token: secret.clone(),
         ..Default::default()
     };
     let result = state
         .config
         .update(move |config| {
+            if !config
+                .accounts
+                .iter()
+                .any(|account| account.name == key.account)
+            {
+                return Err((StatusCode::NOT_FOUND, "account not found".to_owned()));
+            }
             if config.tokens.iter().any(|token| token.name == key.name) {
                 return Err((
                     StatusCode::CONFLICT,
