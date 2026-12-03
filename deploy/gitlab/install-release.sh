@@ -10,7 +10,7 @@ staging="${3:?pass the incoming directory}"
 
 instance="${root##*/}"
 unit="magpie-external@${instance}.service"
-port="$(systemctl show --property=Environment --value "$unit" | sed -n 's/^MAGPIE_PORT=\([1-9][0-9]*\)$/\1/p')"
+port="$(systemctl show --property=Environment --value "$unit" | tr ' ' '\n' | sed -n 's/^MAGPIE_PORT=\([1-9][0-9]*\)$/\1/p' | tail -n 1)"
 if [[ -z "$port" ]]; then
     printf 'Set MAGPIE_PORT in %s before deploying.\n' "$unit" >&2
     exit 1

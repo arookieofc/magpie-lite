@@ -274,6 +274,25 @@ impl ProviderConfig {
                 "base URL must use HTTP or HTTPS without credentials, query, or fragment"
             );
         }
+        if let Some(host) = url.host_str() {
+            let stripped = host
+                .strip_prefix('[')
+                .and_then(|rest| rest.strip_suffix(']'))
+                .unwrap_or(host);
+            if let Ok(ip) = stripped.parse::<std::net::IpAddr>() {
+                let forbidden = match ip.to_canonical() {
+                    std::net::IpAddr::V4(v4) => v4.is_unspecified() || v4.is_link_local(),
+                    std::net::IpAddr::V6(v6) => {
+                        v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80
+                    }
+                };
+                if forbidden {
+                    anyhow::bail!(
+                        "base URL cannot target link-local or unspecified IP addresses"
+                    );
+                }
+            }
+        }
         let keys = if self.api_keys.is_empty() {
             vec![&self.api_key]
         } else {
@@ -2735,6 +2754,7 @@ impl Config {
     /// the newest credentials live; a second save heals stale metadata.
     pub fn save_merged(&self, path: &std::path::Path, revision: u64) -> anyhow::Result<()> {
         let (stripped, secrets) = self.split_secrets();
+        let secrets_path = crate::secrets::secrets_path_for(path);
         if secrets.token.is_empty()
             && secrets.admin_token.is_empty()
             && secrets.api_keys.is_empty()
@@ -2742,9 +2762,13 @@ impl Config {
             && secrets.password_hashes.is_empty()
         {
             stripped.save_with_revision(path, revision)?;
+            match std::fs::remove_file(&secrets_path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
             return Ok(());
         }
-        let secrets_path = crate::secrets::secrets_path_for(path);
         let machine = crate::secrets::machine_id().map_err(|error| {
             anyhow::anyhow!(
                 "cannot persist secrets beside {}: {error:#}; nothing was saved",
@@ -5435,6 +5459,25 @@ mod loop_guard_config_tests {
     }
 
     #[test]
+    fn save_merged_removes_secrets_blob_when_all_secrets_are_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        secretful_config().save_merged(&path, 1).unwrap();
+        let secrets_path = crate::secrets::secrets_path_for(&path);
+        assert!(secrets_path.exists());
+
+        let mut cleared = Config::default();
+        cleared.token.clear();
+        cleared.save_merged(&path, 2).unwrap();
+        assert!(!secrets_path.exists());
+
+        let reloaded = Config::load_merged(&path).unwrap();
+        assert!(reloaded.token.is_empty());
+        assert!(reloaded.tokens.is_empty());
+        assert!(reloaded.provider.is_empty());
+    }
+
+    #[test]
     fn named_tokens_validate_and_stay_secret_free_in_snapshots() {
         let mut config = Config::default();
         config.token = "gateway-token".into();
@@ -5994,5 +6037,35 @@ password = "short"
                 .contains_key("deepseek/deepseek-chat")
         );
         assert_eq!(external.pricing.multiplier_for("vip"), 0.9);
+    }
+
+    #[test]
+    fn provider_validate_blocks_link_local_and_unspecified_ips_but_allows_loopback_and_lan() {
+        for bad in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[fe80::1]/v1",
+            "http://[::ffff:169.254.169.254]/v1",
+            "http://0.0.0.0:8000/v1",
+        ] {
+            let provider: ProviderConfig = serde_json::from_value(serde_json::json!({
+                "id": "bad",
+                "protocol": "chat",
+                "base_url": bad,
+            }))
+            .unwrap();
+            assert!(provider.validate().is_err(), "{bad} should be rejected");
+        }
+        for good in [
+            "http://127.0.0.1:11434/v1",
+            "http://192.168.1.10:8000/v1",
+        ] {
+            let provider: ProviderConfig = serde_json::from_value(serde_json::json!({
+                "id": "good",
+                "protocol": "chat",
+                "base_url": good,
+            }))
+            .unwrap();
+            assert!(provider.validate().is_ok(), "{good} should be allowed");
+        }
     }
 }

@@ -110,11 +110,14 @@ async fn retrieve(
     let url = format!("{base}{path}");
 
     let mut last_status = StatusCode::BAD_GATEWAY;
-    let mut last_body: Vec<u8> = Vec::new();
-    for (index, api_key) in keys.iter().enumerate() {
-        let last = index + 1 == keys.len();
-        let result = tokio::time::timeout(
-            RETRIEVE_TIMEOUT,
+    let mut last_body: Option<Vec<u8>> = None;
+    let attempt_limit = keys.len().min(16);
+    for (index, api_key) in keys.iter().take(attempt_limit).enumerate() {
+        let last = index + 1 == attempt_limit;
+        last_body = None;
+        let deadline = tokio::time::Instant::now() + RETRIEVE_TIMEOUT;
+        let result = tokio::time::timeout_at(
+            deadline,
             send(&state.http, &provider, api_key, &url, &request),
         )
         .await;
@@ -122,7 +125,6 @@ async fn retrieve(
             Ok(Ok(response)) => response,
             Ok(Err(_)) | Err(_) => {
                 last_status = StatusCode::BAD_GATEWAY;
-                last_body = format!("could not reach {base}").into_bytes();
                 if last {
                     break;
                 }
@@ -137,17 +139,34 @@ async fn retrieve(
             last_status.as_u16(),
             401 | 402 | 403 | 429 | 500 | 502 | 503 | 504
         );
-        let bytes = match read_bounded(response).await {
-            Ok(bytes) => bytes,
-            Err(message) => return error(StatusCode::BAD_GATEWAY, &message),
+        let bytes = match tokio::time::timeout_at(deadline, read_bounded(response)).await {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(message)) => return error(StatusCode::BAD_GATEWAY, &message),
+            Err(_) => {
+                last_status = StatusCode::GATEWAY_TIMEOUT;
+                if last {
+                    break;
+                }
+                continue;
+            }
         };
         if retry && !last {
-            last_body = bytes;
+            last_body = Some(bytes);
             continue;
         }
         return reply(last_status, bytes);
     }
-    reply(last_status, last_body)
+    match last_body {
+        Some(body) => reply(last_status, body),
+        None => error(
+            last_status,
+            if last_status == StatusCode::GATEWAY_TIMEOUT {
+                "upstream provider timed out"
+            } else {
+                "could not reach upstream provider"
+            },
+        ),
+    }
 }
 
 fn reply(status: StatusCode, body: Vec<u8>) -> Response {

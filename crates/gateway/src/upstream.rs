@@ -15,6 +15,7 @@ use crate::maxoutput::apply_user_output;
 /// may run for a long while).
 pub fn http_client() -> anyhow::Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(15))
         .build()?)
 }

@@ -177,6 +177,34 @@ async fn authenticate(
     if request.uri().path() == "/health" {
         return next.run(request).await;
     }
+    #[cfg(not(feature = "external"))]
+    if state.config.load().token_is_public_default() {
+        let bad_host = request
+            .headers()
+            .get(header::HOST)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|host| !is_loopback_host(host));
+        let bad_origin = request
+            .headers()
+            .get(header::ORIGIN)
+            .is_some_and(|value| {
+                value
+                    .to_str()
+                    .ok()
+                    .and_then(|origin| reqwest::Url::parse(origin).ok())
+                    .and_then(|url| url.host_str().map(is_loopback_host))
+                    != Some(true)
+            });
+        if bad_host || bad_origin {
+            return err_response(
+                StatusCode::FORBIDDEN,
+                upstream::chat_error(
+                    StatusCode::FORBIDDEN,
+                    "requests with the default token must target loopback",
+                ),
+            );
+        }
+    }
     #[cfg(feature = "external")]
     if request.uri().path() == "/auth/login" && request.method() == Method::POST {
         let config = state.config.load();
@@ -235,8 +263,9 @@ async fn authenticate(
             && let Some(wire) = inference_wire(request.uri().path())
         {
             let config = state.config.load();
-            match ingress.inference(
+            match ingress.inference_for_account(
                 format!("{}/{}", principal.name, principal.api_key_name),
+                principal.name.clone(),
                 config.ingress.inference_rpm_per_key,
                 config.ingress.inference_concurrency_per_key,
             ) {
@@ -283,6 +312,36 @@ async fn authenticate(
         };
         err_response(StatusCode::UNAUTHORIZED, body)
     }
+}
+
+#[cfg(not(feature = "external"))]
+fn is_loopback_host(authority: &str) -> bool {
+    let authority = authority.trim();
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((inside, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if !tail.is_empty()
+            && !tail
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return false;
+        }
+        inside
+    } else if let Some((name, port)) = authority.rsplit_once(':') {
+        if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+            name
+        } else {
+            return false;
+        }
+    } else {
+        authority
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 #[cfg(feature = "external")]
@@ -818,12 +877,22 @@ struct AccountKeyBody {
 }
 
 #[cfg(feature = "external")]
+const MAX_KEYS_PER_ACCOUNT: usize = 20;
+
+#[cfg(feature = "external")]
 async fn create_account_key(
     State(state): State<Arc<AppState>>,
+    Extension(ingress): Extension<Arc<crate::ingress::Ingress>>,
     Extension(principal): Extension<Principal>,
     Extension(_session): Extension<SessionCredential>,
     Json(body): Json<AccountKeyBody>,
 ) -> Response {
+    let _permit = match ingress.key_op(principal.name.clone()) {
+        Ok(permit) => permit,
+        Err(seconds) => {
+            return ingress_rejected(CHAT_ERROR_WIRE, "too many API key operations", seconds);
+        }
+    };
     issue_account_key(&state, principal.name, body.name).await
 }
 
@@ -865,10 +934,24 @@ async fn issue_account_key(state: &AppState, account: String, name: String) -> R
             {
                 return Err((StatusCode::NOT_FOUND, "account not found".to_owned()));
             }
-            if config.tokens.iter().any(|token| token.name == key.name) {
+            if config
+                .tokens
+                .iter()
+                .filter(|token| token.account == key.account)
+                .count()
+                >= MAX_KEYS_PER_ACCOUNT
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "account API key limit reached".to_owned(),
+                ));
+            }
+            if config.tokens.iter().any(|token| token.name == key.name)
+                || config.accounts.iter().any(|account| account.name == key.name)
+            {
                 return Err((
                     StatusCode::CONFLICT,
-                    "API key name already exists".to_owned(),
+                    "API key name is unavailable".to_owned(),
                 ));
             }
             config.tokens.push(key);
@@ -891,10 +974,17 @@ async fn issue_account_key(state: &AppState, account: String, name: String) -> R
 #[cfg(feature = "external")]
 async fn delete_account_key(
     State(state): State<Arc<AppState>>,
+    Extension(ingress): Extension<Arc<crate::ingress::Ingress>>,
     Extension(principal): Extension<Principal>,
     Extension(_session): Extension<SessionCredential>,
     Path(name): Path<String>,
 ) -> Response {
+    let _permit = match ingress.key_op(principal.name.clone()) {
+        Ok(permit) => permit,
+        Err(seconds) => {
+            return ingress_rejected(CHAT_ERROR_WIRE, "too many API key operations", seconds);
+        }
+    };
     let result = state
         .config
         .update(move |config| {
@@ -4076,7 +4166,7 @@ async fn send_with_fallback(
                         } else {
                             0
                         });
-                    let clock = StreamClock::new(
+                    let mut clock = StreamClock::new(
                         if creq.stream {
                             config.stream_first_content_timeout_ms
                         } else {
@@ -4200,19 +4290,16 @@ async fn send_with_fallback(
                             .to_ascii_lowercase();
                         let streamed = creq.stream && content_type.contains("text/event-stream");
                         if !creq.stream || !streamed {
-                            let value: Value = match resp.json().await {
+                            let value: Value = match read_bounded_json(resp, &mut clock).await {
                                 Ok(value) => value,
-                                Err(error) => {
+                                Err(message) => {
                                     tracker.record_attempt(
                                         &route.provider.id,
                                         *key_slot,
                                         "bad_upstream_body",
                                     );
                                     return Err((
-                                        ProxyFailure::new(
-                                            StatusCode::BAD_GATEWAY,
-                                            format!("bad upstream body: {error}"),
-                                        ),
+                                        ProxyFailure::new(StatusCode::BAD_GATEWAY, message),
                                         candidate,
                                         decision.clone(),
                                     ));
@@ -4461,7 +4548,7 @@ async fn send_with_fallback(
                                 let floor = replan_pause(rounds);
                                 let pause =
                                     floor.max(quota_cooldown(&headers, Some(&failure.body), floor));
-                                if now + pause <= start + patience
+                                if pause <= patience.saturating_sub(now.saturating_duration_since(start))
                                     && !liveness.responses_quiet.too_quiet_after(pause)
                                 {
                                     tracker.note_replan(pause.as_millis().min(u64::MAX as u128) as u64);
@@ -4753,7 +4840,7 @@ async fn send_with_fallback(
                         let start = *wait_from.get_or_insert(now);
                         let floor = replan_pause(rounds);
                         let pause = floor.max(quota_cooldown(&headers, Some(&error.body), floor));
-                        if now + pause <= start + patience
+                        if pause <= patience.saturating_sub(now.saturating_duration_since(start))
                             && !liveness.responses_quiet.too_quiet_after(pause)
                         {
                             tracker.note_replan(pause.as_millis().min(u64::MAX as u128) as u64);
@@ -5370,7 +5457,7 @@ pub(crate) async fn proxy_parsed(
             Err((response, candidate, decision)) => {
                 tracker.set_route(&candidate.provider.id, &candidate.model, candidate.key_slot);
                 tracker.set_base_url(&candidate.provider.base_url);
-                tracker.finish(response.history_status(), &Usage::default());
+                tracker.finish_async(response.history_status(), &Usage::default()).await;
                 // `affine` counted this conversation while its first request
                 // was out. A failed request has no stream to own the guard, so
                 // end that count here or it would hold a seat until expiry.
@@ -5420,7 +5507,7 @@ pub(crate) async fn proxy_parsed(
                         &tracker.total_usage(),
                     );
                 }
-                tracker.finish("ok", &Usage::default());
+                tracker.finish_async("ok", &Usage::default()).await;
                 #[cfg(feature = "external")]
                 if tracker.audit_commit_failed() {
                     return Err(ProxyFailure::new(StatusCode::SERVICE_UNAVAILABLE, "usage audit unavailable"));
@@ -5500,10 +5587,7 @@ pub(crate) async fn proxy_parsed(
             let mut usage_since_retry = false;
             let empty_limit = if group_plan.is_some() { 1 } else { 2 };
             let mut emitted_answer = false;
-            let reask_owed = reask_allowed && empty_retries < empty_limit;
-            if !can_continue && rule_group.is_none() && !reask_owed {
-                creq = None;
-            }
+            let _reask_owed = reask_allowed && empty_retries < empty_limit;
             'attempt: loop {
                 while let Some(item) = events.next().await {
                     let mut event = item.event;
@@ -5610,7 +5694,7 @@ pub(crate) async fn proxy_parsed(
                                 } else {
                                     message
                                 };
-                                tracker.finish("upstream_stream_error", &Usage::default());
+                                tracker.finish_async("upstream_stream_error", &Usage::default()).await;
                                 let error = StreamEvent::Error {
                                     message,
                                     code: None,
@@ -5646,12 +5730,20 @@ pub(crate) async fn proxy_parsed(
                     }
                     cont.add(&event);
 
-                    let retry_reasoning = item.loop_reasoning && !item.no_continuation && !reasoning_reasked && !emitted_answer;
-                    let retry_empty = reask_allowed && item.failure.as_ref().is_some_and(|f| f.kind == FailureKind::EmptyReply)
-                        && empty_retries < empty_limit && !emitted_answer;
+                    let retry_reasoning = creq.is_some()
+                        && item.loop_reasoning
+                        && !item.no_continuation
+                        && !reasoning_reasked
+                        && !emitted_answer;
+                    let retry_empty = creq.is_some()
+                        && reask_allowed
+                        && item.failure.as_ref().is_some_and(|f| f.kind == FailureKind::EmptyReply)
+                        && empty_retries < empty_limit
+                        && !emitted_answer;
                     let retry_pause = Duration::from_secs(if retry_empty { 1 << empty_retries } else { 1 });
                     if (retry_reasoning || retry_empty)
                         && !liveness.responses_quiet.too_quiet_after(retry_pause)
+                        && let Some(reask_req) = creq.as_ref()
                     {
                         // Preserve any reasoning already sent; replace only the
                         // internally classified terminal with a bounded
@@ -5670,7 +5762,7 @@ pub(crate) async fn proxy_parsed(
                         match reask_stream(
                             &state,
                             &config,
-                            creq.as_ref().expect("creq retained for reask"),
+                            reask_req,
                             &reask_candidate,
                             &mut tracker,
                             &liveness,
@@ -5683,7 +5775,7 @@ pub(crate) async fn proxy_parsed(
                                 continue 'attempt;
                             }
                             Err(message) => {
-                                tracker.finish("upstream_stream_error", &Usage::default());
+                                tracker.finish_async("upstream_stream_error", &Usage::default()).await;
                                 let error = StreamEvent::Error {
                                     message,
                                     code: None,
@@ -5750,7 +5842,7 @@ pub(crate) async fn proxy_parsed(
                                 .affinity
                                 .unanswered(&decision.key, &reask_candidate.who);
                         }
-                        tracker.finish(status, &Usage::default());
+                        tracker.finish_async(status, &Usage::default()).await;
                         #[cfg(feature = "external")]
                         if tracker.audit_commit_failed() {
                             let error = StreamEvent::Error {
@@ -5777,7 +5869,7 @@ pub(crate) async fn proxy_parsed(
                 // A well-formed upstream stream always emits Done or Error;
                 // keep the existing cancellation/accounting behavior if it
                 // closes unexpectedly.
-                tracker.finish("upstream_stream_error", &Usage::default());
+                tracker.finish_async("upstream_stream_error", &Usage::default()).await;
                 return;
             }
         };
@@ -5787,6 +5879,37 @@ pub(crate) async fn proxy_parsed(
         Some(keepalive) => keepalive_response(execute, keepalive, wire, model).await,
         None => execute.await.unwrap_or_else(|error| error.response(wire)),
     }
+}
+
+const MAX_UPSTREAM_JSON_BYTES: usize = 32 * 1024 * 1024;
+const NON_STREAM_BODY_TIMEOUT: Duration = Duration::from_secs(300);
+
+async fn read_bounded_json(
+    mut resp: reqwest::Response,
+    clock: &mut StreamClock,
+) -> Result<Value, String> {
+    if resp
+        .content_length()
+        .is_some_and(|length| length > MAX_UPSTREAM_JSON_BYTES as u64)
+    {
+        return Err("upstream response exceeded the 32 MiB body limit".to_owned());
+    }
+    let deadline = tokio::time::Instant::now() + NON_STREAM_BODY_TIMEOUT;
+    let mut bytes = Vec::new();
+    loop {
+        let chunk = match tokio::time::timeout_at(deadline, clock.chunk(resp.chunk())).await {
+            Ok(Ok(Ok(Some(chunk)))) => chunk,
+            Ok(Ok(Ok(None))) => break,
+            Ok(Ok(Err(error))) => return Err(format!("bad upstream body: {error}")),
+            Ok(Err(timeout)) => return Err(timeout.message().to_owned()),
+            Err(_) => return Err("upstream response body timed out".to_owned()),
+        };
+        if bytes.len() + chunk.len() > MAX_UPSTREAM_JSON_BYTES {
+            return Err("upstream response exceeded the 32 MiB body limit".to_owned());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|error| format!("bad upstream body: {error}"))
 }
 
 /// Answer a cross-turn tool loop in the agent's own dialect without asking

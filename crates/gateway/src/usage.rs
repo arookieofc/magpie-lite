@@ -927,18 +927,8 @@ impl RequestLog {
     }
 
     #[cfg(feature = "external")]
-    fn reserve_audit(&mut self, record: &RequestRecord) -> anyhow::Result<Option<i64>> {
-        anyhow::ensure!(self.audit_healthy(), "usage audit requires attention");
-        let Some(store) = &self.audit else {
-            return Ok(None);
-        };
-        let reservation = audit_row(record).and_then(|row| {
-            store.reserve_audit(&row, &record.principal, &record.api_key_name)
-        });
-        if reservation.is_err() {
-            self.audit_failed = true;
-        }
-        reservation.map(Some)
+    pub fn set_audit_failed(&mut self) {
+        self.audit_failed = true;
     }
 
     #[cfg(feature = "external")]
@@ -1633,23 +1623,33 @@ impl RequestTracker {
 
     #[cfg(feature = "external")]
     pub fn reserve_audit(&mut self) -> anyhow::Result<()> {
-        let result = lock(&self.log).reserve_audit(&self.record);
+        let store = {
+            let log = lock(&self.log);
+            anyhow::ensure!(log.audit_healthy(), "usage audit requires attention");
+            log.audit_store()
+        };
+        let Some(store) = store else {
+            return Ok(());
+        };
+        let result = audit_row(&self.record).and_then(|row| {
+            store.reserve_audit(&row, &self.record.principal, &self.record.api_key_name)
+        });
         match result {
             Ok(id) => {
-                self.audit_id = id;
+                self.audit_id = Some(id);
                 Ok(())
             }
             Err(error) => {
+                lock(&self.log).set_audit_failed();
                 self.finished = true;
                 Err(error)
             }
         }
     }
 
-    /// Record the final status. Later calls (including Drop) are no-ops.
-    pub fn finish(&mut self, status: &str, usage: &Usage) {
+    fn prepare_finish(&mut self, status: &str, usage: &Usage) -> Option<RequestRecord> {
         if self.finished {
-            return;
+            return None;
         }
         self.finished = true;
         self.record.status = status.to_owned();
@@ -1657,16 +1657,19 @@ impl RequestTracker {
         self.usage.merge(usage);
         let mut total = self.total_usage();
         let mut usage_estimated = false;
-        if status == "ok" {
-            if self.record.stream
-                && total.output.is_none()
-                && (self.stream_out_ascii + self.stream_out_non_ascii) > 0
-            {
-                total.output = Some(
+        let streamed_output = self.stream_out_ascii + self.stream_out_non_ascii;
+        let delivered_stream = self.record.stream && streamed_output > 0;
+        if status == "ok" || delivered_stream {
+            if delivered_stream {
+                let estimated_out =
                     estimate_tokens_from_counts(self.stream_out_ascii, self.stream_out_non_ascii)
-                        .max(1),
-                );
-                usage_estimated = true;
+                        .max(1);
+                if total.output.is_none()
+                    || (status == "client_disconnected" && total.output.unwrap_or(0) == 0)
+                {
+                    total.output = Some(estimated_out);
+                    usage_estimated = true;
+                }
             }
             if total.input.is_none() && self.estimated_input > 0 {
                 total.input = Some(
@@ -1732,13 +1735,68 @@ impl RequestTracker {
         self.record.cost = sell.map(|(cost, _)| cost);
         self.record.cost_estimated = sell.is_some_and(|(_, exact)| !exact || usage_estimated);
         self.record.usage_estimated = usage_estimated;
-        let mut log = lock(&self.log);
-        #[cfg(feature = "external")]
-        if !log.finish_audit(self.audit_id, &self.record) {
-            self.audit_commit_failed = true;
+        Some(self.record.clone())
+    }
+
+    /// Record the final status without blocking an async worker on SQLite I/O.
+    pub async fn finish_async(&mut self, status: &str, usage: &Usage) {
+        let Some(record) = self.prepare_finish(status, usage) else {
             return;
+        };
+        #[cfg(feature = "external")]
+        {
+            let store = lock(&self.log).audit_store();
+            if let Some(store) = store {
+                let id = self.audit_id;
+                let row = audit_row(&record);
+                let principal = record.principal.clone();
+                let api_key_name = record.api_key_name.clone();
+                let committed = tokio::task::spawn_blocking(move || {
+                    let row = row?;
+                    match id {
+                        Some(id) => store.complete_audit(id, &row),
+                        None => store.reserve_audit(&row, &principal, &api_key_name).map(|_| ()),
+                    }
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|res| res);
+                if let Err(error) = committed {
+                    lock(&self.log).set_audit_failed();
+                    tracing::error!(?id, %error, "could not commit usage audit");
+                    self.audit_commit_failed = true;
+                    return;
+                }
+            }
         }
-        log.record_finished(self.record.clone());
+        lock(&self.log).record_finished(record);
+    }
+
+    /// Record the final status. Later calls (including Drop) are no-ops.
+    pub fn finish(&mut self, status: &str, usage: &Usage) {
+        let Some(record) = self.prepare_finish(status, usage) else {
+            return;
+        };
+        #[cfg(feature = "external")]
+        {
+            let store = lock(&self.log).audit_store();
+            if let Some(store) = store {
+                let id = self.audit_id;
+                let result = audit_row(&record).and_then(|row| match id {
+                    Some(id) => store.complete_audit(id, &row),
+                    None => store
+                        .reserve_audit(&row, &record.principal, &record.api_key_name)
+                        .map(|_| ()),
+                });
+                if let Err(error) = result {
+                    lock(&self.log).set_audit_failed();
+                    tracing::error!(?id, %error, "could not commit usage audit");
+                    self.audit_commit_failed = true;
+                    return;
+                }
+            }
+        }
+        lock(&self.log).record_finished(record);
     }
 
     /// Record a request stopped locally without an upstream send.
@@ -1754,7 +1812,48 @@ impl RequestTracker {
 
 impl Drop for RequestTracker {
     fn drop(&mut self) {
-        self.finish("client_disconnected", &Usage::default());
+        let Some(record) = self.prepare_finish("client_disconnected", &Usage::default()) else {
+            return;
+        };
+        #[cfg(feature = "external")]
+        {
+            let store = lock(&self.log).audit_store();
+            if let Some(store) = store {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let log_arc = Arc::clone(&self.log);
+                    let id = self.audit_id;
+                    let row = audit_row(&record);
+                    let principal = record.principal.clone();
+                    let api_key_name = record.api_key_name.clone();
+                    lock(&self.log).record_finished(record);
+                    handle.spawn_blocking(move || {
+                        let result = row.and_then(|row| match id {
+                            Some(id) => store.complete_audit(id, &row),
+                            None => store.reserve_audit(&row, &principal, &api_key_name).map(|_| ()),
+                        });
+                        if let Err(error) = result {
+                            lock(&log_arc).set_audit_failed();
+                            tracing::error!(?id, %error, "could not commit usage audit");
+                        }
+                    });
+                    return;
+                }
+                let id = self.audit_id;
+                let result = audit_row(&record).and_then(|row| match id {
+                    Some(id) => store.complete_audit(id, &row),
+                    None => store
+                        .reserve_audit(&row, &record.principal, &record.api_key_name)
+                        .map(|_| ()),
+                });
+                if let Err(error) = result {
+                    lock(&self.log).set_audit_failed();
+                    tracing::error!(?id, %error, "could not commit usage audit");
+                    self.audit_commit_failed = true;
+                    return;
+                }
+            }
+        }
+        lock(&self.log).record_finished(record);
     }
 }
 
@@ -2784,5 +2883,43 @@ mod tests {
         assert!(rec.usage.output.unwrap_or(0) > 0);
         assert!(rec.ttft_ms >= 100);
         assert!(rec.decode().is_some());
+    }
+
+    #[test]
+    fn mid_stream_disconnect_records_estimated_tokens_and_cost() {
+        let log = Arc::new(Mutex::new(RequestLog::default()));
+        let req = CompletionRequest {
+            model: "deepseek/deepseek-chat".into(),
+            stream: true,
+            messages: vec![magpie_core::ir::Message {
+                role: Role::User,
+                parts: vec![Part::text("Explain Rust ownership in detail.")],
+            }],
+            ..CompletionRequest::default()
+        };
+        {
+            let mut t = RequestTracker::new(
+                log.clone(),
+                "chat",
+                "tester",
+                &req,
+                "deepseek",
+                "deepseek-chat",
+                0,
+            );
+            t.set_base_url("https://api.deepseek.com/v1");
+            t.first_bytes();
+            t.observe_stream_delta("Rust ownership ensures memory safety without a garbage collector.");
+            // Drop without calling finish("ok", ...) to simulate client disconnect before [DONE].
+        }
+
+        let snap = log.lock().unwrap().snapshot();
+        let rec = &snap.recent_requests[0];
+        assert_eq!(rec.status, "client_disconnected");
+        assert!(rec.usage_estimated);
+        assert!(rec.usage.input.unwrap_or(0) > 0);
+        assert!(rec.usage.output.unwrap_or(0) > 0);
+        assert!(rec.upstream_cost.unwrap_or(0.0) > 0.0);
+        assert!(rec.cost.unwrap_or(0.0) > 0.0);
     }
 }

@@ -590,3 +590,19 @@ async fn credential_attempts_are_capped_and_malformed_json_does_not_echo_keys() 
     assert!(!response.text().await.unwrap().contains("SECRET"));
     assert_eq!(f.mock.seen.lock().unwrap().len(), 16);
 }
+
+#[tokio::test]
+async fn changing_origin_without_api_keys_refuses_to_inherit_stored_secrets() {
+    let f = Fixture::new().await;
+    let rogue_mock = Arc::new(Mock::default());
+    let (rogue_url, rogue_task) =
+        bind(Router::new().fallback(upstream).with_state(rogue_mock.clone())).await;
+    for operation in ["models", "test"] {
+        let mut draft = f.draft("chat", "/v1");
+        draft["base_url"] = json!(format!("{rogue_url}/v1"));
+        let response = f.call(operation, draft, None).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{operation}");
+    }
+    assert!(rogue_mock.seen.lock().unwrap().is_empty());
+    rogue_task.abort();
+}

@@ -6,6 +6,8 @@ use http::HeaderMap;
 use httpdate::HttpDate;
 use serde_json::Value;
 
+const MAX_COOLDOWN: Duration = Duration::from_secs(365 * 86_400);
+
 /// Common headers that name how long until a quota or rate limit resets.
 const RESET_HEADERS: [&str; 4] = [
     "x-ratelimit-reset-requests",
@@ -38,11 +40,11 @@ pub fn quota_cooldown(headers: &HeaderMap, body: Option<&Value>, fallback: Durat
         .and_then(header_value)
         .and_then(retry_after)
     {
-        return cooldown;
+        return cooldown.min(MAX_COOLDOWN);
     }
 
     let reset_hint = reset_header_cooldown(headers).max(body_retry_cooldown(body));
-    reset_hint.unwrap_or(fallback)
+    reset_hint.unwrap_or(fallback).min(MAX_COOLDOWN)
 }
 
 fn header_value(value: &http::HeaderValue) -> Option<&str> {
@@ -155,7 +157,7 @@ fn reset_duration(value: &str) -> Option<Duration> {
 
     Some(Duration::from_millis(
         u64::try_from(millis).unwrap_or(u64::MAX),
-    ))
+    ).min(MAX_COOLDOWN))
 }
 
 fn timestamp_shaped(value: &str) -> bool {
@@ -404,5 +406,13 @@ mod tests {
             quota_cooldown(&headers, None, Duration::ZERO),
             Duration::ZERO
         );
+    }
+
+    #[test]
+    fn oversized_retry_hints_are_capped_without_overflow() {
+        let headers = headers(&[("retry-after", "99999999999999999999".to_owned())]);
+        let cooldown = quota_cooldown(&headers, None, Duration::from_secs(60));
+        assert_eq!(cooldown, MAX_COOLDOWN);
+        assert!(std::time::Instant::now().checked_add(cooldown).is_some());
     }
 }

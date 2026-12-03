@@ -15,16 +15,16 @@ manual and use the external archive built by the same pipeline.
 ## Provision one deployment instance
 
 Install `magpie-external@.service` in `/etc/systemd/system/`. Create a dedicated
-unprivileged `magpie` runtime account and a separate SSH deploy account. For
-staging, use instance name `magpie-external-staging`. For production, use
-`magpie-external`. On a shared host, assign each instance a unique loopback
-port with a systemd drop-in containing `[Service]` and
+unprivileged runtime account named after the instance (`<instance>`, e.g.
+`magpie-external-staging` for staging and `magpie-external` for production)
+and a separate SSH deploy account. On a shared host, assign each instance a
+unique loopback port with a systemd drop-in containing `[Service]` and
 `Environment=MAGPIE_PORT=3428` or another free port. Reload systemd after
 installing the unit and its drop-ins.
 
 - Make `/opt/<instance>` writable by the deploy account and readable by the
   runtime and reverse proxy accounts.
-- Create `/var/lib/<instance>` with owner `magpie:magpie` and mode `0700`.
+- Create `/var/lib/<instance>` with owner `<instance>:<instance>` and mode `0700`.
   Copy `config.external.example.toml` to `config.toml` in that directory and
   configure the upstream providers. Leave the gateway token fields empty for
   an account-based installation.
@@ -41,7 +41,7 @@ After the first release is installed, run the following on the host with
 at the hidden prompts. Rerunning the command preserves the current password.
 
 ```sh
-sudo -u magpie "/opt/$instance/current/bin/magpie-external" \
+sudo -u "$instance" "/opt/$instance/current/bin/magpie-external" \
   --config "/var/lib/$instance/config.toml" account init-admin
 ```
 

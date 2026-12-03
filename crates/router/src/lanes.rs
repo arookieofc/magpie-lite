@@ -48,7 +48,8 @@ pub struct Lanes {
 struct Lane {
     limit: u32,
     busy: usize,
-    queue: VecDeque<oneshot::Sender<()>>,
+    next_id: u64,
+    queue: VecDeque<(u64, oneshot::Sender<()>)>,
 }
 
 /// A held slot. Dropping it releases the slot and lets the next waiter go,
@@ -56,10 +57,14 @@ struct Lane {
 pub struct LaneGuard {
     lanes: Arc<Mutex<HashMap<String, Lane>>>,
     who: String,
+    armed: bool,
 }
 
 impl Drop for LaneGuard {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         let mut map = self.lanes.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(lane) = map.get_mut(&self.who) {
             lane.busy = lane.busy.saturating_sub(1);
@@ -71,10 +76,37 @@ impl Drop for LaneGuard {
     }
 }
 
+struct LaneWaitGuard {
+    lanes: Arc<Mutex<HashMap<String, Lane>>>,
+    who: String,
+    id: u64,
+    armed: bool,
+}
+
+impl Drop for LaneWaitGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut map = self.lanes.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(lane) = map.get_mut(&self.who) {
+            if let Some(pos) = lane.queue.iter().position(|(id, _)| *id == self.id) {
+                lane.queue.remove(pos);
+            } else {
+                lane.busy = lane.busy.saturating_sub(1);
+                grant(lane);
+            }
+            if lane.busy == 0 && lane.queue.is_empty() {
+                map.remove(&self.who);
+            }
+        }
+    }
+}
+
 /// Grant queued waiters while there is room.
 fn grant(lane: &mut Lane) {
     while !lane.queue.is_empty() && (lane.limit == 0 || lane.busy < lane.limit as usize) {
-        let Some(tx) = lane.queue.pop_front() else {
+        let Some((_id, tx)) = lane.queue.pop_front() else {
             break;
         };
         if tx.send(()).is_ok() {
@@ -122,13 +154,15 @@ impl Lanes {
             return Ok(LaneGuard {
                 lanes: self.inner.clone(),
                 who: who.to_owned(),
+                armed: false,
             });
         }
-        let rx = {
+        let (rx, id) = {
             let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             let lane = map.entry(who.to_owned()).or_insert_with(|| Lane {
                 limit,
                 busy: 0,
+                next_id: 0,
                 queue: VecDeque::new(),
             });
             lane.limit = limit;
@@ -138,14 +172,23 @@ impl Lanes {
                 return Ok(LaneGuard {
                     lanes: self.inner.clone(),
                     who: who.to_owned(),
+                    armed: true,
                 });
             }
             if queue > 0 && lane.queue.len() >= queue as usize {
                 return Err(LaneError::Full);
             }
             let (tx, rx) = oneshot::channel();
-            lane.queue.push_back(tx);
-            rx
+            let id = lane.next_id;
+            lane.next_id = lane.next_id.wrapping_add(1);
+            lane.queue.push_back((id, tx));
+            (rx, id)
+        };
+        let mut wait_guard = LaneWaitGuard {
+            lanes: self.inner.clone(),
+            who: who.to_owned(),
+            id,
+            armed: true,
         };
         let sent = if wait > Duration::ZERO {
             match timeout(wait, rx).await {
@@ -160,14 +203,15 @@ impl Lanes {
             }
         };
         match sent {
-            Ok(()) => Ok(LaneGuard {
-                lanes: self.inner.clone(),
-                who: who.to_owned(),
-            }),
-            Err(e) => {
-                self.remove_waiter(who);
-                Err(e)
+            Ok(()) => {
+                wait_guard.armed = false;
+                Ok(LaneGuard {
+                    lanes: self.inner.clone(),
+                    who: who.to_owned(),
+                    armed: true,
+                })
             }
+            Err(e) => Err(e),
         }
     }
 
@@ -191,37 +235,6 @@ impl Lanes {
         map.iter()
             .map(|(who, lane)| (who.clone(), lane.busy, lane.queue.len(), lane.limit))
             .collect()
-    }
-
-    /// Drop the first still-waiting request of `who`, if any. Called when a
-    /// queued waiter's receiver is gone (dropped future, or its timeout
-    /// fired): the slot it may already have been granted is given on.
-    fn remove_waiter(&self, who: &str) {
-        let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(lane) = map.get_mut(who) {
-            // Find the first waiter whose sender can still fire (the one
-            // that timed out has a dead receiver). If none, a grant already
-            // went through: the busy count is given back and the next
-            // waiter let in.
-            let mut refunded = false;
-            for _ in 0..lane.queue.len() {
-                let tx = lane.queue.pop_front().unwrap();
-                if tx.is_closed() {
-                    refunded = true;
-                    break;
-                }
-                lane.queue.push_back(tx);
-            }
-            if refunded {
-                lane.busy = lane.busy.saturating_sub(1);
-            } else if lane.busy > 0 {
-                lane.busy -= 1;
-            }
-            grant(lane);
-            if lane.busy == 0 && lane.queue.is_empty() {
-                map.remove(who);
-            }
-        }
     }
 }
 
@@ -470,5 +483,87 @@ mod tests {
         // The minute is still full from the first request, which ran its
         // course; only the gone waiter's place went back.
         assert!(!rpms.free("who", 1));
+    }
+
+    #[tokio::test]
+    async fn lane_waiter_timeout_and_cancellation_do_not_underflow_busy_or_break_fifo() {
+        let lanes = Lanes::default();
+        let hold = lanes.take("k", 1, 0, Duration::ZERO).await.unwrap();
+        assert_eq!(lanes.snapshot(), vec![("k".to_owned(), 1, 0, 1)]);
+
+        // Waiter 1 times out: active `hold` slot must stay busy == 1.
+        let timed_out = lanes.take("k", 1, 0, Duration::from_millis(20)).await;
+        assert!(matches!(timed_out, Err(LaneError::Waited)));
+        assert_eq!(lanes.snapshot(), vec![("k".to_owned(), 1, 0, 1)]);
+
+        // Enqueue waiter A, waiter B (cancelled), waiter C; check FIFO A then C.
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (a_tx, a_rx) = tokio::sync::oneshot::channel();
+        let ta = tokio::spawn({
+            let lanes = lanes.clone();
+            let order = order.clone();
+            async move {
+                let _g = lanes.take("k", 1, 0, Duration::from_secs(5)).await.unwrap();
+                order.lock().unwrap().push("A");
+                let _ = a_tx.send(());
+            }
+        });
+        for _ in 0..1000 {
+            if lanes.snapshot().first().is_some_and(|s| s.2 == 1) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let tb = tokio::spawn({
+            let lanes = lanes.clone();
+            let order = order.clone();
+            async move {
+                let _g = lanes.take("k", 1, 0, Duration::from_secs(5)).await.unwrap();
+                order.lock().unwrap().push("B");
+            }
+        });
+        for _ in 0..1000 {
+            if lanes.snapshot().first().is_some_and(|s| s.2 == 2) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let tc = tokio::spawn({
+            let lanes = lanes.clone();
+            let order = order.clone();
+            async move {
+                let _g = lanes.take("k", 1, 0, Duration::from_secs(5)).await.unwrap();
+                order.lock().unwrap().push("C");
+            }
+        });
+        for _ in 0..1000 {
+            if lanes.snapshot().first().is_some_and(|s| s.2 == 3) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        // Cancel waiter B while still queued.
+        tb.abort();
+        let _ = tb.await;
+        for _ in 0..1000 {
+            if lanes.snapshot().first().is_some_and(|s| s.2 == 2) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(lanes.snapshot(), vec![("k".to_owned(), 1, 2, 1)]);
+
+        // Dropping a limit == 0 guard must not touch an active lane's busy count.
+        let unlimited = lanes.take("k", 0, 0, Duration::ZERO).await.unwrap();
+        drop(unlimited);
+        assert_eq!(lanes.snapshot(), vec![("k".to_owned(), 1, 2, 1)]);
+
+        drop(hold);
+        let _ = a_rx.await;
+        ta.await.unwrap();
+        tc.await.unwrap();
+        assert_eq!(*order.lock().unwrap(), vec!["A", "C"]);
+        assert!(lanes.snapshot().is_empty());
     }
 }

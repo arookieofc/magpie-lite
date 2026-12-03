@@ -35,6 +35,53 @@ async fn non_loopback_bind_refuses_the_default_token() {
     assert!(error.to_string().contains("token"), "{error}");
 }
 
+#[cfg(not(feature = "external"))]
+#[tokio::test]
+async fn default_token_rejects_non_loopback_host_and_origin() {
+    let state = Arc::new(AppState {
+        config: ConfigStore::new(Config::default(), None),
+        http: magpie_gateway::upstream::http_client().unwrap(),
+        requests: Arc::new(Mutex::new(magpie_gateway::usage::RequestLog::default())),
+        key_rotation: Default::default(),
+        affinity: Default::default(),
+        lanes: Default::default(),
+        rpms: Default::default(),
+    });
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    let bad_host = client
+        .get(format!("{base}/config"))
+        .header("host", "evil.example:3426")
+        .bearer_auth("magpie-lite")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_host.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let bad_origin = client
+        .get(format!("{base}/config"))
+        .header("origin", "https://evil.example")
+        .bearer_auth("magpie-lite")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let loopback = client
+        .get(format!("{base}/config"))
+        .header("origin", "http://127.0.0.1:5173")
+        .bearer_auth("magpie-lite")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(loopback.status(), reqwest::StatusCode::OK);
+    task.abort();
+}
+
 /// With an admin token configured, the gateway token still serves
 /// requests but sees only the sell layer; the admin token sees both.
 #[tokio::test]
@@ -5085,4 +5132,121 @@ async fn account_api_keys_track_separate_usage_costs_without_wallets() {
     let stopped = inference(admin_token).send().await.unwrap();
     assert_eq!(stopped.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(last_request.lock().unwrap().is_none());
+}
+
+#[cfg(feature = "external")]
+#[tokio::test]
+async fn account_key_issuance_prevents_enumeration_and_caps_keys_per_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let db = magpie_store::default_db_path(&path);
+    let config = Config {
+        port: 0,
+        token: String::new(),
+        admin_token: String::new(),
+        accounts: vec![password_admin()],
+        ..Config::default()
+    };
+    config.save_merged(&path, 1).unwrap();
+    let store = Arc::new(magpie_store::Store::open_audit(&db).unwrap());
+    let state = Arc::new(AppState {
+        config: ConfigStore::new(config, Some(path)),
+        http: magpie_gateway::upstream::http_client().unwrap(),
+        requests: Arc::new(Mutex::new(
+            magpie_gateway::usage::RequestLog::open_audit(store, None).unwrap(),
+        )),
+        key_rotation: Default::default(),
+        affinity: Default::default(),
+        lanes: Default::default(),
+        rpms: Default::default(),
+    });
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+    let gw = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    let admin_session = sign_in_admin(&client, &gw).await;
+
+    let alice_pw = "a distinct test password";
+    let created = client
+        .post(format!("{gw}/config/accounts"))
+        .bearer_auth(&admin_session)
+        .json(&json!({"name": "alice", "password": alice_pw}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+
+    let login: Value = client
+        .post(format!("{gw}/auth/login"))
+        .json(&json!({"name": "alice", "password": alice_pw}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let alice_session = login["token"].as_str().unwrap();
+
+    // First key succeeds.
+    let first = client
+        .post(format!("{gw}/auth/keys"))
+        .bearer_auth(alice_session)
+        .json(&json!({"name": "key-0"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::CREATED);
+
+    // Colliding with existing key name vs colliding with an existing account name
+    // must produce identical 409 Conflict responses (no account enumeration).
+    let dup_key = client
+        .post(format!("{gw}/auth/keys"))
+        .bearer_auth(alice_session)
+        .json(&json!({"name": "key-0"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_key.status(), StatusCode::CONFLICT);
+    let dup_key_body: Value = dup_key.json().await.unwrap();
+
+    let acct_collision = client
+        .post(format!("{gw}/auth/keys"))
+        .bearer_auth(alice_session)
+        .json(&json!({"name": "alice"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(acct_collision.status(), StatusCode::CONFLICT);
+    let acct_collision_body: Value = acct_collision.json().await.unwrap();
+    assert_eq!(
+        acct_collision_body["error"]["message"],
+        "API key name is unavailable"
+    );
+    assert_eq!(
+        acct_collision_body["error"]["message"],
+        dup_key_body["error"]["message"]
+    );
+
+    // Fill remaining 19 keys (up to 20 total) via admin key issuance, then
+    // verify the 21st key via /auth/keys is rejected with 400 Bad Request.
+    for idx in 1..20 {
+        let resp = client
+            .post(format!("{gw}/config/accounts/alice/keys"))
+            .bearer_auth(&admin_session)
+            .json(&json!({"name": format!("key-{idx}")}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED, "key-{idx}");
+    }
+    let over_cap = client
+        .post(format!("{gw}/auth/keys"))
+        .bearer_auth(alice_session)
+        .json(&json!({"name": "key-20"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(over_cap.status(), StatusCode::BAD_REQUEST);
+    task.abort();
 }

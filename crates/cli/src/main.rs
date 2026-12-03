@@ -327,9 +327,12 @@ enum ProviderCommand {
         /// Base URL: chat/responses bases end in `/v1`; Anthropic bases are the root; Gemini bases end in `/v1beta`.
         #[arg(long)]
         base_url: String,
-        /// API keys; repeat --api-key to build a rotating pool.
+        /// API keys; repeat --api-key to build a rotating pool (or pass --api-key-stdin to avoid shell history and process list exposure).
         #[arg(long = "api-key", num_args = 1)]
         api_keys: Vec<String>,
+        /// Read API keys from stdin (one per line), avoiding shell history and process list exposure.
+        #[arg(long)]
+        api_key_stdin: bool,
         /// Display name.
         #[arg(long)]
         name: Option<String>,
@@ -550,7 +553,8 @@ pub async fn main() -> Result<()> {
                 id,
                 protocol,
                 base_url,
-                api_keys,
+                mut api_keys,
+                api_key_stdin,
                 name,
                 models,
                 embeddings,
@@ -574,8 +578,24 @@ pub async fn main() -> Result<()> {
                 if id == "group" {
                     anyhow::bail!("provider id `group` is reserved for `group/<id>` routes");
                 }
+                if api_key_stdin {
+                    let mut buffer = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut buffer)
+                        .context("reading API keys from stdin")?;
+                    let stdin_keys: Vec<String> = buffer
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect();
+                    if stdin_keys.is_empty() && api_keys.is_empty() {
+                        anyhow::bail!("--api-key-stdin read no API keys from stdin");
+                    }
+                    api_keys.extend(stdin_keys);
+                }
                 let path = provider_path(&cli.config)?;
-                let mut cfg = Config::load(&path)?;
+                let mut cfg = Config::load_merged(&path)?;
                 let provider = ProviderConfig {
                     id: id.clone(),
                     name: name.unwrap_or_default(),
@@ -666,7 +686,7 @@ pub async fn main() -> Result<()> {
             }
             ProviderCommand::Rm { id } => {
                 let path = provider_path(&cli.config)?;
-                let mut cfg = Config::load(&path)?;
+                let mut cfg = Config::load_merged(&path)?;
                 cfg.remove_provider(&id)?;
                 save_config(&path, &cfg)?;
                 println!("removed provider `{id}`");
@@ -690,7 +710,7 @@ pub async fn main() -> Result<()> {
                     pick,
                 } => {
                     let path = provider_path(&cli.config)?;
-                    let mut cfg = Config::load(&path)?;
+                    let mut cfg = Config::load_merged(&path)?;
                     let mut parsed = Vec::with_capacity(rules.len());
                     for (index, raw) in rules.iter().enumerate() {
                         let rule: Rule = serde_json::from_str(raw).with_context(|| {
@@ -836,7 +856,7 @@ pub async fn main() -> Result<()> {
                 }
                 GroupCommand::Rm { id } => {
                     let path = provider_path(&cli.config)?;
-                    let mut cfg = Config::load(&path)?;
+                    let mut cfg = Config::load_merged(&path)?;
                     // A found group is addressed by its public ref too.
                     let id = cfg.group_by_ref(&id).map(|g| g.id).unwrap_or(id);
                     let before = cfg.group.len();
@@ -858,7 +878,7 @@ pub async fn main() -> Result<()> {
                 }
                 GroupCommand::Pick { id, member } => {
                     let path = provider_path(&cli.config)?;
-                    let mut cfg = Config::load(&path)?;
+                    let mut cfg = Config::load_merged(&path)?;
                     // A found group is addressed by its public ref too.
                     let id = cfg.group_by_ref(&id).map(|g| g.id).unwrap_or(id);
                     let Some(index) = cfg.group.iter().position(|g| g.id == id) else {
@@ -876,7 +896,7 @@ pub async fn main() -> Result<()> {
                 }
                 GroupCommand::Auto { state } => {
                     let path = provider_path(&cli.config)?;
-                    let mut cfg = Config::load(&path)?;
+                    let mut cfg = Config::load_merged(&path)?;
                     let Some(state) = state else {
                         // Lite classifiers name models, never groups, and
                         // routes name providers directly, so no user group

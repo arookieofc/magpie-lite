@@ -28,7 +28,7 @@ static RESTS: LazyLock<Mutex<HashMap<(String, String), ModelRest>>> =
 /// Forget every rest (tests).
 #[doc(hidden)]
 pub fn reset() {
-    RESTS.lock().unwrap().clear();
+    RESTS.lock().unwrap_or_else(|p| p.into_inner()).clear();
 }
 
 /// Rest `provider_id/model` for `duration`: it is not asked again before
@@ -38,11 +38,15 @@ pub fn rest(provider_id: &str, model: &str, duration: Duration, message: impl In
     if duration.is_zero() {
         return;
     }
+    let Some(until) = Instant::now().checked_add(duration.min(Duration::from_secs(365 * 86_400)))
+    else {
+        return;
+    };
     let rest = ModelRest {
-        until: Instant::now() + duration,
+        until,
         message: message.into(),
     };
-    let mut rests = RESTS.lock().unwrap();
+    let mut rests = RESTS.lock().unwrap_or_else(|p| p.into_inner());
     rests
         .entry((provider_id.to_owned(), model.to_owned()))
         .and_modify(|known| {
@@ -56,7 +60,7 @@ pub fn rest(provider_id: &str, model: &str, duration: Duration, message: impl In
 /// The rest on `provider_id/model`, if one is still held. Rests already
 /// past leave on read.
 pub fn resting(provider_id: &str, model: &str) -> Option<ModelRest> {
-    let mut rests = RESTS.lock().unwrap();
+    let mut rests = RESTS.lock().unwrap_or_else(|p| p.into_inner());
     let rest = rests
         .get(&(provider_id.to_owned(), model.to_owned()))
         .filter(|rest| rest.until > Instant::now())
@@ -93,6 +97,15 @@ mod tests {
         assert_eq!(longer.message, "later");
         rest("cline", "n", Duration::ZERO, "never");
         assert!(resting("cline", "n").is_none());
+        reset();
+    }
+
+    #[test]
+    fn oversized_rest_duration_does_not_overflow_instant() {
+        reset();
+        rest("cline", "m", Duration::from_millis(u64::MAX), "capped");
+        let held = resting("cline", "m").expect("resting");
+        assert_eq!(held.message, "capped");
         reset();
     }
 }

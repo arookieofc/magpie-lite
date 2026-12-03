@@ -377,3 +377,19 @@ fn native_disabled_choice_keeps_additional_restrictions_for_remaining_functions(
     assert_eq!(out["tool_choice"], choice);
     assert_eq!(out["tools"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn chat_web_search_with_string_tool_choice_and_parallel_false_encodes_to_anthropic() {
+    let request = chat::decode_request(&json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "hi"}],
+        "web_search_options": {},
+        "tools": [{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}],
+        "tool_choice": "auto",
+        "parallel_tool_calls": false
+    }))
+    .unwrap();
+    let out = anthropic::encode_request(&request, "m").unwrap();
+    assert_eq!(out["tool_choice"]["type"], "auto");
+    assert_eq!(out["tool_choice"]["disable_parallel_tool_use"], true);
+}

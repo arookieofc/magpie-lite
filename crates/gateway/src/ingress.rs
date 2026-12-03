@@ -15,6 +15,8 @@ pub struct Ingress {
     login_ip: Mutex<Windows<IpAddr>>,
     login_global: Mutex<Windows<()>>,
     callers: Mutex<Windows<String>>,
+    accounts: Mutex<Windows<String>>,
+    key_ops: Mutex<Windows<String>>,
     pub passwords: Arc<Semaphore>,
     pub reports: Arc<Semaphore>,
 }
@@ -25,6 +27,8 @@ impl Default for Ingress {
             login_ip: Mutex::new(Windows::new()),
             login_global: Mutex::new(Windows::new()),
             callers: Mutex::new(Windows::new()),
+            accounts: Mutex::new(Windows::new()),
+            key_ops: Mutex::new(Windows::new()),
             passwords: Arc::new(Semaphore::new(4)),
             reports: Arc::new(Semaphore::new(2)),
         }
@@ -40,9 +44,39 @@ impl Ingress {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn inference(&self, caller: String, rpm: u32, concurrency: u32) -> Result<OwnedSemaphorePermit, u64> {
         self.callers.lock().unwrap_or_else(|error| error.into_inner())
             .enter(caller, rpm, concurrency)
+    }
+
+    pub fn inference_for_account(
+        &self,
+        caller: String,
+        account: String,
+        rpm: u32,
+        concurrency: u32,
+    ) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), u64> {
+        let acct_rpm = rpm.saturating_mul(4).max(rpm);
+        let acct_concurrency = concurrency.saturating_mul(4).max(concurrency);
+        let acct_permit = self
+            .accounts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .enter(account, acct_rpm, acct_concurrency)?;
+        let key_permit = self
+            .callers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .enter(caller, rpm, concurrency)?;
+        Ok((key_permit, acct_permit))
+    }
+
+    pub fn key_op(&self, account: String) -> Result<OwnedSemaphorePermit, u64> {
+        self.key_ops
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .enter(account, 20, 2)
     }
 }
 
@@ -64,7 +98,8 @@ impl<Key: Eq + Hash> Windows<Key> {
 
     fn enter(&mut self, key: Key, rpm: u32, concurrency: u32) -> Result<OwnedSemaphorePermit, u64> {
         let now = Instant::now();
-        if now.duration_since(self.cleanup) >= WINDOW {
+        let at_cap = self.buckets.len() >= MAX_BUCKETS && !self.buckets.contains_key(&key);
+        if at_cap || now.duration_since(self.cleanup) >= WINDOW {
             self.buckets.retain(|_, bucket| {
                 bucket.active.available_permits() < bucket.capacity as usize
                     || bucket.starts.back().is_some_and(|start| now.duration_since(*start) < WINDOW)
@@ -143,5 +178,32 @@ mod tests {
         drop(slot);
         drop(ingress.inference("alice/key".into(), 2, 1).unwrap());
         assert!(ingress.inference("alice/key".into(), 2, 1).unwrap_err() > 1);
+    }
+
+    #[test]
+    fn account_inference_limit_caps_requests_across_multiple_keys() {
+        let ingress = Ingress::default();
+        // Per-key rpm=1, concurrency=1 => account cap is rpm=4, concurrency=4.
+        let mut held = Vec::new();
+        for idx in 0..4 {
+            held.push(
+                ingress
+                    .inference_for_account(format!("alice/key-{idx}"), "alice".into(), 1, 1)
+                    .unwrap(),
+            );
+        }
+        // Fifth distinct key for the same account hits account-level concurrency limit.
+        assert!(
+            ingress
+                .inference_for_account("alice/key-4".into(), "alice".into(), 1, 1)
+                .is_err()
+        );
+        // Another account is unaffected.
+        assert!(
+            ingress
+                .inference_for_account("bob/key-0".into(), "bob".into(), 1, 1)
+                .is_ok()
+        );
+        drop(held);
     }
 }

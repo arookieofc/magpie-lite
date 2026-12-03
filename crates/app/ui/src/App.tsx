@@ -37,17 +37,18 @@ import { PageHeader } from "./components/ui";
 const VIEWS: View[] = ["overview", "gateway", "providers", "groups", "requests", "chat"];
 const THEME_KEY = "magpie-theme";
 const TOKEN_KEY = "magpie-local-token";
+const LOGOUT_EVENT_KEY = "magpie-logout-at";
 
-/// The token outlives a tab so a reload keeps the caller signed in. Older
-/// builds kept it in sessionStorage; move that one across on first load.
+/// Keep credentials in sessionStorage so they do not outlive the browser
+/// session on disk; migrate any legacy localStorage entry once on load.
 function storedToken(): string {
   try {
-    const persisted = localStorage.getItem(TOKEN_KEY);
-    if (persisted) return persisted;
-    const legacy = sessionStorage.getItem(TOKEN_KEY);
+    const active = sessionStorage.getItem(TOKEN_KEY);
+    if (active) return active;
+    const legacy = localStorage.getItem(TOKEN_KEY);
     if (legacy) {
-      localStorage.setItem(TOKEN_KEY, legacy);
-      sessionStorage.removeItem(TOKEN_KEY);
+      sessionStorage.setItem(TOKEN_KEY, legacy);
+      localStorage.removeItem(TOKEN_KEY);
       return legacy;
     }
     return "";
@@ -361,13 +362,24 @@ export default function App() {
   useEffect(() => {
     try {
       if (localToken) {
-        localStorage.setItem(TOKEN_KEY, localToken);
+        sessionStorage.setItem(TOKEN_KEY, localToken);
       } else {
-        localStorage.removeItem(TOKEN_KEY);
+        sessionStorage.removeItem(TOKEN_KEY);
       }
-      sessionStorage.removeItem(TOKEN_KEY);
+      localStorage.removeItem(TOKEN_KEY);
     } catch { /* storage unavailable */ }
   }, [localToken]);
+
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === LOGOUT_EVENT_KEY && event.newValue) {
+        setAuthError(false);
+        changeToken("");
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [changeToken]);
 
   useEffect(() => {
     api.setUnauthorizedHandler(() => {
@@ -421,6 +433,9 @@ export default function App() {
           onToggleCollapse={() => setCollapsed((c) => !c)}
           onSignOut={() => {
             if (external) void api.post("/auth/logout").catch(() => undefined);
+            try {
+              localStorage.setItem(LOGOUT_EVENT_KEY, String(Date.now()));
+            } catch { /* storage unavailable */ }
             setAuthError(false);
             changeToken("");
           }}

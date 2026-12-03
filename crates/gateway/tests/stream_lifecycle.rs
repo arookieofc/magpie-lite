@@ -505,11 +505,17 @@ fn assert_no_success(body: &str) {
 }
 fn assert_partial_usage(record: &Value, protocol: Protocol) {
     if protocol == Protocol::Responses {
-        assert!(record["usage"]["input"].is_null());
-        assert!(record["usage"]["output"].is_null());
+        assert_eq!(record["usage_estimated"], true);
+        assert!(record["usage"]["input"].as_u64().unwrap_or(0) > 0);
+        assert!(record["usage"]["output"].as_u64().unwrap_or(0) > 0);
     } else {
         assert_eq!(record["usage"]["input"], 7);
-        assert_eq!(record["usage"]["output"], 0);
+        if record["status"] == "client_disconnected" {
+            assert_eq!(record["usage_estimated"], true);
+            assert!(record["usage"]["output"].as_u64().unwrap_or(0) > 0);
+        } else {
+            assert_eq!(record["usage"]["output"], 0);
+        }
     }
 }
 
@@ -1187,7 +1193,8 @@ async fn cancelled_fallback_persists_only_selected_provider_and_partial_usage() 
     assert_eq!(record["upstream_model"], "backup-model");
     assert_eq!(record["requested_model"], requested);
     assert_eq!(record["usage"]["input"], 7);
-    assert_eq!(record["usage"]["output"], 0);
+    assert_eq!(record["usage_estimated"], true);
+    assert!(record["usage"]["output"].as_u64().unwrap_or(0) > 0);
     let persisted = std::fs::read_to_string(&history).unwrap();
     assert_eq!(persisted.lines().count(), 1);
     assert_eq!(serde_json::from_str::<Value>(&persisted).unwrap(), record);
@@ -4909,14 +4916,12 @@ async fn reasoning_reask_second_loop_or_prefetch_error_never_retries_again() {
                 let record = f.record().await;
                 assert_eq!(record["status"], "upstream_stream_error");
                 assert_eq!(record["key_slot"], 0);
-                assert_eq!(
-                    record["usage"]["input"],
-                    if upstream == Protocol::Responses {
-                        Value::Null
-                    } else {
-                        json!(14)
-                    }
-                );
+                if upstream == Protocol::Responses {
+                    assert_eq!(record["usage_estimated"], true);
+                    assert!(record["usage"]["input"].as_u64().unwrap_or(0) > 0);
+                } else {
+                    assert_eq!(record["usage"]["input"], 14);
+                }
                 assert_loop_history(history.path(), &record);
                 let stats = f.log.lock().unwrap().snapshot();
                 let key = &stats.providers["mock"].keys["0"];
@@ -5094,11 +5099,12 @@ async fn reasoning_reask_opening_and_http_error_body_share_first_content_deadlin
             );
             let record = f.record().await;
             assert_eq!(record["status"], "upstream_stream_error");
-            assert_eq!(
-                record["usage"]["input"],
-                if client == Protocol::Responses {
-                    Value::Null
-                } else {
+            if client == Protocol::Responses {
+                assert_eq!(record["usage_estimated"], true);
+                assert!(record["usage"]["input"].as_u64().unwrap_or(0) > 0);
+            } else {
+                assert_eq!(
+                    record["usage"]["input"],
                     json!(if http_error {
                         7
                     } else if continued {
@@ -5106,8 +5112,8 @@ async fn reasoning_reask_opening_and_http_error_body_share_first_content_deadlin
                     } else {
                         14
                     })
-                }
-            );
+                );
+            }
             let stats = f.log.lock().unwrap().snapshot();
             let key = &stats.providers["mock"].keys["0"];
             assert_eq!(

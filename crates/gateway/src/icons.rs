@@ -119,18 +119,93 @@ pub fn is_loopback(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
 }
 
+fn is_disallowed_ip(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+            v4.is_unspecified()
+                || v4.is_link_local()
+                || v4.is_private()
+                || cgnat
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || (!allow_loopback && v4.is_loopback())
+        }
+        std::net::IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            let link_local = (first & 0xffc0) == 0xfe80;
+            let unique_local = (first & 0xfe00) == 0xfc00;
+            v6.is_unspecified()
+                || link_local
+                || unique_local
+                || v6.is_multicast()
+                || (!allow_loopback && v6.is_loopback())
+        }
+    }
+}
+
 fn allow_url(raw: &str) -> Result<reqwest::Url, &'static str> {
     let url = reqwest::Url::parse(raw).map_err(|_| "that address is not a valid URL")?;
-    match url.scheme() {
-        "https" => Ok(url),
-        "http" if url.host_str().is_some_and(is_loopback) => Ok(url),
-        _ => Err("icons are fetched from public https addresses"),
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("icons are fetched from public https addresses");
     }
+    let Some(host) = url.host_str() else {
+        return Err("that address is not a valid URL");
+    };
+    let allow_loopback = is_loopback(host);
+    match url.scheme() {
+        "https" => {}
+        "http" if allow_loopback => {}
+        _ => return Err("icons are fetched from public https addresses"),
+    }
+    let stripped = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = stripped.parse::<std::net::IpAddr>()
+        && is_disallowed_ip(ip, allow_loopback)
+    {
+        return Err("icons are fetched from public https addresses");
+    }
+    Ok(url)
+}
+
+async fn validate_resolved_target(url: &reqwest::Url) -> Result<(), &'static str> {
+    let host = url.host_str().ok_or("that address is not a valid URL")?;
+    let allow_loopback = is_loopback(host);
+    let stripped = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = stripped.parse::<std::net::IpAddr>() {
+        if is_disallowed_ip(ip, allow_loopback) {
+            return Err("icons are fetched from public https addresses");
+        }
+        return Ok(());
+    }
+    let port = url
+        .port_or_known_default()
+        .ok_or("that address is not a valid URL")?;
+    let addrs = tokio::net::lookup_host((stripped, port))
+        .await
+        .map_err(|_| "that address could not be reached")?;
+    let mut any = false;
+    for addr in addrs {
+        any = true;
+        if is_disallowed_ip(addr.ip(), allow_loopback) {
+            return Err("icons are fetched from public https addresses");
+        }
+    }
+    if !any {
+        return Err("that address could not be reached");
+    }
+    Ok(())
 }
 
 fn http() -> Result<reqwest::Client, Response> {
     reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::limited(5))
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
         .build()
@@ -265,6 +340,9 @@ pub async fn url_icon(bytes: Bytes) -> Response {
         Ok(url) => url,
         Err(why) => return fell_back(why),
     };
+    if let Err(why) = validate_resolved_target(&url).await {
+        return fell_back(why);
+    }
     let http = match http() {
         Ok(http) => http,
         Err(response) => return response,
@@ -290,13 +368,10 @@ pub async fn favicon(bytes: Bytes) -> Response {
     if base.is_empty() {
         return fell_back("add a Base URL first");
     }
-    let parsed = match reqwest::Url::parse(base) {
+    let parsed = match allow_url(base) {
         Ok(parsed) => parsed,
-        Err(_) => return fell_back("that Base URL is not a valid URL"),
+        Err(why) => return fell_back(why),
     };
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return fell_back("that Base URL is not a valid URL");
-    }
     let origin = format!(
         "{}://{}",
         parsed.scheme(),
@@ -313,15 +388,20 @@ pub async fn favicon(bytes: Bytes) -> Response {
     // The homepage's `<link rel="icon">` wins when present; the
     // conventional files are the fallback.
     let mut link = None;
-    if let Ok(home) = reqwest::Url::parse(&format!("{origin}/")) {
+    if let Ok(home) = allow_url(&format!("{origin}/"))
+        && validate_resolved_target(&home).await.is_ok()
+    {
         if let Ok(html) = get_bytes(&http, &home).await {
             link = link_icon(&html, &origin);
         }
     }
     for candidate in favicon_candidates(&origin, link.as_deref()) {
-        let Ok(url) = reqwest::Url::parse(&candidate) else {
+        let Ok(url) = allow_url(&candidate) else {
             continue;
         };
+        if validate_resolved_target(&url).await.is_err() {
+            continue;
+        }
         let Ok(bytes) = get_bytes(&http, &url).await else {
             continue;
         };
@@ -411,6 +491,11 @@ mod tests {
         assert!(allow_url("http://localhost:11434/v1").is_ok());
         assert!(allow_url("http://api.example.com/v1").is_err());
         assert!(allow_url("https://api.example.com/v1").is_ok());
+        assert!(allow_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(allow_url("https://169.254.169.254/icon.png").is_err());
+        assert!(allow_url("https://10.0.0.1/icon.png").is_err());
+        assert!(allow_url("https://[::ffff:169.254.169.254]/icon.png").is_err());
+        assert!(allow_url("https://user@api.example.com/icon.png").is_err());
     }
 
     /// The full auto-icon flow against a loopback origin: the homepage's
@@ -481,5 +566,25 @@ mod tests {
                 .is_some_and(|icon| icon.starts_with("data:image/png;base64,")),
             "unexpected favicon reply: {value}"
         );
+    }
+
+    #[tokio::test]
+    async fn favicon_rejects_non_loopback_http_and_metadata_urls() {
+        for target in [
+            "http://example.com/v1",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://169.254.169.254/v1",
+        ] {
+            let payload = Bytes::from(serde_json::json!({ "url": target }).to_string());
+            let body = axum::body::to_bytes(favicon(payload).await.into_body(), 1_000_000)
+                .await
+                .unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["icon"], "");
+            assert!(
+                value["failed"].as_str().is_some_and(|s| !s.is_empty()),
+                "expected failure reason, got {value}"
+            );
+        }
     }
 }

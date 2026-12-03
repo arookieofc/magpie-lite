@@ -449,11 +449,6 @@ pub fn encode_request(req: &CompletionRequest, model: &str) -> Result<Value> {
             "tool_choice".into(),
             req.tool_choice.clone().unwrap_or(json!({"type": "auto"})),
         );
-        if req.parallel_tool_calls == Some(false)
-            && out["tool_choice"].get("type").and_then(Value::as_str) != Some("none")
-        {
-            out["tool_choice"]["disable_parallel_tool_use"] = json!(true);
-        }
     }
     if let Some(t) = req.temperature {
         out.insert("temperature".into(), json!(t));
@@ -480,6 +475,13 @@ pub fn encode_request(req: &CompletionRequest, model: &str) -> Result<Value> {
     }
     out.insert("stream".into(), json!(req.stream));
     crate::search::encode(req, crate::search::SearchProtocol::Anthropic, &mut out)?;
+    if req.parallel_tool_calls == Some(false)
+        && !req.tools.is_empty()
+        && let Some(obj) = out.get_mut("tool_choice").and_then(Value::as_object_mut)
+        && obj.get("type").and_then(Value::as_str) != Some("none")
+    {
+        obj.insert("disable_parallel_tool_use".into(), json!(true));
+    }
     Ok(Value::Object(out))
 }
 

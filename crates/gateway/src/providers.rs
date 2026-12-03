@@ -76,8 +76,15 @@ pub(crate) struct ProviderEdit {
     make_default: bool,
 }
 
+fn same_origin(left: &str, right: &str) -> bool {
+    let (Ok(l), Ok(r)) = (reqwest::Url::parse(left), reqwest::Url::parse(right)) else {
+        return false;
+    };
+    l.origin().is_tuple() && l.origin() == r.origin()
+}
+
 impl ProviderEdit {
-    pub(crate) fn materialize(self, config: &Config) -> ProviderConfig {
+    pub(crate) fn materialize(self, config: &Config) -> Result<ProviderConfig, String> {
         let existing = config.provider(&self.id);
         // An omitted object preserves a stored provider's metadata; a new
         // provider gets its vendor's preset when the host is known.
@@ -90,9 +97,17 @@ impl ProviderEdit {
         });
         let (api_key, api_keys) = match self.api_keys {
             Some(keys) => (String::new(), keys),
-            None => existing
-                .map(|p| (p.api_key.clone(), p.api_keys.clone()))
-                .unwrap_or_default(),
+            None => match existing {
+                Some(p)
+                    if !p.api_key_pool().is_empty() && !same_origin(&p.base_url, &self.base_url) =>
+                {
+                    return Err(
+                        "re-enter API keys when changing a provider's host or scheme".to_owned(),
+                    );
+                }
+                Some(p) => (p.api_key.clone(), p.api_keys.clone()),
+                None => Default::default(),
+            },
         };
         let routing = self.routing.unwrap_or_else(|| {
             existing
@@ -145,7 +160,7 @@ impl ProviderEdit {
         let icon = self
             .icon
             .unwrap_or_else(|| existing.map(|p| p.icon.clone()).unwrap_or_default());
-        ProviderConfig {
+        Ok(ProviderConfig {
             id: self.id,
             name: self.name,
             protocol: self.protocol,
@@ -172,12 +187,14 @@ impl ProviderEdit {
             queue_limit,
             queue_wait_s,
             key_generation: 0,
-        }
+        })
     }
 
     fn apply(self, config: &mut Config) -> Result<(), ConfigError> {
         let make_default = self.make_default;
-        let provider = self.materialize(config);
+        let provider = self
+            .materialize(config)
+            .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
         config
             .set_provider(provider, make_default)
             .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))

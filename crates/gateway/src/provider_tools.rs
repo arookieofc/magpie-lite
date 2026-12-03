@@ -60,7 +60,10 @@ fn finish(result: ToolResult<Value>) -> Response {
 fn input(state: &AppState, bytes: &[u8]) -> ToolResult<(ProviderConfig, Option<String>)> {
     let input: ToolInput = serde_json::from_slice(bytes)
         .map_err(|_| bad("expected provider draft JSON with optional test model"))?;
-    let provider = input.provider.materialize(&state.config.current());
+    let provider = input
+        .provider
+        .materialize(&state.config.current())
+        .map_err(|error| bad(&error))?;
     provider
         .validate()
         .map_err(|error| bad(&error.to_string()))?;
