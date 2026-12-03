@@ -599,6 +599,38 @@ struct OpenCall {
     /// Whether the open call's argument bytes close their JSON: a new call
     /// that starts while they do not is held for the reply's end (865df247).
     args_whole: bool,
+    args_depth: i64,
+    args_in_string: bool,
+    args_escaped: bool,
+    args_seen: bool,
+}
+
+impl OpenCall {
+    fn reset_args(&mut self, empty: bool) {
+        self.args_depth = 0;
+        self.args_in_string = false;
+        self.args_escaped = false;
+        self.args_seen = !empty;
+        self.args_whole = empty;
+    }
+
+    fn feed_args(&mut self, chunk: &str) {
+        self.args_seen = true;
+        for byte in chunk.bytes() {
+            if self.args_escaped {
+                self.args_escaped = false;
+                continue;
+            }
+            match byte {
+                b'\\' if self.args_in_string => self.args_escaped = true,
+                b'"' => self.args_in_string = !self.args_in_string,
+                b'{' | b'[' if !self.args_in_string => self.args_depth += 1,
+                b'}' | b']' if !self.args_in_string => self.args_depth -= 1,
+                _ => {}
+            }
+        }
+        self.args_whole = self.args_seen && self.args_depth <= 0 && !self.args_in_string;
+    }
 }
 
 /// A tool call held because another call's arguments were still open when
@@ -630,29 +662,6 @@ struct ToolFragment<'a> {
 /// genuinely different id starts the next (the reference's `newID`).
 fn new_id(id: &str, open_id: &str) -> bool {
     !id.is_empty() && id != open_id
-}
-
-/// Whether the argument bytes accumulated so far close their JSON, tracked
-/// by bracket depth outside string literals (the reference's `jsonWhole`,
-/// 865df247). A depth-0 read outside a string counts as whole.
-fn json_whole(args: &str) -> bool {
-    let mut depth = 0i64;
-    let mut in_string = false;
-    let mut escaped = false;
-    for byte in args.bytes() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match byte {
-            b'\\' if in_string => escaped = true,
-            b'"' => in_string = !in_string,
-            b'{' | b'[' if !in_string => depth += 1,
-            b'}' | b']' if !in_string => depth -= 1,
-            _ => {}
-        }
-    }
-    depth <= 0 && !in_string
 }
 
 impl ChatStreamDecoder {
@@ -909,7 +918,7 @@ impl ChatStreamDecoder {
             open.id = id.to_owned();
         }
         open.index = index;
-        open.args_whole = args.is_empty();
+        open.reset_args(args.is_empty());
         if !id.is_empty() || !name.is_empty() {
             out.push(StreamEvent::ToolCallStart {
                 index,
@@ -927,7 +936,7 @@ impl ChatStreamDecoder {
         if args.is_empty() {
             return;
         }
-        open.args_whole = json_whole(args);
+        open.feed_args(args);
         out.push(StreamEvent::ToolCallDelta {
             index: open.index,
             args: args.to_owned(),
@@ -1348,5 +1357,44 @@ mod stream_opening_tests {
             })),
             vec![StreamEvent::Stop(StopReason::EndTurn)]
         );
+    }
+
+    #[test]
+    fn incremental_tool_args_hold_parallel_call_until_json_closes() {
+        let mut decoder = ChatStreamDecoder::default();
+        let first = decoder.decode(&json!({
+            "choices": [{"index": 0, "delta": {"tool_calls": [{
+                "index": 0, "id": "c1", "type": "function",
+                "function": {"name": "a", "arguments": "{\"x\":"}
+            }]}}]
+        }));
+        assert!(first.iter().any(|e| matches!(e, StreamEvent::ToolCallStart { id, .. } if id == "c1")));
+
+        // Fragment "1" has balanced brackets in isolation, but accumulated JSON is still open.
+        decoder.decode(&json!({
+            "choices": [{"index": 0, "delta": {"tool_calls": [{
+                "index": 0, "function": {"arguments": "1"}
+            }]}}]
+        }));
+
+        // Starting call 2 while call 1's JSON is open must be held, not interleaved.
+        let held = decoder.decode(&json!({
+            "choices": [{"index": 0, "delta": {"tool_calls": [{
+                "index": 1, "id": "c2", "type": "function",
+                "function": {"name": "b", "arguments": "{}"}
+            }]}}]
+        }));
+        assert!(held.is_empty(), "call 2 should be held until call 1 closes: {held:?}");
+
+        // Closing call 1 releases call 2 on finish.
+        decoder.decode(&json!({
+            "choices": [{"index": 0, "delta": {"tool_calls": [{
+                "index": 0, "function": {"arguments": "}"}
+            }]}}]
+        }));
+        let finished = decoder.decode(&json!({
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+        }));
+        assert!(finished.iter().any(|e| matches!(e, StreamEvent::ToolCallStart { id, .. } if id == "c2")));
     }
 }

@@ -98,13 +98,13 @@ static CLASSIFIED: LazyLock<Mutex<Classified>> =
 /// Forget every answer and failure (tests).
 #[doc(hidden)]
 pub fn reset() {
-    *CLASSIFIED.lock().unwrap() = Classified::default();
+    *CLASSIFIED.lock().unwrap_or_else(|p| p.into_inner()) = Classified::default();
 }
 /// Why `model`, a routing group's classifier, could not say which intent a
 /// turn is the last time it was asked, and when; `None` once it answers,
 /// and before it is asked (the reference's `ClassifierFailure`).
 pub fn classifier_failure(model: &str) -> Option<(String, Instant)> {
-    let map = CLASSIFIED.lock().unwrap();
+    let map = CLASSIFIED.lock().unwrap_or_else(|p| p.into_inner());
     map.last.get(model).map(|f| (f.err.clone(), f.at))
 }
 /// A classifier that could not say when last asked, for the console's
@@ -122,7 +122,7 @@ pub struct ClassifierStatus {
 }
 /// Every classifier that could not say when last asked, oldest first.
 pub fn failures() -> Vec<ClassifierStatus> {
-    let map = CLASSIFIED.lock().unwrap();
+    let map = CLASSIFIED.lock().unwrap_or_else(|p| p.into_inner());
     let mut out: Vec<ClassifierStatus> = map
         .last
         .iter()
@@ -169,7 +169,7 @@ pub async fn classify(
     let key = cache_key(model, intents, prev, effort, text);
     let now = Instant::now();
     {
-        let map = CLASSIFIED.lock().unwrap();
+        let map = CLASSIFIED.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(c) = map.m.get(&key)
             && now.duration_since(c.at) < CLASSIFY_KEEP
         {
@@ -198,7 +198,7 @@ pub async fn classify(
         text.to_owned(),
     )
     .await;
-    let mut map = CLASSIFIED.lock().unwrap();
+    let mut map = CLASSIFIED.lock().unwrap_or_else(|p| p.into_inner());
     match out {
         Ok(v) => {
             let said = v.clone();
@@ -214,6 +214,15 @@ pub async fn classify(
             if map.m.len() > CLASSIFIED_KEPT {
                 map.m
                     .retain(|_, c| now.duration_since(c.at) < CLASSIFY_KEEP);
+                if map.m.len() > CLASSIFIED_KEPT {
+                    let mut entries: Vec<(String, Instant)> =
+                        map.m.iter().map(|(k, c)| (k.clone(), c.at)).collect();
+                    entries.sort_by_key(|(_, at)| *at);
+                    let drop_count = entries.len().saturating_sub(CLASSIFIED_KEPT);
+                    for (k, _) in entries.into_iter().take(drop_count) {
+                        map.m.remove(&k);
+                    }
+                }
             }
             (said, false, None)
         }

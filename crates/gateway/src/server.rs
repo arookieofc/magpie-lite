@@ -576,12 +576,19 @@ fn config_file_fingerprint(path: &std::path::Path) -> Option<[u8; 32]> {
 /// is picked up on a later tick.
 fn spawn_config_watcher(state: Arc<AppState>, path: std::path::PathBuf) {
     tokio::spawn(async move {
-        let mut fingerprint = config_file_fingerprint(&path);
+        let probe = path.clone();
+        let mut fingerprint = tokio::task::spawn_blocking(move || config_file_fingerprint(&probe))
+            .await
+            .ok()
+            .flatten();
         let mut ticker = tokio::time::interval(CONFIG_WATCH_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
-            let Some(next) = config_file_fingerprint(&path) else {
+            let probe = path.clone();
+            let Ok(Some(next)) =
+                tokio::task::spawn_blocking(move || config_file_fingerprint(&probe)).await
+            else {
                 continue;
             };
             if fingerprint == Some(next) {
@@ -649,6 +656,11 @@ async fn stats(
     let mut snapshot = {
         let log = state.requests.lock().unwrap_or_else(|error| error.into_inner());
         log.snapshot_filtered(query.from, query.to)
+    };
+    #[cfg(feature = "external")]
+    let _stats_permit = match ingress.stats_query(principal.name.clone()) {
+        Ok(permit) => permit,
+        Err(seconds) => return ingress_rejected(CHAT_ERROR_WIRE, "too many usage queries", seconds),
     };
     #[cfg(feature = "external")]
     let audit = state.requests.lock().unwrap_or_else(|error| error.into_inner()).audit_store();
@@ -1017,11 +1029,35 @@ async fn config(
             token.group.clear();
         }
     }
-    // Token names and roles are the admin's management surface, not part
-    // of the user view.
+    // Token names, roles, and operator internals are the admin's management
+    // surface, not part of the user view.
     if !principal.sees_upstream_cost() {
         snapshot.tokens.clear();
         snapshot.accounts.clear();
+        #[cfg(feature = "external")]
+        snapshot
+            .pricing
+            .group_multipliers
+            .retain(|group, _| !principal.group.is_empty() && group == &principal.group);
+        for provider in &mut snapshot.providers {
+            provider.base_url.clear();
+            provider.key_limits.clear();
+            provider.weights.clear();
+            provider.key_count = 0;
+            provider.credential_count = 0;
+            provider.key_cooldown_override_ms = None;
+            provider.key_cooldown_ms = 0;
+            provider.max_concurrency = None;
+            provider.max_rpm = None;
+            provider.queue_limit = None;
+            provider.queue_wait_s = None;
+        }
+        for group in &mut snapshot.groups {
+            group.rules.clear();
+            group.routes.clear();
+            group.weights.clear();
+            group.classifier.clear();
+        }
     }
     config_response(StatusCode::OK, snapshot)
 }
@@ -1044,9 +1080,15 @@ struct TraceQuery {
 async fn trace(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
+    #[cfg(feature = "external")] Extension(ingress): Extension<Arc<crate::ingress::Ingress>>,
     Query(query): Query<TraceQuery>,
 ) -> Response {
     const TRACE_WAIT: Duration = Duration::from_secs(25);
+    #[cfg(feature = "external")]
+    let _trace_permit = match ingress.trace_poll(principal.name.clone()) {
+        Ok(permit) => permit,
+        Err(seconds) => return ingress_rejected(CHAT_ERROR_WIRE, "too many trace requests", seconds),
+    };
     let after = query.after.unwrap_or(0);
     let scope = (!principal.sees_upstream_cost())
         .then_some((principal.name.as_str(), principal.api_key_name.as_str()));
@@ -3124,6 +3166,7 @@ pub(crate) trait SelfCall: Send + Sync {
 #[derive(Clone)]
 struct GatewayCaller {
     state: Arc<AppState>,
+    caller: Caller,
 }
 impl SelfCall for GatewayCaller {
     fn call(
@@ -3133,7 +3176,7 @@ impl SelfCall for GatewayCaller {
         bytes: Bytes,
         wire: ClientWire,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send + '_>> {
-        let caller = Caller::magpie();
+        let caller = self.caller.clone();
         Box::pin(async move {
             proxy_parsed(self.state.clone(), headers, body, bytes, wire, &caller).await
         })
@@ -3298,6 +3341,7 @@ async fn send_with_fallback(
     liveness: &StreamLiveness,
     conversation: &str,
     agent: &str,
+    caller: &Caller,
     affinity_scope: (String, Affinity, bool),
 ) -> Result<(UpstreamReply, UpstreamCandidate, Decision), (ProxyFailure, UpstreamCandidate, Decision)>
 {
@@ -3416,6 +3460,7 @@ async fn send_with_fallback(
                     };
                     let caller: std::sync::Arc<dyn SelfCall> = std::sync::Arc::new(GatewayCaller {
                         state: state.clone(),
+                        caller: caller.clone(),
                     });
                     let ask_intent: crate::classify::AskFn = Box::new({
                         let caller = caller.clone();
@@ -3929,12 +3974,23 @@ async fn send_with_fallback(
                         && let Some((describer_provider, describer_model)) =
                             crate::describe::resolve(config)
                     {
+                        const MAX_DESCRIBE_IMAGES: usize = 8;
                         let full = format!("{describer_provider}/{describer_model}");
                         if !crate::describe::rested(&full) {
                             let images = crate::describe::collect_images(send);
+                            if images.len() > MAX_DESCRIBE_IMAGES {
+                                tracing::info!(
+                                    provider = %route.provider.id,
+                                    model = %route.model,
+                                    count = images.len(),
+                                    limit = MAX_DESCRIBE_IMAGES,
+                                    "vision: too many images to describe; falling back"
+                                );
+                            } else {
                             let caller: std::sync::Arc<dyn SelfCall> =
                                 std::sync::Arc::new(GatewayCaller {
                                     state: (*state).clone(),
+                                    caller: caller.clone(),
                                 });
                             let mut texts: Vec<Option<String>> = Vec::with_capacity(images.len());
                             let mut failed = false;
@@ -3978,6 +4034,7 @@ async fn send_with_fallback(
                                             .get(&crate::describe::sight_key(&full, part))
                                             .cloned()
                                     }));
+                            }
                             }
                         }
                     }
@@ -5440,6 +5497,7 @@ pub(crate) async fn proxy_parsed(
             &liveness,
             &conversation,
             &agent,
+            &caller,
             affinity_scope.clone(),
         )
         .await
@@ -6576,18 +6634,6 @@ pub(crate) struct Caller {
     pub api_key_name: String,
     #[cfg(feature = "external")]
     pub group: String,
-}
-
-impl Caller {
-    /// The gateway's own classifier and tool-loop calls.
-    fn magpie() -> Self {
-        Self {
-            name: "magpie".to_owned(),
-            api_key_name: String::new(),
-            #[cfg(feature = "external")]
-            group: String::new(),
-        }
-    }
 }
 
 fn caller_of(principal: &Option<Extension<Principal>>) -> Caller {

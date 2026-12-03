@@ -51,6 +51,9 @@ enum Command {
     },
     /// Show request and usage statistics from the running gateway.
     Stats {
+        /// Port the running gateway listens on.
+        #[arg(long)]
+        port: Option<u16>,
         /// Console account used by the external gateway.
         #[cfg(feature = "external")]
         #[arg(long, default_value = "BaiZhi")]
@@ -416,6 +419,7 @@ fn load_config(path: &Option<std::path::PathBuf>) -> Result<Config> {
 }
 
 fn save_config(path: &std::path::Path, config: &Config) -> Result<()> {
+    let _lock = magpie_gateway::config_store::lock_config_file(path)?;
     let revision = if path.exists() {
         Config::persisted_revision(path)?
             .checked_add(1)
@@ -934,13 +938,17 @@ pub async fn main() -> Result<()> {
             }
         }
         Command::Stats {
+            port,
             #[cfg(feature = "external")]
             account,
         } => {
             let cfg = load_config(&cli.config)?;
-            let base = format!("http://127.0.0.1:{}", cfg.port);
+            let env_port = std::env::var("MAGPIE_PORT")
+                .ok()
+                .and_then(|value| value.parse::<u16>().ok());
+            let base = format!("http://127.0.0.1:{}", port.or(env_port).unwrap_or(cfg.port));
             let url = format!("{base}/stats");
-            let client = magpie_gateway::upstream::http_client()?;
+            let client = magpie_gateway::upstream::loopback_http_client()?;
             #[cfg(feature = "external")]
             let token = {
                 let password = rpassword::prompt_password("password: ")?;

@@ -52,7 +52,7 @@ static SIGHTS: LazyLock<Mutex<Sights>> = LazyLock::new(|| Mutex::new(Sights::def
 /// Forget every remembered description (tests).
 #[doc(hidden)]
 pub fn reset() {
-    *SIGHTS.lock().unwrap() = Sights::default();
+    *SIGHTS.lock().unwrap_or_else(|p| p.into_inner()) = Sights::default();
 }
 
 /// Whether the describer failed too recently to ask again: while rested
@@ -60,7 +60,7 @@ pub fn reset() {
 pub fn rested(model: &str) -> bool {
     SIGHTS
         .lock()
-        .unwrap()
+        .unwrap_or_else(|p| p.into_inner())
         .rested
         .get(model)
         .is_some_and(|at| at.elapsed() < DESCRIBE_REST)
@@ -70,14 +70,18 @@ pub fn rested(model: &str) -> bool {
 pub fn rest(model: &str) {
     SIGHTS
         .lock()
-        .unwrap()
+        .unwrap_or_else(|p| p.into_inner())
         .rested
         .insert(model.to_owned(), Instant::now());
 }
 
 /// A success wakes the describer.
 pub fn unrest(model: &str) {
-    SIGHTS.lock().unwrap().rested.remove(model);
+    SIGHTS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .rested
+        .remove(model);
 }
 
 /// What identifies an image for the description cache: the model asked
@@ -101,7 +105,7 @@ pub fn sight_key(model: &str, image: &Part) -> String {
 pub fn remembered(model: &str, image: &Part) -> Option<String> {
     SIGHTS
         .lock()
-        .unwrap()
+        .unwrap_or_else(|p| p.into_inner())
         .texts
         .get(&sight_key(model, image))
         .cloned()
@@ -111,7 +115,7 @@ pub fn remembered(model: &str, image: &Part) -> Option<String> {
 /// agent sends a conversation's images again every turn.
 pub fn remember(model: &str, image: &Part, text: String) {
     let key = sight_key(model, image);
-    let mut sights = SIGHTS.lock().unwrap();
+    let mut sights = SIGHTS.lock().unwrap_or_else(|p| p.into_inner());
     if sights.texts.contains_key(&key) {
         return;
     }

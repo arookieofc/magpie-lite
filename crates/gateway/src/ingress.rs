@@ -17,6 +17,8 @@ pub struct Ingress {
     callers: Mutex<Windows<String>>,
     accounts: Mutex<Windows<String>>,
     key_ops: Mutex<Windows<String>>,
+    stats_callers: Mutex<Windows<String>>,
+    trace_callers: Mutex<Windows<String>>,
     pub passwords: Arc<Semaphore>,
     pub reports: Arc<Semaphore>,
 }
@@ -29,6 +31,8 @@ impl Default for Ingress {
             callers: Mutex::new(Windows::new()),
             accounts: Mutex::new(Windows::new()),
             key_ops: Mutex::new(Windows::new()),
+            stats_callers: Mutex::new(Windows::new()),
+            trace_callers: Mutex::new(Windows::new()),
             passwords: Arc::new(Semaphore::new(4)),
             reports: Arc::new(Semaphore::new(2)),
         }
@@ -40,7 +44,7 @@ impl Ingress {
         drop(self.login_ip.lock().unwrap_or_else(|error| error.into_inner())
             .enter(address, limit, 1)?);
         drop(self.login_global.lock().unwrap_or_else(|error| error.into_inner())
-            .enter((), 120, 1)?);
+            .enter((), 600, 1)?);
         Ok(())
     }
 
@@ -77,6 +81,20 @@ impl Ingress {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .enter(account, 20, 2)
+    }
+
+    pub fn stats_query(&self, caller: String) -> Result<OwnedSemaphorePermit, u64> {
+        self.stats_callers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .enter(caller, 30, 1)
+    }
+
+    pub fn trace_poll(&self, caller: String) -> Result<OwnedSemaphorePermit, u64> {
+        self.trace_callers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .enter(caller, 120, 4)
     }
 }
 

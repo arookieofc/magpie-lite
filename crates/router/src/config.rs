@@ -2531,10 +2531,10 @@ impl Config {
         text.push_str(&revision.max(1).to_string());
         text.push('\n');
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        Self::restrict_secret_file(file.path())?;
         file.write_all(text.as_bytes())?;
         file.as_file().sync_all()?;
         file.persist(path)?;
-        Self::restrict_secret_file(path)?;
         Ok(())
     }
 
@@ -2734,16 +2734,15 @@ impl Config {
                 secrets_path.display()
             )
         })?;
+        let revision = Self::persisted_revision(path).unwrap_or(1);
         let backup = Self::secrets_backup_path_for(path);
-        std::fs::copy(path, &backup).map_err(|error| {
+        config.save_with_revision(&backup, revision).map_err(|error| {
             anyhow::anyhow!(
                 "cannot back {} up to {}: {error:#}; configuration left unchanged",
                 path.display(),
                 backup.display()
             )
         })?;
-        Self::restrict_secret_file(&backup)?;
-        let revision = Self::persisted_revision(path).unwrap_or(1);
         stripped.save_with_revision(path, revision)?;
         Ok(config)
     }
@@ -2811,14 +2810,30 @@ impl Config {
                 anyhow::anyhow!("cannot quarantine {}: {error:#}", secrets_path.display())
             })?;
         }
-        std::fs::copy(&backup, path).map_err(|error| {
+        use std::io::Write;
+
+        let bytes = std::fs::read(&backup).map_err(|error| {
+            anyhow::anyhow!(
+                "cannot read backup {}: {error:#}",
+                backup.display()
+            )
+        })?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        Self::restrict_secret_file(file.path())?;
+        file.write_all(&bytes)?;
+        file.as_file().sync_all()?;
+        file.persist(path).map_err(|error| {
             anyhow::anyhow!(
                 "cannot restore {} from {}: {error:#}",
                 path.display(),
                 backup.display()
             )
         })?;
-        Self::restrict_secret_file(path)?;
         Ok(())
     }
 
@@ -5627,6 +5642,8 @@ role = "admin"
         assert!(!text.contains("correct horse battery staple"));
         assert!(!text.contains("argon2id"));
         assert!(crate::secrets::secrets_path_for(&path).exists());
+        let backup = std::fs::read_to_string(Config::secrets_backup_path_for(&path)).unwrap();
+        assert!(!backup.contains("correct horse battery staple"));
 
         // A later load still signs in with the same password.
         let again = Config::load_merged(&path).unwrap();

@@ -20,6 +20,17 @@ pub fn http_client() -> anyhow::Result<reqwest::Client> {
         .build()?)
 }
 
+/// Short-lived HTTP client for local CLI calls to the gateway (bypasses env
+/// proxies and applies bounded connect and request timeouts).
+pub fn loopback_http_client() -> anyhow::Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(15))
+        .build()?)
+}
+
 /// Build the upstream request body for a provider, translating from the IR
 /// and renaming the model to the upstream's spelling.
 pub fn build_request(

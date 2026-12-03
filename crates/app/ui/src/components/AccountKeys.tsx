@@ -5,7 +5,7 @@ import type { Me } from "../types";
 import { Card } from "./ui";
 import { useT } from "../i18n";
 
-export default function AccountKeys({ refreshedAt }: { refreshedAt: string | null }) {
+export default function AccountKeys({ refreshedAt: _refreshedAt }: { refreshedAt: string | null }) {
   const [me, setMe] = useState<Me | null>(null);
 
   useEffect(() => {
@@ -16,12 +16,12 @@ export default function AccountKeys({ refreshedAt }: { refreshedAt: string | nul
         if (live) setMe(value);
       })
       .catch(() => {
-        if (live) setMe(null);
+        /* keep existing identity on transient failure */
       });
     return () => {
       live = false;
     };
-  }, [refreshedAt]);
+  }, []);
 
   return me?.account_session ? <AccountKeySettings key={me.name} /> : null;
 }
@@ -74,21 +74,29 @@ function AccountKeySettings() {
         </div>
         <button type="submit" className="btn sm" disabled={busy}>{t("myKeys.create")}</button>
       </form>
-      {secret && <div className="setting-text" role="status">
-        <label htmlFor="new-account-key-secret">{t("myKeys.saveSecret")}</label>
-        <input className="input mono" id="new-account-key-secret" value={secret} readOnly
-          onFocus={(event) => event.currentTarget.select()} />
+      {secret && <div className="setting" role="status">
+        <div className="setting-text">
+          <label htmlFor="new-account-key-secret">{t("myKeys.saveSecret")}</label>
+          <input className="input mono" id="new-account-key-secret" value={secret} readOnly
+            onFocus={(event) => event.currentTarget.select()} />
+        </div>
+        <button type="button" className="btn sm ghost" onClick={() => setSecret("")}>
+          {t("myKeys.dismiss")}
+        </button>
       </div>}
       {keys.map((key) => (
         <div className="setting" key={key}>
           <code>{key}</code>
           <button type="button" className="btn sm ghost" disabled={busy}
             aria-label={t("tokens.revokeName", { name: key })}
-            onClick={() => void run(async () => {
-              await api.del(`/auth/keys/${encodeURIComponent(key)}`);
-              setKeys((previous) => previous.filter((name) => name !== key));
-              setSecret("");
-            })}>{t("myKeys.revoke")}</button>
+            onClick={() => {
+              if (!window.confirm(t("myKeys.revokeConfirm", { name: key }))) return;
+              void run(async () => {
+                await api.del(`/auth/keys/${encodeURIComponent(key)}`);
+                setKeys((previous) => previous.filter((name) => name !== key));
+                setSecret("");
+              });
+            }}>{t("myKeys.revoke")}</button>
         </div>
       ))}
       {error && <p className="setting-note" role="alert">{error}</p>}

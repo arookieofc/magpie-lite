@@ -160,6 +160,7 @@ impl ProviderEdit {
         let icon = self
             .icon
             .unwrap_or_else(|| existing.map(|p| p.icon.clone()).unwrap_or_default());
+        crate::icons::validate_provider_icon(&icon)?;
         Ok(ProviderConfig {
             id: self.id,
             name: self.name,

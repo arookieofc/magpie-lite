@@ -193,6 +193,10 @@ fn config_lock_path(path: &Path) -> PathBuf {
     PathBuf::from(lock_path)
 }
 
+pub fn lock_config_file(path: &Path) -> anyhow::Result<File> {
+    acquire_config_lock(path).map_err(|(_, message)| anyhow::anyhow!(message))
+}
+
 fn acquire_config_lock(path: &Path) -> Result<File, ConfigError> {
     let lock_path = config_lock_path(path);
     let parent = lock_path
@@ -428,6 +432,7 @@ impl ConfigStore {
             return Ok(false);
         };
         let _guard = self.0.updates.lock().unwrap_or_else(|p| p.into_inner());
+        let _config_lock = acquire_config_lock(&path)?;
         let disk = Config::load_merged(&path).map_err(|error| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -465,9 +470,27 @@ impl ConfigStore {
                 _ => self.0.next_key_generation.fetch_add(1, Ordering::Relaxed),
             };
         }
-        let mut published = self.0.current.write().unwrap_or_else(|p| p.into_inner());
-        self.0.revision.store(revision, Ordering::Release);
-        *published = Arc::new(next);
+        #[cfg(feature = "external")]
+        let revoked_accounts: Vec<String> = current
+            .accounts
+            .iter()
+            .filter(|old| {
+                next.accounts
+                    .iter()
+                    .find(|candidate| candidate.name == old.name)
+                    .is_none_or(|candidate| candidate.password_hash != old.password_hash)
+            })
+            .map(|account| account.name.clone())
+            .collect();
+        {
+            let mut published = self.0.current.write().unwrap_or_else(|p| p.into_inner());
+            self.0.revision.store(revision, Ordering::Release);
+            *published = Arc::new(next);
+        }
+        #[cfg(feature = "external")]
+        for name in revoked_accounts {
+            self.revoke_account_sessions(&name);
+        }
         Ok(true)
     }
 
@@ -583,10 +606,18 @@ impl ConfigStore {
             )
         })?
     }
-    /// Derive a token-keyed request digest without persisting the credential.
+    /// Derive a keyed request digest without persisting the credential.
     pub fn idempotency_digest(&self, scope: &str, payload: &[u8]) -> String {
         let config = self.load();
-        let mut mac = Hmac::<Sha256>::new_from_slice(config.token.as_bytes())
+        let mut key_hasher = <Sha256 as sha2::Digest>::new();
+        sha2::Digest::update(&mut key_hasher, b"magpie-idempotency-v1\0");
+        sha2::Digest::update(&mut key_hasher, config.token.as_bytes());
+        sha2::Digest::update(&mut key_hasher, b"\0");
+        if let Ok(machine) = magpie_router::secrets::machine_id() {
+            sha2::Digest::update(&mut key_hasher, machine.as_bytes());
+        }
+        let key = sha2::Digest::finalize(key_hasher);
+        let mut mac = Hmac::<Sha256>::new_from_slice(&key)
             .expect("HMAC-SHA256 accepts keys of any length");
         mac.update(scope.as_bytes());
         mac.update(&[0]);
@@ -1304,6 +1335,45 @@ mod tests {
             !store.reload_from_disk().unwrap(),
             "re-reading unchanged files publishes nothing"
         );
+    }
+
+    #[cfg(feature = "external")]
+    #[test]
+    fn reload_revokes_sessions_when_account_password_changes_or_account_is_removed() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let initial = Config {
+            token: String::new(),
+            admin_token: String::new(),
+            accounts: vec![
+                magpie_router::auth::AccountConfig {
+                    name: "alice".into(),
+                    password_hash: crate::password::hash("first valid password").unwrap(),
+                    role: magpie_router::auth::Role::Admin,
+                    ..Default::default()
+                },
+                magpie_router::auth::AccountConfig {
+                    name: "bob".into(),
+                    password_hash: crate::password::hash("bob valid password").unwrap(),
+                    role: magpie_router::auth::Role::User,
+                    ..Default::default()
+                },
+            ],
+            ..Config::default()
+        };
+        initial.save_merged(&path, 1).unwrap();
+        let store = ConfigStore::new(initial, Some(path.clone()));
+        let alice_session = store.issue_session("alice").unwrap();
+        let bob_session = store.issue_session("bob").unwrap();
+
+        let mut edited = store.current();
+        edited.accounts[0].password_hash = crate::password::hash("second valid password").unwrap();
+        edited.accounts.retain(|account| account.name != "bob");
+        edited.save_merged(&path, 2).unwrap();
+
+        assert!(store.reload_from_disk().unwrap());
+        assert!(store.authenticate(&alice_session.token).is_none());
+        assert!(store.authenticate(&bob_session.token).is_none());
     }
 
     #[test]

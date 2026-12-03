@@ -218,6 +218,14 @@ impl Store {
         // WAL keeps readers (the console's /stats poll) from blocking on
         // the write that lands when each request finishes.
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        for suffix in ["-wal", "-shm"] {
+            let mut companion = path.as_os_str().to_os_string();
+            companion.push(suffix);
+            let companion_path = Path::new(&companion);
+            if companion_path.exists() {
+                let _ = restrict_secret_file(companion_path);
+            }
+        }
         conn.pragma_update(None, "synchronous", if audit { "FULL" } else { "NORMAL" })?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
         conn.execute_batch(

@@ -134,6 +134,13 @@ pub fn conversation_id_from_value(
         if let Some(value) = headers.get(name).and_then(|v| v.to_str().ok()) {
             let trimmed = value.trim();
             if !trimmed.is_empty() {
+                if trimmed.len() > 128 {
+                    let digest: String = Sha256::digest(trimmed.as_bytes())
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect();
+                    return format!("h:{digest}");
+                }
                 return trimmed.to_owned();
             }
         }
@@ -445,6 +452,18 @@ impl AffinityStore {
                 state
                     .answered
                     .retain(|_, stick| now.saturating_sub(stick.at_ms) <= millis(STICK_KEEP));
+                if state.answered.len() > 4096 {
+                    let mut entries: Vec<(String, u64)> = state
+                        .answered
+                        .iter()
+                        .map(|(k, s)| (k.clone(), s.at_ms))
+                        .collect();
+                    entries.sort_by_key(|(_, at)| *at);
+                    let drop_count = entries.len().saturating_sub(4096);
+                    for (k, _) in entries.into_iter().take(drop_count) {
+                        state.answered.remove(&k);
+                    }
+                }
             }
         }
         self.note_save();
@@ -851,7 +870,25 @@ impl AffinityStore {
         // Counted from now until it is answered or ends, so a burst of new
         // conversations spreads instead of all going to the one that held the
         // fewest a moment before.
-        self.lock().opening.insert(
+        let mut state = self.lock();
+        if state.opening.len() >= 4096 {
+            state
+                .opening
+                .retain(|_, stick| now.saturating_sub(stick.at_ms) <= millis(HELD_FOR));
+            if state.opening.len() >= 4096 {
+                let mut entries: Vec<(String, u64)> = state
+                    .opening
+                    .iter()
+                    .map(|(k, s)| (k.clone(), s.at_ms))
+                    .collect();
+                entries.sort_by_key(|(_, at)| *at);
+                let drop_count = entries.len().saturating_sub(4095);
+                for (k, _) in entries.into_iter().take(drop_count) {
+                    state.opening.remove(&k);
+                }
+            }
+        }
+        state.opening.insert(
             key.to_owned(),
             Stick {
                 who: seats[best].who.clone(),

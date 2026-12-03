@@ -622,6 +622,38 @@ async fn password_accounts_login_and_keep_hashes_private() {
         .unwrap();
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
 
+    assert_eq!(
+        client
+            .post(format!("{gw}/config/providers"))
+            .bearer_auth(&admin_token)
+            .json(&json!({
+                "id": "up",
+                "protocol": "chat",
+                "base_url": "https://secret-upstream.example/v1",
+                "models": ["m1"],
+                "api_keys": ["sk-secret"]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        client
+            .put(format!("{gw}/config/pricing"))
+            .bearer_auth(&admin_token)
+            .json(&json!({
+                "models": {},
+                "group_multipliers": { "vip": 1.5 }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
     let user_config: Value = client
         .get(format!("{gw}/config"))
         .bearer_auth(&session)
@@ -636,6 +668,14 @@ async fn password_accounts_login_and_keep_hashes_private() {
         "user config leaked accounts: {user_config}"
     );
     assert!(user_config.get("tokens").is_none(), "{user_config}");
+    assert_eq!(user_config["providers"][0]["base_url"], "", "{user_config}");
+    assert_eq!(user_config["providers"][0]["key_count"], 0, "{user_config}");
+    assert!(
+        user_config["pricing"]
+            .get("group_multipliers")
+            .is_none_or(|v| v.as_object().is_some_and(|m| m.is_empty())),
+        "user config leaked foreign group_multipliers: {user_config}"
+    );
 
     let admin_config: Value = client
         .get(format!("{gw}/config"))

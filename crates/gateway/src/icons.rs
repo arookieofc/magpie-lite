@@ -96,6 +96,46 @@ pub fn data_url(mime: &str, bytes: &[u8]) -> String {
     )
 }
 
+fn is_safe_svg(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let lower = text.to_ascii_lowercase();
+    for needle in [
+        "<script",
+        "javascript:",
+        "vbscript:",
+        "<foreignobject",
+        "<iframe",
+        "<object",
+        "<embed",
+    ] {
+        if lower.contains(needle) {
+            return false;
+        }
+    }
+    let raw = lower.as_bytes();
+    for i in 0..raw.len() {
+        if raw[i..].starts_with(b"on")
+            && (i == 0 || raw[i - 1].is_ascii_whitespace() || raw[i - 1] == b'/')
+        {
+            let mut j = i + 2;
+            let mut alpha = 0;
+            while j < raw.len() && raw[j].is_ascii_lowercase() {
+                alpha += 1;
+                j += 1;
+            }
+            while j < raw.len() && raw[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if alpha > 0 && j < raw.len() && raw[j] == b'=' {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn validated(bytes: Vec<u8>) -> Result<String, &'static str> {
     if bytes.is_empty() {
         return Err("the picture was empty");
@@ -104,8 +144,62 @@ fn validated(bytes: Vec<u8>) -> Result<String, &'static str> {
         return Err("the picture is larger than 200 KiB");
     }
     match sniff_mime(&bytes) {
+        Some("image/svg+xml") if !is_safe_svg(&bytes) => {
+            Err("SVG icons may not contain scripts or event handlers")
+        }
         Some(mime) => Ok(data_url(mime, &bytes)),
         None => Err("that file is not a PNG, JPEG, GIF, WebP, ICO or SVG picture"),
+    }
+}
+
+/// Validate a stored provider `icon` field (empty, vendored icon filename,
+/// or a safe base64 `data:image/...` icon within `MAX_ICON_BYTES`).
+pub(crate) fn validate_provider_icon(icon: &str) -> Result<(), String> {
+    if icon.is_empty() {
+        return Ok(());
+    }
+    if let Some(rest) = icon.strip_prefix("data:") {
+        let Some((mime, b64)) = rest.split_once(";base64,") else {
+            return Err("provider icon data URL must use base64 encoding".to_owned());
+        };
+        if !matches!(
+            mime,
+            "image/png"
+                | "image/jpeg"
+                | "image/gif"
+                | "image/webp"
+                | "image/x-icon"
+                | "image/svg+xml"
+        ) {
+            return Err("provider icon must be PNG, JPEG, GIF, WebP, ICO, or SVG".to_owned());
+        }
+        if b64.len() > (MAX_ICON_BYTES * 4).div_ceil(3) + 4 {
+            return Err("provider icon is larger than 200 KiB".to_owned());
+        }
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|_| "provider icon data URL contains invalid base64".to_owned())?;
+        if decoded.is_empty() || decoded.len() > MAX_ICON_BYTES {
+            return Err("provider icon must be between 1 byte and 200 KiB".to_owned());
+        }
+        if sniff_mime(&decoded) != Some(mime) {
+            return Err("provider icon bytes do not match its declared MIME type".to_owned());
+        }
+        if mime == "image/svg+xml" && !is_safe_svg(&decoded) {
+            return Err("SVG icons may not contain scripts or event handlers".to_owned());
+        }
+        return Ok(());
+    }
+    let valid_vendored = icon.len() <= 128
+        && !icon.starts_with('.')
+        && !icon.contains("..")
+        && icon
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'));
+    if valid_vendored {
+        Ok(())
+    } else {
+        Err("provider icon must be a vendored icon name or a safe data:image/... URL".to_owned())
     }
 }
 
@@ -586,5 +680,20 @@ mod tests {
                 "expected failure reason, got {value}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_unsafe_svg_and_external_provider_icons() {
+        assert!(validated(b"<svg><script>alert(1)</script></svg>".to_vec()).is_err());
+        assert!(validated(b"<svg onload=alert(1)></svg>".to_vec()).is_err());
+        let safe_svg = data_url("image/svg+xml", b"<svg viewBox=\"0 0 1 1\"></svg>");
+        assert!(validate_provider_icon(&safe_svg).is_ok());
+        assert!(validate_provider_icon("openai.svg").is_ok());
+        assert!(validate_provider_icon("").is_ok());
+        assert!(validate_provider_icon("https://example.com/icon.png").is_err());
+        assert!(validate_provider_icon("http://example.com/icon.png").is_err());
+        assert!(validate_provider_icon("evil);background:url(//x").is_err());
+        let bad_svg = data_url("image/svg+xml", b"<svg><foreignObject><body onload=alert(1)/></foreignObject></svg>");
+        assert!(validate_provider_icon(&bad_svg).is_err());
     }
 }

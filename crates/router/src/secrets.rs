@@ -92,7 +92,11 @@ pub fn machine_id() -> anyhow::Result<String> {
 
 #[cfg(target_os = "windows")]
 fn machine_id_native() -> Option<String> {
-    let out = std::process::Command::new("reg")
+    let reg_exe = std::env::var_os("SystemRoot")
+        .map(|root| std::path::PathBuf::from(root).join("System32").join("reg.exe"))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\System32\reg.exe"));
+    let out = std::process::Command::new(reg_exe)
         .args([
             "query",
             r"HKLM\SOFTWARE\Microsoft\Cryptography",
@@ -124,7 +128,7 @@ fn machine_id_native() -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn machine_id_native() -> Option<String> {
-    let out = std::process::Command::new("ioreg")
+    let out = std::process::Command::new("/usr/sbin/ioreg")
         .args(["-rd1", "-c", "IOPlatformExpertDevice"])
         .output()
         .ok()?;

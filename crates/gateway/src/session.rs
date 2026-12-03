@@ -6,17 +6,19 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
 /// How long a login session stays valid.
 pub const SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+const MAX_SESSIONS_PER_ACCOUNT: usize = 32;
+const MAX_SESSIONS_GLOBAL: usize = 4096;
 
 #[derive(Debug, Clone)]
 struct Session {
     name: String,
-    expires_unix_ms: u64,
+    expires_at: Instant,
 }
 
 /// A freshly issued session token.
@@ -45,10 +47,10 @@ impl SessionStore {
         if token.is_empty() {
             return None;
         }
-        let now = unix_ms();
+        let now = Instant::now();
         let mut sessions = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         match sessions.get(token) {
-            Some(session) if session.expires_unix_ms > now => Some(session.name.clone()),
+            Some(session) if session.expires_at > now => Some(session.name.clone()),
             Some(_) => {
                 sessions.remove(token);
                 None
@@ -80,14 +82,36 @@ impl SessionStore {
             .map_err(|error| anyhow::anyhow!("cannot sample a session token: {error}"))?;
         let token = format!("mps_{}", URL_SAFE_NO_PAD.encode(bytes));
         let expires_unix_ms = unix_ms().saturating_add(ttl.as_millis() as u64);
+        let now = Instant::now();
+        let expires_at = now.checked_add(ttl).unwrap_or(now);
         let mut sessions = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let now = unix_ms();
-        sessions.retain(|_, session| session.expires_unix_ms > now);
+        sessions.retain(|_, session| session.expires_at > now);
+        while sessions.values().filter(|s| s.name == name).count() >= MAX_SESSIONS_PER_ACCOUNT {
+            let Some(oldest) = sessions
+                .iter()
+                .filter(|(_, s)| s.name == name)
+                .min_by_key(|(_, s)| s.expires_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            sessions.remove(&oldest);
+        }
+        while sessions.len() >= MAX_SESSIONS_GLOBAL {
+            let Some(oldest) = sessions
+                .iter()
+                .min_by_key(|(_, s)| s.expires_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            sessions.remove(&oldest);
+        }
         sessions.insert(
             token.clone(),
             Session {
                 name: name.to_owned(),
-                expires_unix_ms,
+                expires_at,
             },
         );
         Ok(IssuedSession {
@@ -136,5 +160,19 @@ mod tests {
             .unwrap();
         std::thread::sleep(Duration::from_millis(5));
         assert!(store.lookup(&session.token).is_none());
+    }
+
+    #[test]
+    fn caps_sessions_per_account_evicting_oldest() {
+        let store = SessionStore::default();
+        let mut tokens = Vec::new();
+        for _ in 0..=MAX_SESSIONS_PER_ACCOUNT {
+            tokens.push(store.issue("alice").unwrap().token);
+        }
+        assert!(store.lookup(&tokens[0]).is_none());
+        assert_eq!(
+            store.lookup(tokens.last().unwrap()).as_deref(),
+            Some("alice")
+        );
     }
 }

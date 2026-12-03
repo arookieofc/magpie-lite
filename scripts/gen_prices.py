@@ -77,10 +77,23 @@ def main() -> None:
         add(host, pid)
 
     out = {h: m for h, m in sorted(host_prices.items()) if m}
-    OUT.write_text(
-        json.dumps(out, ensure_ascii=False, separators=(",", ":"), sort_keys=True),
-        encoding="utf-8",
-    )
+    import os
+    import tempfile
+
+    payload = json.dumps(out, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".prices.", suffix=".tmp", dir=OUT.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, OUT)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     print(f"wrote {OUT}: {len(out)} hosts")
 
 

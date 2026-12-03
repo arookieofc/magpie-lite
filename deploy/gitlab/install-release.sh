@@ -23,6 +23,12 @@ mkdir -p releases
 release="releases/$revision"
 previous="$(readlink current || true)"
 if [[ ! -d "$release" ]]; then
+    expected_sha="$(awk '{print $1}' "$staging/release.tar.gz.sha256")"
+    actual_sha="$(sha256sum "$staging/release.tar.gz" | awk '{print $1}')"
+    if [[ ! "$expected_sha" =~ ^[a-f0-9]{64}$ || "$expected_sha" != "$actual_sha" ]]; then
+        printf 'Release archive checksum mismatch.\n' >&2
+        exit 1
+    fi
     mkdir "$staging/tree"
     trap 'rm -rf -- "$staging/tree"' EXIT
     tar -xzf "$staging/release.tar.gz" -C "$staging/tree" --no-same-owner --no-same-permissions
@@ -49,8 +55,30 @@ check_health() {
     return 1
 }
 
+prune_releases() {
+    local keep_current keep_previous entry base kept_new=0
+    keep_current="$(basename "$(readlink current || true)")"
+    keep_previous=""
+    if [[ -n "$previous" ]]; then
+        keep_previous="$(basename "$previous")"
+    fi
+    for entry in $(ls -1dt releases/*/ 2>/dev/null || true); do
+        [[ -d "$entry" ]] || continue
+        base="$(basename "${entry%/}")"
+        if [[ "$base" == "$keep_current" || ( -n "$keep_previous" && "$base" == "$keep_previous" ) ]]; then
+            continue
+        fi
+        if (( kept_new < 3 )); then
+            kept_new=$((kept_new + 1))
+            continue
+        fi
+        rm -rf -- "releases/$base" || true
+    done
+}
+
 activate "$release"
 if sudo -n systemctl restart "$unit" && check_health; then
+    prune_releases
     printf 'Deployed %s to %s\n' "$revision" "$unit"
     exit 0
 fi

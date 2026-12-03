@@ -482,3 +482,27 @@ fn compacting_history_ending_with_the_model_asks_for_the_summary() {
         "Write the summary of the conversation above that the system prompt asks for."
     );
 }
+
+#[test]
+fn parallel_function_calls_without_ids_pair_uniquely_with_responses() {
+    let req = gemini::decode_request(&json!({
+        "model": "gemini-2.5-flash",
+        "contents": [
+            {"role": "user", "parts": [{"text": "check two files"}]},
+            {"role": "model", "parts": [
+                {"functionCall": {"name": "read", "args": {"path": "a"}}},
+                {"functionCall": {"name": "read", "args": {"path": "b"}}}
+            ]},
+            {"role": "user", "parts": [
+                {"functionResponse": {"name": "read", "response": {"content": "A"}}},
+                {"functionResponse": {"name": "read", "response": {"content": "B"}}}
+            ]}
+        ]
+    }))
+    .unwrap();
+    let calls = &req.messages[1].parts;
+    let results = &req.messages[2].parts;
+    assert_ne!(calls[0].id, calls[1].id);
+    assert_eq!(results[0].call_id, calls[0].id);
+    assert_eq!(results[1].call_id, calls[1].id);
+}

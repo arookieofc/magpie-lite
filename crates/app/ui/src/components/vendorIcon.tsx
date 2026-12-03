@@ -37,17 +37,18 @@ export default function VendorIcon({
 }) {
   const [failed, setFailed] = useState(false);
   if (!icon || failed) return <Avatar name={name} size={size} />;
-  // Direct images (uploaded `data:` URL, pasted `https:` URL, or an
-  // absolute path) render as-is; bare names resolve to vendored files.
-  const direct =
-    icon.startsWith("data:") ||
-    icon.startsWith("http://") ||
-    icon.startsWith("https://") ||
-    icon.startsWith("blob:") ||
-    icon.startsWith("/") ||
-    icon.includes("/");
-  const src = direct ? icon : `icons/${icon}`;
-  if (direct) {
+  // Only allow safe local vendored icon filenames or base64 `data:image/*` URLs.
+  const safeDataUrl =
+    /^data:image\/(?:png|jpeg|gif|webp|x-icon|svg\+xml);base64,[A-Za-z0-9+/=]+$/.test(icon);
+  const safeVendored =
+    !icon.startsWith(".") &&
+    !icon.includes("..") &&
+    /^[a-z0-9][a-z0-9._-]{0,127}$/.test(icon);
+  if (!safeDataUrl && !safeVendored) {
+    return <Avatar name={name} size={size} />;
+  }
+  const src = safeDataUrl ? icon : `icons/${icon}`;
+  if (safeDataUrl) {
     return (
       <span className={`vicon ${size}`} aria-hidden="true">
         <img className="vicon-img" src={src} alt="" onError={() => setFailed(true)} />
@@ -81,7 +82,7 @@ export default function VendorIcon({
     <span className={`vicon ${size}`} aria-hidden="true">
       <span
         className="vicon-mask"
-        style={{ maskImage: `url(${src})`, WebkitMaskImage: `url(${src})` }}
+        style={{ maskImage: `url("${src}")`, WebkitMaskImage: `url("${src}")` }}
       />
       <img
         className="vicon-probe"

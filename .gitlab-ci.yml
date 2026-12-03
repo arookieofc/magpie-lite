@@ -35,10 +35,15 @@ gateway-tests:
   extends: .rust
   stage: test
   script:
+    - cargo test --locked -p magpie-core
+    - cargo test --locked -p magpie-router
+    - cargo test --locked -p magpie-router --features accounts,time-pricing
     - cargo test --locked -p magpie-store --lib
+    - cargo test --locked -p magpie-gateway --lib
     - cargo test --locked -p magpie-gateway --test retrieval
     - cargo test --locked -p magpie-gateway --features external --lib -- --test-threads=1
     - cargo test --locked -p magpie-gateway --features external --test e2e -- --test-threads=1
+    - cargo test --locked -p magpie-lite
 
 console-build:
   image: node:24-bookworm-slim
@@ -74,6 +79,7 @@ console-build:
     - cp -a crates/app/ui/dist "package/$EDITION/web"
     - mkdir -p dist
     - tar -C "package/$EDITION" -czf "dist/$BINARY-linux-amd64.tar.gz" bin web
+    - (cd dist && sha256sum "$BINARY-linux-amd64.tar.gz" > "$BINARY-linux-amd64.tar.gz.sha256")
   artifacts:
     name: "$BINARY-$CI_COMMIT_REF_SLUG-$CI_COMMIT_SHORT_SHA"
     paths:

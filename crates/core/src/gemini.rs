@@ -7,7 +7,8 @@
 
 mod grounding;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{CoreError, Result};
 use crate::ir::{
@@ -32,12 +33,11 @@ fn get_either<'a>(v: &'a Value, camel: &str, snake: &str) -> Option<&'a Value> {
     v.get(camel).or_else(|| v.get(snake))
 }
 
+static NEXT_CALL_ID: AtomicU64 = AtomicU64::new(1);
+
 fn response_id() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    format!("gemini-{now}")
+    let seq = NEXT_CALL_ID.fetch_add(1, Ordering::Relaxed);
+    format!("gemini-{seq}")
 }
 
 fn system_text(v: &Value) -> String {
@@ -107,7 +107,8 @@ pub fn decode_request(v: &Value) -> Result<CompletionRequest> {
     };
 
     let mut messages = Vec::new();
-    let mut call_names: HashMap<String, String> = HashMap::new();
+    let mut pending_calls: HashMap<String, VecDeque<String>> = HashMap::new();
+    let mut last_call_by_name: HashMap<String, String> = HashMap::new();
     for content in v
         .get("contents")
         .and_then(Value::as_array)
@@ -151,7 +152,11 @@ pub fn decode_request(v: &Value) -> Result<CompletionRequest> {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                     .unwrap_or_else(|| format!("call_{}", response_id()));
-                call_names.insert(id.clone(), name.to_owned());
+                pending_calls
+                    .entry(name.to_owned())
+                    .or_default()
+                    .push_back(id.clone());
+                last_call_by_name.insert(name.to_owned(), id.clone());
                 let signature = get_either(part, "thoughtSignature", "thought_signature")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
@@ -178,7 +183,12 @@ pub fn decode_request(v: &Value) -> Result<CompletionRequest> {
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
-                    .or_else(|| call_names.get(&name).cloned())
+                    .or_else(|| {
+                        pending_calls
+                            .get_mut(&name)
+                            .and_then(|queue| queue.pop_front())
+                            .or_else(|| last_call_by_name.get(&name).cloned())
+                    })
                     .unwrap_or_else(|| name.clone());
                 let (text, is_error) =
                     function_response_text(response.get("response").unwrap_or(&Value::Null));

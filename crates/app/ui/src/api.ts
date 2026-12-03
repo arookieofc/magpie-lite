@@ -11,10 +11,15 @@ export function setUnauthorizedHandler(handler: () => void): void {
   onUnauthorized = handler;
 }
 
+export interface RequestOptions {
+  revision?: number;
+}
+
 export async function request<T = unknown>(
   path: string,
   method = "GET",
   body?: unknown,
+  opts?: RequestOptions,
 ): Promise<T> {
   const version = credentialVersion;
   const response = await fetch(path, {
@@ -22,6 +27,7 @@ export async function request<T = unknown>(
     headers: {
       ...(body === undefined ? {} : { "content-type": "application/json" }),
       ...(localToken ? { authorization: `Bearer ${localToken}` } : {}),
+      ...(opts?.revision !== undefined ? { "If-Match": String(opts.revision) } : {}),
     },
     body: body === undefined ? undefined : JSON.stringify(body),
     credentials: "same-origin",
@@ -42,11 +48,21 @@ export async function request<T = unknown>(
   return payload;
 }
 
-export const get = <T = unknown>(path: string) => request<T>(path);
-export const post = <T = unknown>(path: string, body?: unknown) => request<T>(path, "POST", body);
-export const put = <T = unknown>(path: string, body?: unknown) => request<T>(path, "PUT", body);
-export const del = <T = unknown>(path: string) => request<T>(path, "DELETE");
+export const get = <T = unknown>(path: string, opts?: RequestOptions) =>
+  request<T>(path, "GET", undefined, opts);
+export const post = <T = unknown>(path: string, body?: unknown, opts?: RequestOptions) =>
+  request<T>(path, "POST", body, opts);
+export const put = <T = unknown>(path: string, body?: unknown, opts?: RequestOptions) =>
+  request<T>(path, "PUT", body, opts);
+export const del = <T = unknown>(path: string, opts?: RequestOptions) =>
+  request<T>(path, "DELETE", undefined, opts);
 
 export async function openExternal(url: string): Promise<void> {
-  window.open(url, "_blank", "noopener,noreferrer");
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return;
+    window.open(parsed.href, "_blank", "noopener,noreferrer");
+  } catch {
+    // Ignore invalid external URLs.
+  }
 }

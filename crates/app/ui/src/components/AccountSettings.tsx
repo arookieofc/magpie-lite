@@ -31,11 +31,10 @@ export default function AccountSettings({ config, busy, setBusy, onChanged }: Pr
   const accounts = config?.accounts ?? [];
 
   useEffect(() => {
-    setMessage("");
-    setResetting(null);
-    setNewPassword("");
     setGroups(Object.fromEntries((config?.accounts ?? []).map((item) => [item.name, item.group ?? ""])));
   }, [revision]);
+
+  const revOpts = revision >= 0 ? { revision } : undefined;
 
   async function run(action: () => Promise<unknown>, ok: string): Promise<boolean> {
     if (busy) return false;
@@ -60,7 +59,12 @@ export default function AccountSettings({ config, busy, setBusy, onChanged }: Pr
       return;
     }
     const ok = await run(
-      () => api.post("/config/accounts", { name: trimmed, password, role, group: group.trim() }),
+      () =>
+        api.post(
+          "/config/accounts",
+          { name: trimmed, password, role, group: group.trim() },
+          revOpts,
+        ),
       t("accounts.created"),
     );
     if (ok) {
@@ -73,7 +77,7 @@ export default function AccountSettings({ config, busy, setBusy, onChanged }: Pr
 
   async function changeRole(account: AccountEntry, next: string) {
     await run(
-      () => api.put(`/config/accounts/${encodeURIComponent(account.name)}`, { role: next }),
+      () => api.put(`/config/accounts/${encodeURIComponent(account.name)}`, { role: next }, revOpts),
       t("accounts.saved"),
     );
   }
@@ -81,7 +85,11 @@ export default function AccountSettings({ config, busy, setBusy, onChanged }: Pr
   async function changeGroup(account: AccountEntry, next: string) {
     await run(
       () =>
-        api.put(`/config/accounts/${encodeURIComponent(account.name)}`, { group: next.trim() }),
+        api.put(
+          `/config/accounts/${encodeURIComponent(account.name)}`,
+          { group: next.trim() },
+          revOpts,
+        ),
       t("accounts.saved"),
     );
   }
@@ -93,9 +101,11 @@ export default function AccountSettings({ config, busy, setBusy, onChanged }: Pr
     }
     const ok = await run(
       () =>
-        api.put(`/config/accounts/${encodeURIComponent(account.name)}`, {
-          password: newPassword,
-        }),
+        api.put(
+          `/config/accounts/${encodeURIComponent(account.name)}`,
+          { password: newPassword },
+          revOpts,
+        ),
       t("accounts.resetDone"),
     );
     if (ok) {
@@ -105,8 +115,9 @@ export default function AccountSettings({ config, busy, setBusy, onChanged }: Pr
   }
 
   async function remove(account: AccountEntry) {
+    if (!window.confirm(t("accounts.removeConfirm", { name: account.name }))) return;
     await run(
-      () => api.del(`/config/accounts/${encodeURIComponent(account.name)}`),
+      () => api.del(`/config/accounts/${encodeURIComponent(account.name)}`, revOpts),
       t("accounts.removed"),
     );
   }

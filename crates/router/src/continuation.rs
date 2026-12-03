@@ -16,7 +16,6 @@
 //! can't be prefilled. A refusal is never asked again, and a model that
 //! turned a prefill away isn't asked to go on.
 
-use std::net::ToSocketAddrs;
 use std::sync::OnceLock;
 
 use magpie_core::ir::{CompletionRequest, Message, Part, Role};
@@ -138,23 +137,26 @@ fn chat_prefill(provider: &ProviderConfig, model: &str) -> &'static str {
     if host == "api.deepseek.com" || host.ends_with(".deepseek.com") {
         return "prefix";
     }
-    if host.contains("moonshot") || host.contains("kimi") {
+    if host == "api.moonshot.cn"
+        || host.ends_with(".moonshot.cn")
+        || host == "api.moonshot.ai"
+        || host.ends_with(".moonshot.ai")
+        || host == "api.kimi.com"
+        || host.ends_with(".kimi.com")
+    {
         return "partial";
     }
     // A relay on this machine or the LAN fronts the vendor: the model
     // name says which mode it forwards.
+    let stripped = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(&host);
     let local = host == "localhost"
         || host.ends_with(".local")
-        || host
+        || stripped
             .parse::<std::net::IpAddr>()
-            .map(|ip| ip.is_loopback() || is_private(ip))
-            .unwrap_or_else(|_| {
-                // A host that resolves to a private/loopback address counts.
-                format!("{host}:443")
-                    .to_socket_addrs()
-                    .map(|mut addrs| addrs.any(|a| a.ip().is_loopback() || is_private(a.ip())))
-                    .unwrap_or(false)
-            });
+            .is_ok_and(|ip| ip.is_loopback() || is_private(ip));
     if !local {
         return "";
     }
@@ -177,6 +179,8 @@ fn is_private(ip: std::net::IpAddr) -> bool {
     }
 }
 
+const MAX_CONTINUATION_BYTES: usize = 512 * 1024;
+
 /// What of a translated reply the client already has, so a cut reply's
 /// next ask goes on from there and only what is new goes to the client.
 pub struct Continuation {
@@ -184,6 +188,7 @@ pub struct Continuation {
     text: String,
     /// A tool call was begun: the reply can't go on.
     tools: bool,
+    overflowed: bool,
     /// How the upstream goes on from a prefill (prefill_how), "" where it
     /// can't.
     pub mode: &'static str,
@@ -201,6 +206,7 @@ impl Continuation {
             think: String::new(),
             text: String::new(),
             tools: false,
+            overflowed: false,
             mode,
             resume: false,
             echo: String::new(),
@@ -211,9 +217,28 @@ impl Continuation {
     /// Journal an event the client has.
     pub fn add(&mut self, event: &magpie_core::stream::StreamEvent) {
         use magpie_core::stream::StreamEvent as E;
+        if self.overflowed {
+            return;
+        }
         match event {
-            E::ThinkingDelta { text } => self.think.push_str(text),
-            E::TextDelta { text } => self.text.push_str(text),
+            E::ThinkingDelta { text } => {
+                if self.think.len() + self.text.len() + text.len() > MAX_CONTINUATION_BYTES {
+                    self.overflowed = true;
+                    self.think.clear();
+                    self.text.clear();
+                    return;
+                }
+                self.think.push_str(text);
+            }
+            E::TextDelta { text } => {
+                if self.think.len() + self.text.len() + text.len() > MAX_CONTINUATION_BYTES {
+                    self.overflowed = true;
+                    self.think.clear();
+                    self.text.clear();
+                    return;
+                }
+                self.text.push_str(text);
+            }
             E::ToolCallStart { .. } | E::ToolCallDelta { .. } => self.tools = true,
             _ => {}
         }
@@ -223,7 +248,10 @@ impl Continuation {
     /// at all, the client has something of it, and no tool call of it
     /// was begun.
     pub fn possible(&self) -> bool {
-        !self.mode.is_empty() && !self.tools && (!self.think.is_empty() || !self.text.is_empty())
+        !self.mode.is_empty()
+            && !self.tools
+            && !self.overflowed
+            && (!self.think.is_empty() || !self.text.is_empty())
     }
 
     /// Whether the cut reply goes on with another try, and readies it:
@@ -289,11 +317,12 @@ impl Continuation {
         // A thinking-only prefill's message is a silent assistant the
         // encoder leaves out: put it back marked, so the model still goes
         // on from the reasoning the client has.
-        let last = messages
-            .iter_mut()
-            .rev()
-            .find(|m| m.get("role").and_then(Value::as_str) == Some("assistant"));
-        if last.is_none() {
+        let has_trailing_assistant = messages
+            .last()
+            .and_then(|m| m.get("role"))
+            .and_then(Value::as_str)
+            == Some("assistant");
+        if !has_trailing_assistant {
             let text = self.prefill_text();
             messages.push(serde_json::json!({
                 "role": "assistant",
@@ -301,9 +330,7 @@ impl Continuation {
             }));
         }
         let last = messages
-            .iter_mut()
-            .rev()
-            .find(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
+            .last_mut()
             .expect("the prefill message is there");
         match self.mode {
             "prefix" => {
@@ -351,5 +378,43 @@ impl Continuation {
         self.echo.clear();
         self.seen.clear();
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use magpie_core::stream::StreamEvent;
+
+    #[test]
+    fn thinking_only_mark_appends_trailing_assistant_without_mutating_earlier_turn() {
+        let mut cont = Continuation::new("prefix");
+        cont.add(&StreamEvent::ThinkingDelta {
+            text: "new thought".into(),
+        });
+        let mut body = serde_json::json!({
+            "messages": [
+                {"role": "user", "content": "turn 1"},
+                {"role": "assistant", "content": "earlier reply"},
+                {"role": "user", "content": "turn 2"}
+            ]
+        });
+        cont.mark(&mut body);
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[1]["content"], "earlier reply");
+        assert!(msgs[1].get("prefix").is_none());
+        assert!(msgs[1].get("reasoning_content").is_none());
+        assert_eq!(msgs[3]["role"], "assistant");
+        assert_eq!(msgs[3]["prefix"], true);
+        assert_eq!(msgs[3]["reasoning_content"], "new thought");
+    }
+
+    #[test]
+    fn continuation_buffer_cap_disables_overflowed_stream() {
+        let mut cont = Continuation::new("partial");
+        let chunk = "x".repeat(MAX_CONTINUATION_BYTES + 1);
+        cont.add(&StreamEvent::TextDelta { text: chunk });
+        assert!(!cont.possible());
     }
 }

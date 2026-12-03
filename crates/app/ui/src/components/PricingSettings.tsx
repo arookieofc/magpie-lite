@@ -70,10 +70,12 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
   const [rows, setRows] = useState<PriceRow[]>([]);
   const [groupRows, setGroupRows] = useState<GroupRow[]>([]);
   const [periodRows, setPeriodRows] = useState<PeriodRow[]>([]);
+  const [dirty, setDirty] = useState(false);
   const [message, setMessage] = useState("");
   const revision = config?.revision ?? -1;
 
   useEffect(() => {
+    if (dirty) return;
     setRows(Object.entries(config?.pricing?.models ?? {}).map(([key, price]) => rowOf(key, price)));
     setGroupRows(
       Object.entries(config?.pricing?.group_multipliers ?? {}).map(([group, multiplier]) =>
@@ -88,18 +90,20 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
         ),
       ),
     );
-    setMessage("");
-  }, [revision]);
+  }, [revision, dirty]);
 
   function patchRow(id: number, patch: Partial<PriceRow>) {
+    setDirty(true);
     setRows((prev) => prev.map((row) => (row.id === id ? { ...row, ...patch } : row)));
   }
 
   function patchGroupRow(id: number, patch: Partial<GroupRow>) {
+    setDirty(true);
     setGroupRows((prev) => prev.map((row) => (row.id === id ? { ...row, ...patch } : row)));
   }
 
   function patchPeriodRow(id: number, patch: Partial<PeriodRow>) {
+    setDirty(true);
     setPeriodRows((prev) => prev.map((row) => (row.id === id ? { ...row, ...patch } : row)));
   }
 
@@ -162,7 +166,12 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
     setBusy(true);
     setMessage(t("pricing.saving"));
     try {
-      await api.put("/config/pricing", { models, group_multipliers, time_of_use });
+      await api.put(
+        "/config/pricing",
+        { models, group_multipliers, time_of_use },
+        revision >= 0 ? { revision } : undefined,
+      );
+      setDirty(false);
       setMessage(t("pricing.saved"));
       onChanged();
     } catch (err) {
@@ -190,7 +199,10 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
             <span className="field-label">{t("pricing.models")}</span>
             <p className="setting-note">{t("pricing.modelsDesc")}</p>
           </div>
-          <button type="button" className="btn sm ghost" disabled={busy} onClick={() => setRows((prev) => [...prev, blankRow()])}>
+          <button type="button" className="btn sm ghost" disabled={busy} onClick={() => {
+            setDirty(true);
+            setRows((prev) => [...prev, blankRow()]);
+          }}>
             <Plus size={14} aria-hidden="true" />
             {t("pricing.add")}
           </button>
@@ -264,7 +276,10 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
                   className="icon-btn tiny"
                   aria-label={t("pricing.remove")}
                   disabled={busy}
-                  onClick={() => setRows((prev) => prev.filter((item) => item.id !== row.id))}
+                  onClick={() => {
+                    setDirty(true);
+                    setRows((prev) => prev.filter((item) => item.id !== row.id));
+                  }}
                 >
                   <Trash2 size={14} />
                 </button>
@@ -284,7 +299,10 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
             type="button"
             className="btn sm ghost"
             disabled={busy}
-            onClick={() => setGroupRows((prev) => [...prev, blankGroupRow()])}
+            onClick={() => {
+              setDirty(true);
+              setGroupRows((prev) => [...prev, blankGroupRow()]);
+            }}
           >
             <Plus size={14} aria-hidden="true" />
             {t("pricing.addGroup")}
@@ -326,9 +344,10 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
                   className="icon-btn tiny"
                   aria-label={t("pricing.removeGroup")}
                   disabled={busy}
-                  onClick={() =>
-                    setGroupRows((prev) => prev.filter((item) => item.id !== row.id))
-                  }
+                  onClick={() => {
+                    setDirty(true);
+                    setGroupRows((prev) => prev.filter((item) => item.id !== row.id));
+                  }}
                 >
                   <Trash2 size={14} />
                 </button>
@@ -348,9 +367,12 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
             type="button"
             className="btn sm ghost"
             disabled={busy}
-            onClick={() => setPeriodRows((prev) => [
-              ...prev, { id: ++rowSeq, key: "", start: "09:00", end: "18:00", multiplier: "1" },
-            ])}
+            onClick={() => {
+              setDirty(true);
+              setPeriodRows((prev) => [
+                ...prev, { id: ++rowSeq, key: "", start: "09:00", end: "18:00", multiplier: "1" },
+              ]);
+            }}
           >
             <Plus size={14} aria-hidden="true" />
             {t("pricing.addPeriod")}
@@ -384,7 +406,10 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
                   className="icon-btn tiny"
                   aria-label={t("pricing.removePeriod")}
                   disabled={busy}
-                  onClick={() => setPeriodRows((prev) => prev.filter((item) => item.id !== row.id))}
+                  onClick={() => {
+                    setDirty(true);
+                    setPeriodRows((prev) => prev.filter((item) => item.id !== row.id));
+                  }}
                 >
                   <Trash2 size={14} />
                 </button>

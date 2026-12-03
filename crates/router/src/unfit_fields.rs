@@ -24,11 +24,11 @@ fn key(provider_id: &str, model: &str, protocol: &str, field: &str) -> String {
 
 /// Remember that provider pid's model turned `field` away on `protocol`.
 pub fn refuse(provider_id: &str, model: &str, protocol: &str, field: &str) {
-    set()
-        .write()
-        .unwrap_or_else(|p| p.into_inner())
-        .0
-        .insert(key(provider_id, model, protocol, field));
+    let mut guard = set().write().unwrap_or_else(|p| p.into_inner());
+    if guard.0.len() >= 4096 {
+        guard.0.clear();
+    }
+    guard.0.insert(key(provider_id, model, protocol, field));
     NON_EMPTY.store(true, Ordering::Release);
 }
 

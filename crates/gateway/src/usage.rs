@@ -255,14 +255,14 @@ impl RequestRecord {
                 return None;
             }
             (
-                self.usage.output.unwrap_or(0) - self.usage.reasoning.unwrap_or(0),
+                self.usage.output.unwrap_or(0).saturating_sub(self.usage.reasoning.unwrap_or(0)),
                 self.first_text_ms,
             )
         } else {
             (self.usage.output.unwrap_or(0), self.ttft_ms)
         };
         let w = self.latency_ms.checked_sub(start)?;
-        if out == 0 || w < MIN_DECODE_MS || out.saturating_mul(1000) > MAX_DECODE_SPEED * w {
+        if out == 0 || w < MIN_DECODE_MS || out.saturating_mul(1000) > MAX_DECODE_SPEED.saturating_mul(w) {
             return None;
         }
         Some((out, w))
@@ -884,7 +884,7 @@ impl RequestLog {
             if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
                 fs::create_dir_all(parent)?;
             }
-            let input = OpenOptions::new().read(true).append(true).create(true).open(path)?;
+            let input = open_secret_append(path, true)?;
             let source = path.canonicalize()?;
             store.import_audit(&source, BufReader::new(input).lines().filter_map(|line| {
                 match line {
@@ -899,7 +899,7 @@ impl RequestLog {
                     Err(error) => Some(Err(error.into())),
                 }
             }))?;
-            Some(OpenOptions::new().append(true).open(path)?)
+            Some(open_secret_append(path, false)?)
         } else {
             None
         };
@@ -969,7 +969,7 @@ impl RequestLog {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(error) => return Err(error.into()),
         };
-        let file = OpenOptions::new().append(true).create(true).open(path)?;
+        let file = open_secret_append(path, false)?;
 
         let mut log = Self {
             sink: Some(file),
@@ -1146,13 +1146,14 @@ impl RequestLog {
         // the trace only ever serves this process's records: the first
         // `seq` entries of the window are this run's, in order, while
         // anything older was loaded and is skipped.
+        let effective_after = if after > self.seq { 0 } else { after };
         let this_run = self.seq as usize;
         let skip = self.recent_requests.len().saturating_sub(this_run);
         let served: Vec<RequestRecord> = self
             .recent_requests
             .iter()
             .skip(skip)
-            .skip(after as usize)
+            .filter(|record| record.seq > effective_after)
             .cloned()
             .collect();
         (self.seq, served)
@@ -1287,7 +1288,13 @@ pub fn load_audit(
     let mut summary = RecentUsageSummary::default();
     let mut details = Vec::new();
     store.scan_audit(from, to, scope, |body| {
-        let mut record: RequestRecord = serde_json::from_str(&body)?;
+        let mut record: RequestRecord = match serde_json::from_str(&body) {
+            Ok(record) => record,
+            Err(error) => {
+                tracing::warn!(%error, "skipping damaged audit row");
+                return Ok(());
+            }
+        };
         let index = summary.totals.requests;
         summary.absorb(&record);
         if index >= offset as u64 && details.len() < PAGE_SIZE {
@@ -1877,6 +1884,23 @@ fn add_usage(left: &Usage, right: &Usage) -> Usage {
 
 fn lock(log: &Mutex<RequestLog>) -> std::sync::MutexGuard<'_, RequestLog> {
     log.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn open_secret_append(path: &Path, read: bool) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(read).append(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
 }
 
 fn unix_ms() -> u64 {
@@ -2921,5 +2945,67 @@ mod tests {
         assert!(rec.usage.output.unwrap_or(0) > 0);
         assert!(rec.upstream_cost.unwrap_or(0.0) > 0.0);
         assert!(rec.cost.unwrap_or(0.0) > 0.0);
+    }
+
+    #[test]
+    fn trace_since_returns_tail_past_recent_window_limit() {
+        let log = Arc::new(Mutex::new(RequestLog::default()));
+        let req = CompletionRequest {
+            model: "mock/model".into(),
+            messages: vec![magpie_core::ir::Message {
+                role: Role::User,
+                parts: vec![Part::text("hi")],
+            }],
+            ..CompletionRequest::default()
+        };
+        for _ in 0..1010 {
+            let mut t =
+                RequestTracker::new(log.clone(), "chat", "tester", &req, "mock", "model", 0);
+            t.finish("ok", &Usage::default());
+        }
+        let (seq, routes) = log.lock().unwrap().trace_since(1005);
+        assert_eq!(seq, 1010);
+        let seqs: Vec<u64> = routes.into_iter().map(|r| r.seq).collect();
+        assert_eq!(seqs, vec![1006, 1007, 1008, 1009, 1010]);
+    }
+
+    #[test]
+    fn decode_handles_reasoning_exceeding_output_without_underflow() {
+        let rec = RequestRecord {
+            seq: 1,
+            started_unix_ms: 0,
+            client_protocol: "chat".into(),
+            principal: String::new(),
+            api_key_name: String::new(),
+            group: String::new(),
+            requested_model: "m".into(),
+            provider: "p".into(),
+            upstream_model: "m".into(),
+            key_slot: 0,
+            tries: Vec::new(),
+            replans: 0,
+            replan_waited_ms: 0,
+            stream: false,
+            status: "ok".into(),
+            rejected: false,
+            error: String::new(),
+            ttft_ms: 100,
+            first_text_ms: 200,
+            latency_ms: 500,
+            usage: UsageSnapshot {
+                input: Some(10),
+                output: Some(5),
+                reasoning: Some(20),
+                ..UsageSnapshot::default()
+            },
+            classified: None,
+            rule: None,
+            cost: None,
+            upstream_cost: None,
+            usage_estimated: false,
+            cost_estimated: false,
+            upstream_cost_estimated: false,
+        };
+        assert!(rec.decode().is_none());
     }
 }

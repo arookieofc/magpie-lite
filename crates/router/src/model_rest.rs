@@ -47,6 +47,19 @@ pub fn rest(provider_id: &str, model: &str, duration: Duration, message: impl In
         message: message.into(),
     };
     let mut rests = RESTS.lock().unwrap_or_else(|p| p.into_inner());
+    let now = Instant::now();
+    if rests.len() >= 4096 {
+        rests.retain(|_, r| r.until > now);
+        if rests.len() >= 4096 {
+            let mut entries: Vec<((String, String), Instant)> =
+                rests.iter().map(|(k, r)| (k.clone(), r.until)).collect();
+            entries.sort_by_key(|(_, until)| *until);
+            let drop_count = entries.len().saturating_sub(4095);
+            for (k, _) in entries.into_iter().take(drop_count) {
+                rests.remove(&k);
+            }
+        }
+    }
     rests
         .entry((provider_id.to_owned(), model.to_owned()))
         .and_modify(|known| {

@@ -175,11 +175,17 @@ impl CustomInputStream {
                 n += 1;
                 break;
             }
-            let Some((decoded, used)) = unescape(&self.pending[n..]) else {
-                break;
-            };
-            text.push_str(&decoded);
-            n += used;
+            match unescape(&self.pending[n..]) {
+                Unescape::Ok(decoded, used) => {
+                    text.push_str(&decoded);
+                    n += used;
+                }
+                Unescape::Invalid(replacement, used) => {
+                    text.push_str(&replacement);
+                    n += used;
+                }
+                Unescape::Incomplete => break,
+            }
         }
         self.pending.drain(..n);
         if end {
@@ -190,42 +196,60 @@ impl CustomInputStream {
     }
 }
 
+enum Unescape {
+    Ok(String, usize),
+    Invalid(String, usize),
+    Incomplete,
+}
+
 /// Decode one JSON string escape (or one whole character) at the start of
-/// `bytes`, returning its text and how many bytes it took. `None` when the
-/// escape or character is cut off and more bytes are needed.
-fn unescape(bytes: &[u8]) -> Option<(String, usize)> {
+/// `bytes`, returning its text and how many bytes it took. `Incomplete` when
+/// the escape or character is cut off and more bytes are needed.
+fn unescape(bytes: &[u8]) -> Unescape {
     match bytes[0] {
         b'\\' => {
-            let kind = *bytes.get(1)?;
+            let Some(&kind) = bytes.get(1) else {
+                return Unescape::Incomplete;
+            };
             if kind == b'u' {
                 if bytes.len() < 6 {
-                    return None;
+                    return Unescape::Incomplete;
                 }
-                let first = hex4(&bytes[2..6])?;
+                let Some(first) = hex4(&bytes[2..6]) else {
+                    return Unescape::Invalid("\u{FFFD}".to_owned(), 2);
+                };
                 if (0xD800..0xDC00).contains(&first) {
                     // A high half needs its low half; a lone half reads as
                     // U+FFFD, as JSON reads it. Whether a low half follows
                     // cannot be told until two more bytes have arrived.
                     if bytes.len() < 8 {
-                        return None;
+                        return Unescape::Incomplete;
                     }
                     if bytes[6] != b'\\' || bytes[7] != b'u' {
-                        return Some(("\u{FFFD}".to_owned(), 6));
+                        return Unescape::Ok("\u{FFFD}".to_owned(), 6);
                     }
                     if bytes.len() < 12 {
-                        return None;
+                        return Unescape::Incomplete;
                     }
-                    let second = hex4(&bytes[8..12])?;
+                    let Some(second) = hex4(&bytes[8..12]) else {
+                        return Unescape::Ok("\u{FFFD}".to_owned(), 6);
+                    };
                     if !(0xDC00..0xE000).contains(&second) {
-                        return Some(("\u{FFFD}".to_owned(), 6));
+                        return Unescape::Ok("\u{FFFD}".to_owned(), 6);
                     }
                     let code = 0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00);
-                    return Some((char::from_u32(code)?.to_string(), 12));
+                    return match char::from_u32(code) {
+                        Some(ch) => Unescape::Ok(ch.to_string(), 12),
+                        None => Unescape::Invalid("\u{FFFD}".to_owned(), 6),
+                    };
                 }
                 if (0xDC00..0xE000).contains(&first) {
-                    return Some(("\u{FFFD}".to_owned(), 6));
+                    return Unescape::Ok("\u{FFFD}".to_owned(), 6);
                 }
-                return Some((char::from_u32(first)?.to_string(), 6));
+                return match char::from_u32(first) {
+                    Some(ch) => Unescape::Ok(ch.to_string(), 6),
+                    None => Unescape::Invalid("\u{FFFD}".to_owned(), 6),
+                };
             }
             let decoded = match kind {
                 b'"' => '"',
@@ -236,24 +260,35 @@ fn unescape(bytes: &[u8]) -> Option<(String, usize)> {
                 b'n' => '\n',
                 b'r' => '\r',
                 b't' => '\t',
-                _ => return None,
+                other if other.is_ascii() && !other.is_ascii_control() => {
+                    return Unescape::Invalid((other as char).to_string(), 2);
+                }
+                _ => return Unescape::Invalid("\u{FFFD}".to_owned(), 2),
             };
-            Some((decoded.to_string(), 2))
+            Unescape::Ok(decoded.to_string(), 2)
         }
         _ => {
             // The pending text is valid UTF-8 except, possibly, for a
             // character cut across fragments at its end.
-            if let Ok(s) = std::str::from_utf8(bytes) {
-                let c = s.chars().next()?;
-                return Some((c.to_string(), c.len_utf8()));
-            }
-            for end in 1..=bytes.len().min(4) {
-                if let Ok(s) = std::str::from_utf8(&bytes[..end]) {
-                    let c = s.chars().next()?;
-                    return Some((c.to_string(), c.len_utf8()));
+            match std::str::from_utf8(bytes) {
+                Ok(s) => match s.chars().next() {
+                    Some(c) => Unescape::Ok(c.to_string(), c.len_utf8()),
+                    None => Unescape::Incomplete,
+                },
+                Err(err) => {
+                    let valid = err.valid_up_to();
+                    if valid > 0 {
+                        let s = &std::str::from_utf8(&bytes[..valid]).expect("valid prefix");
+                        let c = s.chars().next().expect("non-empty valid prefix");
+                        return Unescape::Ok(c.to_string(), c.len_utf8());
+                    }
+                    if err.error_len().is_some() {
+                        Unescape::Invalid("\u{FFFD}".to_owned(), 1)
+                    } else {
+                        Unescape::Incomplete
+                    }
                 }
             }
-            None
         }
     }
 }
@@ -325,6 +360,13 @@ mod custom_input_tests {
         assert_eq!(stream.feed("d83d"), "");
         assert_eq!(stream.feed(r#"\ude0"#), "");
         assert_eq!(stream.feed("0!"), "😀!");
+    }
+
+    #[test]
+    fn invalid_escape_does_not_stall_custom_input_stream() {
+        let mut stream = CustomInputStream::default();
+        assert_eq!(stream.feed(r#"{"input":"a\'b"#), "a'b");
+        assert_eq!(stream.feed(r#"c"}"#), "c");
     }
 }
 

@@ -31,11 +31,10 @@ export default function TokenSettings({ external, config, busy, setBusy, onChang
   const tokens = config?.tokens ?? [];
 
   useEffect(() => {
-    setMessage("");
-    setRotating(null);
-    setRotatedSecret("");
     setGroups(Object.fromEntries((config?.tokens ?? []).map((item) => [item.name, item.group ?? ""])));
   }, [revision]);
+
+  const revOpts = revision >= 0 ? { revision } : undefined;
 
   async function run(action: () => Promise<unknown>, ok: string): Promise<boolean> {
     if (busy) return false;
@@ -60,9 +59,12 @@ export default function TokenSettings({ external, config, busy, setBusy, onChang
       return;
     }
     const ok = await run(
-      () => api.post("/config/tokens", {
-        name: trimmed, token: secret, role, ...(external ? { group: group.trim() } : {}),
-      }),
+      () =>
+        api.post(
+          "/config/tokens",
+          { name: trimmed, token: secret, role, ...(external ? { group: group.trim() } : {}) },
+          revOpts,
+        ),
       t("tokens.created"),
     );
     if (ok) {
@@ -75,7 +77,7 @@ export default function TokenSettings({ external, config, busy, setBusy, onChang
 
   async function changeRole(token: TokenEntry, next: string) {
     await run(
-      () => api.put(`/config/tokens/${encodeURIComponent(token.name)}`, { role: next }),
+      () => api.put(`/config/tokens/${encodeURIComponent(token.name)}`, { role: next }, revOpts),
       t("tokens.saved"),
     );
   }
@@ -83,7 +85,7 @@ export default function TokenSettings({ external, config, busy, setBusy, onChang
   async function changeGroup(token: TokenEntry, next: string) {
     await run(
       () =>
-        api.put(`/config/tokens/${encodeURIComponent(token.name)}`, { group: next.trim() }),
+        api.put(`/config/tokens/${encodeURIComponent(token.name)}`, { group: next.trim() }, revOpts),
       t("tokens.saved"),
     );
   }
@@ -95,9 +97,11 @@ export default function TokenSettings({ external, config, busy, setBusy, onChang
     }
     const ok = await run(
       () =>
-        api.put(`/config/tokens/${encodeURIComponent(token.name)}`, {
-          token: rotatedSecret,
-        }),
+        api.put(
+          `/config/tokens/${encodeURIComponent(token.name)}`,
+          { token: rotatedSecret },
+          revOpts,
+        ),
       t("tokens.rotated"),
     );
     if (ok) {
@@ -107,8 +111,9 @@ export default function TokenSettings({ external, config, busy, setBusy, onChang
   }
 
   async function revoke(token: TokenEntry) {
+    if (!window.confirm(t("tokens.revokeConfirm", { name: token.name }))) return;
     await run(
-      () => api.del(`/config/tokens/${encodeURIComponent(token.name)}`),
+      () => api.del(`/config/tokens/${encodeURIComponent(token.name)}`, revOpts),
       t("tokens.revoked"),
     );
   }

@@ -1227,6 +1227,9 @@ impl AnthropicStreamEncoder {
             } => {
                 self.pending_thinking = false;
                 let mut out = self.start_message();
+                if let Some(closed) = self.close_open() {
+                    out.push_str(&closed);
+                }
                 let block_index = self.next_index;
                 self.next_index += 1;
                 self.tool_blocks.insert(*index, block_index);
@@ -1444,5 +1447,35 @@ mod search_state_tests {
         let events = dec.decode(&json!({"type":"content_block_start","index":1,
             "content_block":{"type":"web_search_tool_result","tool_use_id":"open","content":[]}}));
         assert_failed(&mut dec, &events);
+    }
+
+    #[test]
+    fn encoder_closes_prior_blocks_before_opening_tool_use() {
+        let mut enc = AnthropicStreamEncoder::new("m");
+        let mut sse_out = String::new();
+        for event in [
+            StreamEvent::Start { model: "m".into() },
+            StreamEvent::TextDelta { text: "hi".into() },
+            StreamEvent::ToolCallStart {
+                index: 0,
+                id: "c0".into(),
+                name: "one".into(),
+                namespace: None,
+            },
+            StreamEvent::ToolCallStart {
+                index: 1,
+                id: "c1".into(),
+                name: "two".into(),
+                namespace: None,
+            },
+            StreamEvent::Stop(StopReason::ToolUse),
+            StreamEvent::Done,
+        ] {
+            if let Some(frame) = enc.encode(&event) {
+                sse_out.push_str(&frame);
+            }
+        }
+        assert_eq!(sse_out.matches("event: content_block_start").count(), 3, "{sse_out}");
+        assert_eq!(sse_out.matches("event: content_block_stop").count(), 3, "{sse_out}");
     }
 }

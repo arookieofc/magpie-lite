@@ -568,11 +568,11 @@ static RULE_HOME: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(
 /// Override the home `~` expands to (tests).
 #[doc(hidden)]
 pub fn set_rule_home(home: &str) {
-    *RULE_HOME.lock().unwrap() = Some(home.to_owned());
+    *RULE_HOME.lock().unwrap_or_else(|p| p.into_inner()) = Some(home.to_owned());
 }
 
 fn rule_home() -> String {
-    if let Some(h) = RULE_HOME.lock().unwrap().clone() {
+    if let Some(h) = RULE_HOME.lock().unwrap_or_else(|p| p.into_inner()).clone() {
         return h;
     }
     dirs::home_dir()
@@ -1151,7 +1151,7 @@ pub fn local_clock() -> Option<(u32, usize)> {
 /// one's estimate (`ruleAnswered` kept it); 0 when nothing was answered.
 fn turn_input(group_id: &str, conversation: &str, req: &CompletionRequest) -> u64 {
     let key = rule_key(group_id, conversation, req);
-    let map = TURN_RULES.lock().unwrap();
+    let map = TURN_RULES.lock().unwrap_or_else(|p| p.into_inner());
     map.get(&key)
         .filter(|tr| tr.at.elapsed() <= STICK_KEEP)
         .map(|tr| tr.input)
@@ -1163,7 +1163,7 @@ fn turn_input(group_id: &str, conversation: &str, req: &CompletionRequest) -> u6
 /// judged as of its kind (`turnRule.intent`, the reference's `tr.intent`).
 pub fn turn_intent(group_id: &str, conversation: &str, req: &CompletionRequest) -> String {
     let key = rule_key(group_id, conversation, req);
-    let map = TURN_RULES.lock().unwrap();
+    let map = TURN_RULES.lock().unwrap_or_else(|p| p.into_inner());
     map.get(&key)
         .filter(|tr| tr.at.elapsed() <= STICK_KEEP)
         .map(|tr| tr.intent.clone())
@@ -1175,7 +1175,7 @@ pub fn turn_intent(group_id: &str, conversation: &str, req: &CompletionRequest) 
 /// same (`turnRule.effort`, told as `previous_message_reasoning`).
 pub fn turn_effort(group_id: &str, conversation: &str, req: &CompletionRequest) -> String {
     let key = rule_key(group_id, conversation, req);
-    let map = TURN_RULES.lock().unwrap();
+    let map = TURN_RULES.lock().unwrap_or_else(|p| p.into_inner());
     map.get(&key)
         .filter(|tr| tr.at.elapsed() <= STICK_KEEP)
         .map(|tr| tr.effort.clone())
@@ -1365,7 +1365,7 @@ pub fn rule_for(
     let mut q = rule_query(rules, group_id, req, agent, conversation);
     q.intent = intent.to_owned();
     let key = rule_key(group_id, conversation, req);
-    let mut map = TURN_RULES.lock().unwrap();
+    let mut map = TURN_RULES.lock().unwrap_or_else(|p| p.into_inner());
     let tr = map
         .get(&key)
         .filter(|tr| now.duration_since(tr.at) <= STICK_KEEP)
@@ -1523,6 +1523,15 @@ pub fn rule_for(
     );
     if map.len() > TURNS_KEPT {
         map.retain(|_, t| now.duration_since(t.at) <= STICK_KEEP);
+        if map.len() > TURNS_KEPT {
+            let mut entries: Vec<(String, std::time::Instant)> =
+                map.iter().map(|(k, t)| (k.clone(), t.at)).collect();
+            entries.sort_by_key(|(_, at)| *at);
+            let drop_count = entries.len().saturating_sub(TURNS_KEPT);
+            for (k, _) in entries.into_iter().take(drop_count) {
+                map.remove(&k);
+            }
+        }
     }
     if let Some(n) = hit.n {
         hit.then = then_uses(rules, &q, n + 1, &hit.use_);
@@ -1544,7 +1553,7 @@ pub fn rule_answered(
         return;
     }
     let key = rule_key(group_id, conversation, req);
-    let mut map = TURN_RULES.lock().unwrap();
+    let mut map = TURN_RULES.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(tr) = map.get_mut(&key) {
         tr.input = n;
         tr.answered = std::time::Instant::now();
@@ -1554,6 +1563,6 @@ pub fn rule_answered(
 /// Forget everything (tests).
 #[doc(hidden)]
 pub fn reset() {
-    TURN_RULES.lock().unwrap().clear();
-    *RULE_HOME.lock().unwrap() = None;
+    TURN_RULES.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    *RULE_HOME.lock().unwrap_or_else(|p| p.into_inner()) = None;
 }
