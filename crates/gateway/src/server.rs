@@ -207,13 +207,17 @@ async fn authenticate(
     let authenticated = supplied.and_then(|value| state.config.authenticate(value));
     if let Some(authenticated) = authenticated {
         #[cfg(feature = "external")]
-        if (request.uri().path() == "/auth/keys" || request.uri().path().starts_with("/auth/keys/"))
-            && authenticated.session.is_none()
-        {
-            return group_error(
-                StatusCode::FORBIDDEN,
-                "sign in with a password to manage API keys",
-            );
+        if authenticated.session.is_none() {
+            let path = request.uri().path();
+            if path == "/config" || path.starts_with("/config/") {
+                return group_error(
+                    StatusCode::UNAUTHORIZED,
+                    "sign in with a password to access the console",
+                );
+            }
+            if matches!(path, "/auth/logout" | "/auth/keys") || path.starts_with("/auth/keys/") {
+                return group_error(StatusCode::FORBIDDEN, "an account session is required");
+            }
         }
         let principal = authenticated.principal;
         let permission = required_permission(request.method(), request.uri().path());
@@ -780,17 +784,14 @@ async fn login(
     .into_response()
 }
 
-/// POST /auth/logout — revoke the current browser session. Static-token
-/// callers have nothing to revoke and get the same success response.
+/// POST /auth/logout — revoke the current browser session.
 #[cfg(feature = "external")]
 async fn logout(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
-    session: Option<Extension<SessionCredential>>,
+    Extension(session): Extension<SessionCredential>,
 ) -> Json<Value> {
-    if let Some(Extension(session)) = session {
-        state.config.revoke_session(&session.0);
-    }
+    state.config.revoke_session(&session.0);
     Json(json!({"ok": true, "name": principal.name}))
 }
 

@@ -93,7 +93,8 @@ export interface StatsRange {
 
 export default function App() {
   const [healthy, setHealthy] = useState<boolean | null>(null);
-  const [external, setExternal] = useState(false);
+  const [edition, setEdition] = useState<"internal" | "external" | null>(null);
+  const external = edition === "external";
   const [localToken, setLocalToken] = useState(storedToken);
   const [authError, setAuthError] = useState(false);
   const [data, setData] = useState<GatewayData>({
@@ -291,7 +292,7 @@ export default function App() {
         const status = await api.get<{ edition?: string }>("/health");
         if (!cancelled) {
           setHealthy(true);
-          setExternal(status.edition === "external");
+          setEdition(status.edition === "external" ? "external" : "internal");
         }
       } catch {
         if (!cancelled) setHealthy(false);
@@ -386,17 +387,21 @@ export default function App() {
     }
   }
 
-  if (!localToken) {
+  function loginWithToken(token: string) {
+    setAuthError(false);
+    changeToken(token);
+  }
+
+  if (!localToken || edition === null) {
     return (
       <AuthGate
         authError={authError}
+        healthy={healthy}
         theme={theme}
         setTheme={setTheme}
-        onPasswordSubmit={external ? loginWithPassword : undefined}
-        onTokenSubmit={(token) => {
-          setAuthError(false);
-          changeToken(token);
-        }}
+        signIn={edition === null ? null : external
+          ? { kind: "account", submit: loginWithPassword }
+          : { kind: "token", submit: loginWithToken }}
       />
     );
   }

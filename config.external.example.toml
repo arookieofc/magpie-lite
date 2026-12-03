@@ -1,9 +1,10 @@
 # Copy to the magpie-external config directory, or pass the copy with --config.
 # Keep this deployment in its own directory with its own magpie.db and secrets.enc.
-# Set two distinct random tokens of at least 32 bytes and fill the provider key.
+# Leave the gateway token fields empty for an account-based deployment.
+# Fill the provider key and initialize the administrator as shown below.
 port = 3427
-token = ""
-admin_token = ""
+token = "magpie"
+admin_token = "magpie-lite"
 default_provider = "deepseek"
 
 [[provider]]

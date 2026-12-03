@@ -116,7 +116,12 @@ still sees `estimated` (our own price is an estimate) but not
 
 ## Who sees which layer
 
-`admin_token` in the root of the config splits the response, not the price:
+An external administrator session can see the upstream cost, margin, and
+`by_route` audit layer. A regular account or its API key sees its own usage at
+the configured sell price. Changing the caller's role changes the visible
+fields in `/stats` and `/api/trace`.
+
+The internal edition can split token access with an `admin_token` in the config:
 
 ```toml
 token = "agents-see-this"
@@ -130,9 +135,8 @@ at the configured rate. `/stats` and `/api/trace` drop
 `"admin": true`. Leaving `admin_token` empty keeps the single-token
 behaviour where every caller sees both.
 
-The same split governs the console: only the admin role may write
-configuration (`/config/*`) and only it receives the `by_route` audit layer
-that breaks grouped calls into the `provider/model` members that served them.
+Configuration writes (`/config/*`) require the admin role. In the external
+edition they also require a password session.
 
 ## Usage audit and retention
 

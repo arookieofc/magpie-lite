@@ -122,32 +122,6 @@ button:disabled { cursor: not-allowed; }
   color: var(--muted);
   line-height: 1.55;
 }
-.auth-switch {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 4px;
-  padding: 3px;
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  background: var(--surface-2);
-}
-.auth-switch button {
-  height: 30px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 650;
-}
-.auth-switch button:hover {
-  color: var(--text);
-}
-.auth-switch button.active {
-  background: var(--surface);
-  color: var(--text);
-  box-shadow: var(--shadow-sm);
-}
 .auth-field {
   display: grid;
   gap: 7px;

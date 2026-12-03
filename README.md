@@ -28,8 +28,8 @@ Zed ─────────┘   Chat + Responses +
 - **Multi-key pools**: repeat `--api-key`; rejected/rate-limited keys are retried before route fallback, and `402`/`429` starts a cooldown from `Retry-After`, common duration/reset headers, absolute reset timestamps, or JSON error-body retry delays (60s fallback, per-provider `key_cooldown_ms` / `--key-cooldown-ms` override; `0` disables it). A per-provider `routing` policy spreads a pool by `order`, `rotate` (default), `usage` (least-recently-served token load), or `weight` (smooth weighted round-robin over per-key `--key-weight` shares of `0`-`1000`, cooling keys skipped)
 - **Conversation affinity**: keep a conversation on the provider key slot that answered it so the vendor's prompt cache can keep hitting. `auto` follows the routing policy (`rotate` starts new turns elsewhere; other policies stick), `session` keeps every turn, `turn` keeps only while tool results are coming back, and `off` disables it. The decision is per provider key slot, persisted in `affinity.json` beside the config, and is not account/subscription affinity; see the CLI `--affinity` option and console selectors.
 - **Failover**: routing-group routes, tried in order before any reply bytes are streamed when the active member is rate limited, out of quota, overloaded, or unreachable. Providers have no fallback of their own; compose one into a group to fail over.
-- **Local authentication**: every non-health route requires the configured token as Bearer, Anthropic `x-api-key`, or Gemini `x-goog-api-key`; `/health` stays public
-- **Separate web frontend**: run the React console independently from the Rust gateway (`cd crates/app && npm install && npm run dev`); Vite proxies API calls to `http://127.0.0.1:3426` by default, and a production build is written to `crates/app/ui/dist` for static hosting. The browser supplies the configured gateway token; the gateway serves APIs only and no longer embeds a UI.
+- **Authentication**: the internal console uses a configured token, and the external console uses account credentials. Model clients supply their API key as Bearer, Anthropic `x-api-key`, or Gemini `x-goog-api-key`. `/health` stays public.
+- **Separate web frontend**: run the React console independently from the Rust gateway (`cd crates/app && npm install && npm run dev`); Vite proxies API calls to `http://127.0.0.1:3426` by default, and a production build is written to `crates/app/ui/dist` for static hosting. The gateway serves APIs.
 - **Request statistics**: token-protected `/stats`, `/config`, and `magpie-lite stats` show provider and per-key totals, token usage, statuses, latency, active secret-free key cooldowns, and recent request metadata (including which key slot served it, never the key); `recent_usage` adds per-asked-model aggregates over the recent window plus an admin-only `by_route` layer that splits grouped calls across the serving `provider/model` with both cost layers; `/stats?from=<unix-ms>&to=<unix-ms>` can filter that recent portion (`from` inclusive, `to` exclusive), and the protected web console exposes the same local-time range controls with validation, clear, and auto-refresh preservation; optional sanitized JSONL history keeps the window across restarts while process totals stay process-local
 - **Conformance tests** for every translation direction, and end-to-end tests over real HTTP with mock Chat and Gemini upstreams
 
@@ -114,7 +114,8 @@ The default config directory uses the binary name. Keep each deployment's
 directory. For an existing installation with accounts or selling prices,
 start `magpie-external` with `--config` pointing at the existing
 config. Back up the config directory before upgrading. The external edition
-requires two distinct private tokens of at least 32 bytes and a writable local SQLite database. Point the
+requires a writable local SQLite database. Leave `token` and `admin_token` empty
+for an account-based installation. Point the
 shared console build at the intended gateway and it displays that edition's
 features. Embeddings, rerank, and OCR are available in the internal edition.
 
@@ -130,6 +131,8 @@ concurrent password verification, and limits inference RPM and concurrency
 per downstream API key or account session. The `[ingress]` settings in the
 external example show the defaults. Rejections return `429` with `Retry-After`.
 An inference slot remains occupied through the response body, including SSE.
+
+### Internal token authentication
 
 The internal edition can opt in to serving beyond loopback with a private token:
 
@@ -173,11 +176,11 @@ tokens (`/config/tokens`).
 
 ### Password accounts and API keys
 
-The external console supports account/password logins. On a new installation,
-run `magpie-external account init-admin` to create the `BaiZhi` administrator.
+The external console uses account/password logins. If the instance needs an
+administrator account, run `magpie-external account init-admin` to create `BaiZhi`.
 Set its initial password at the hidden terminal prompts. Running the command
-again preserves the administrator's current password. Sign in through the
-**Account** tab, then use **Groups → Password accounts** to change the password
+again preserves the administrator's current password. Sign in with the account
+name and password, then use **Groups → Password accounts** to change the password
 or create other users. Changing the password ends the account's active sessions.
 Accounts can also be managed without a running console:
 
@@ -194,8 +197,8 @@ moves the hash into `secrets.enc`, and removes the plaintext from the file.
 Passwords must be 10–256 characters with no control characters; a TOML
 `password` replaces the stored hash for that account.
 
-The account can then use the **Account** tab on the login screen, or exchange
-its password for a session token:
+The account can sign in on the login screen or exchange its password for a
+session token:
 
 ```http
 POST /auth/login
@@ -207,14 +210,17 @@ and permissions. Sessions last 12 hours and live in memory, so restarting the
 gateway signs everyone out; accounts and Argon2id password hashes survive in
 `config.toml` plus the encrypted `secrets.enc`. Admins manage accounts at
 `/config/accounts`; neither passwords nor hashes appear in `/config`, `/stats`,
-or any account-management response. Static gateway/admin tokens and named
-`[[tokens]]` keep working unchanged, which leaves a bootstrap path if every
-account password is lost.
+or any account-management response. Console configuration requires a password
+session. Use `magpie-external account passwd BaiZhi` on the host for password
+recovery. The `magpie-external stats` command prompts for the account password
+and accepts `--account` to select another account.
 
 Signed-in accounts can issue or revoke their own API keys in the console or
-through `/auth/keys`. Each key carries the user role and inherits the account's billing group.
-Usage costs are tracked separately for each key. Deleting an account revokes
-its API keys.
+through `/auth/keys`. Administrators can issue keys for users under **Groups →
+Password accounts**. Each account key carries the user role and inherits its
+billing group. Usage costs are tracked separately for each key. Deleting an
+account revokes its API keys. Existing static credentials can still be used by
+API clients.
 
 ### Prices and named tokens
 

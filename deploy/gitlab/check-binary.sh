@@ -18,10 +18,7 @@ trap cleanup EXIT
 
 printf '%s\n' 'port = 0' > "$work/config.toml"
 if [[ "$edition" == external ]]; then
-    cat >> "$work/config.toml" <<'EOF'
-token = "ci-only-gateway-key-for-release-smoke"
-admin_token = "ci-only-admin-key-for-release-smoke"
-EOF
+    printf '%s\n' 'token = ""' 'admin_token = ""' >> "$work/config.toml"
 fi
 
 "$binary" --config "$work/config.toml" serve > "$work/log" 2>&1 &

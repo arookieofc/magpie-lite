@@ -48,7 +48,7 @@ sudoedit "$state/config.toml"
 ```
 
 - 替换模板中的示例供应商、模型和 Key，删除不使用的条目。至少配一个可用上游，并让 `default_provider` 和分组路由引用实际存在的供应商和模型。
-- 改掉默认或空的 `token`。对外版必须同时设置两个不同且至少 32 字节的 `token` 和 `admin_token`。内版也推荐分别配置，避免普通调用凭证拥有管理权限。不要把密钥写进 Git、部署日志或聊天。
+- 对外版使用账号密码登录控制台，模型客户端使用签发的 API Key。新部署将示例里的 `token` 和 `admin_token` 留空。内版使用网关令牌，建议分别配置 `token` 和 `admin_token`。不要把密钥写进 Git、部署日志或聊天。
 - 对外版使用同机反代时，在已有 `[ingress]` 表中设 `trusted_proxy = "127.0.0.1"`，不要重复添加表。网关会将凭证迁入机器绑定的 `secrets.enc`，并在状态目录中维护 `magpie.db`。跨机器部署须在新主机重新配置凭证；不要直接复制旧主机的 `secrets.enc`。
 
 对外版首次部署时，以服务账号初始化控制台管理员 `BaiZhi`。按提示输入并确认初始密码，输入过程不会回显。重复执行时会保留 `BaiZhi` 当前的密码。
@@ -57,7 +57,7 @@ sudoedit "$state/config.toml"
 sudo -u "$binary" "$app/bin/magpie-external" --config "$state/config.toml" account init-admin
 ```
 
-控制台可用后，在登录页选择「账号登录」并用 `BaiZhi` 登录。进入「分组 → 密码账号」，在 `BaiZhi` 那一行点击「重置密码」，保存后用新密码重新登录。
+控制台可用后，用 `BaiZhi` 和密码登录。进入「分组 → 密码账号」，在 `BaiZhi` 那一行点击「重置密码」，保存后用新密码重新登录。
 
 ## 3. 用 systemd 启动
 

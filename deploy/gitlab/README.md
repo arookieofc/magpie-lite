@@ -25,8 +25,9 @@ installing the unit and its drop-ins.
 - Make `/opt/<instance>` writable by the deploy account and readable by the
   runtime and reverse proxy accounts.
 - Create `/var/lib/<instance>` with owner `magpie:magpie` and mode `0700`.
-  Copy `config.external.example.toml` to `config.toml` in that directory, set
-  the two distinct credentials, and add the upstream providers.
+  Copy `config.external.example.toml` to `config.toml` in that directory and
+  configure the upstream providers. Leave the gateway token fields empty for
+  an account-based installation.
 - Give the deploy account passwordless sudo for `/usr/bin/systemctl restart
   magpie-external@<instance>.service` and `/usr/bin/systemctl stop
   magpie-external@<instance>.service` for that instance.
@@ -44,7 +45,7 @@ sudo -u magpie "/opt/$instance/current/bin/magpie-external" \
   --config "/var/lib/$instance/config.toml" account init-admin
 ```
 
-Sign in through the **Account** tab as `BaiZhi`. To change the password, use
+Sign in as `BaiZhi` with the password you set. To change the password, use
 **Groups → Password accounts → BaiZhi → Reset password**, then sign in again.
 
 ## Configure GitLab variables

@@ -14,6 +14,8 @@ use magpie_gateway::{
 };
 #[cfg(not(feature = "external"))]
 use magpie_gateway::{Role, TokenConfig};
+#[cfg(feature = "external")]
+use magpie_gateway::{AccountConfig, Role};
 use serde_json::{Value, json};
 
 /// The console and every provider key sit behind one token, so a
@@ -378,6 +380,34 @@ async fn named_tokens_carry_roles_and_split_usage() {
     assert!(!text.contains("tablet-secret"), "{text}");
 }
 
+#[cfg(feature = "external")]
+const ADMIN_TEST_PASSWORD: &str = "a password for the test administrator";
+
+#[cfg(feature = "external")]
+fn password_admin() -> AccountConfig {
+    AccountConfig {
+        name: "test-operator".into(),
+        password_hash: magpie_gateway::password::hash(ADMIN_TEST_PASSWORD).unwrap(),
+        role: Role::Admin,
+        ..AccountConfig::default()
+    }
+}
+
+#[cfg(feature = "external")]
+async fn sign_in_admin(client: &reqwest::Client, gateway: &str) -> String {
+    let response = client
+        .post(format!("{gateway}/auth/login"))
+        .json(&json!({"name": "test-operator", "password": ADMIN_TEST_PASSWORD}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.json::<Value>().await.unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
 /// Password accounts can be created by an admin, log in with a session,
 /// and keep both the password and its hash out of config responses and TOML.
 #[tokio::test]
@@ -389,6 +419,7 @@ async fn password_accounts_login_and_keep_hashes_private() {
     let config = Config {
         port: 0,
         token: admin_token.clone(),
+        accounts: vec![password_admin()],
         ..Config::default()
     };
     config.save_merged(&path, 1).unwrap();
@@ -412,6 +443,16 @@ async fn password_accounts_login_and_keep_hashes_private() {
     let client = reqwest::Client::new();
     let password = "correct horse battery staple";
 
+    for endpoint in ["/config", "/config/accounts"] {
+        let legacy = client
+            .get(format!("{gw}{endpoint}"))
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(legacy.status(), StatusCode::UNAUTHORIZED);
+    }
+    let admin_token = sign_in_admin(&client, &gw).await;
     let created = client
         .post(format!("{gw}/config/accounts"))
         .bearer_auth(&admin_token)
@@ -558,8 +599,13 @@ async fn password_accounts_login_and_keep_hashes_private() {
         .json()
         .await
         .unwrap();
-    assert_eq!(admin_config["accounts"][0]["name"], "alice");
-    assert_eq!(admin_config["accounts"][0]["role"], "user");
+    let alice = admin_config["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|account| account["name"] == "alice")
+        .unwrap();
+    assert_eq!(alice["role"], "user");
     let admin_text = admin_config.to_string();
     assert!(!admin_text.contains(password), "{admin_text}");
     assert!(!admin_text.contains("argon2"), "{admin_text}");
@@ -4115,12 +4161,17 @@ async fn gateway_is_api_only_while_health_is_public() {
         .send()
         .await
         .unwrap();
-    assert_eq!(config.status(), StatusCode::OK);
-    let config: Value = config.json().await.unwrap();
-    assert_eq!(config["default_provider"], "mock");
-    assert_eq!(config["providers"][0]["id"], "mock");
-    assert_eq!(config["providers"][0]["key_count"], 1);
-    assert!(!config.to_string().contains("test-key"));
+    #[cfg(feature = "external")]
+    assert_eq!(config.status(), StatusCode::UNAUTHORIZED);
+    #[cfg(not(feature = "external"))]
+    {
+        assert_eq!(config.status(), StatusCode::OK);
+        let config: Value = config.json().await.unwrap();
+        assert_eq!(config["default_provider"], "mock");
+        assert_eq!(config["providers"][0]["id"], "mock");
+        assert_eq!(config["providers"][0]["key_count"], 1);
+        assert!(!config.to_string().contains("test-key"));
+    }
     let stats = client.get(format!("{gw}/stats")).send().await.unwrap();
     assert_eq!(stats.status(), StatusCode::UNAUTHORIZED);
 }
@@ -4724,6 +4775,7 @@ async fn account_api_keys_track_separate_usage_costs_without_wallets() {
         port: 0,
         token: "magpie-lite".into(),
         admin_token: admin_token.into(),
+        accounts: vec![password_admin()],
         provider: vec![ProviderConfig {
             id: "mock".into(),
             name: "Mock".into(),
@@ -4755,7 +4807,7 @@ async fn account_api_keys_track_separate_usage_costs_without_wallets() {
         default_provider: "mock".into(),
         ..Config::default()
     };
-    config.ingress.login_rpm_per_ip = 1;
+    config.ingress.login_rpm_per_ip = 2;
     config.ingress.inference_rpm_per_key = 2;
     config.pricing.models.insert(
         "mock/mock-model".into(),
@@ -4826,6 +4878,8 @@ async fn account_api_keys_track_separate_usage_costs_without_wallets() {
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let gw = format!("http://{addr}");
     let client = reqwest::Client::new();
+    let admin_session = sign_in_admin(&client, &gw).await;
+    let admin_token = admin_session.as_str();
     let updated = client
         .put(format!("{gw}/config/pricing"))
         .bearer_auth(admin_token)
@@ -4885,7 +4939,7 @@ async fn account_api_keys_track_separate_usage_costs_without_wallets() {
         .send()
         .await
         .unwrap();
-    assert_eq!(unauthorized.status(), StatusCode::FORBIDDEN);
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
 
     let persisted = ConfigStore::new(Config::load_merged(&path).unwrap(), None);
     let principal = persisted.principal_of(laptop_key).unwrap();

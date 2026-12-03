@@ -50,7 +50,12 @@ enum Command {
         command: GroupCommand,
     },
     /// Show request and usage statistics from the running gateway.
-    Stats,
+    Stats {
+        /// Console account used by the external gateway.
+        #[cfg(feature = "external")]
+        #[arg(long, default_value = "BaiZhi")]
+        account: String,
+    },
     /// List the models the configured providers serve.
     Models,
     /// Name the Image recognition model, or turn describing off: a
@@ -908,22 +913,49 @@ pub async fn main() -> Result<()> {
                 }
             }
         }
-        Command::Stats => {
+        Command::Stats {
+            #[cfg(feature = "external")]
+            account,
+        } => {
             let cfg = load_config(&cli.config)?;
-            let url = format!("http://127.0.0.1:{}/stats", cfg.port);
-            // With an admin token configured, the gateway token is the user
-            // role and would hide the admin cost layer from this report.
+            let base = format!("http://127.0.0.1:{}", cfg.port);
+            let url = format!("{base}/stats");
+            let client = magpie_gateway::upstream::http_client()?;
+            #[cfg(feature = "external")]
+            let token = {
+                let password = rpassword::prompt_password("password: ")?;
+                let login = client
+                    .post(format!("{base}/auth/login"))
+                    .json(&serde_json::json!({"name": account, "password": password}))
+                    .send()
+                    .await
+                    .context("signing in to the external gateway")?;
+                anyhow::ensure!(
+                    login.status().is_success(),
+                    "gateway sign-in returned {}",
+                    login.status()
+                );
+                let session: serde_json::Value = login.json().await?;
+                session["token"]
+                    .as_str()
+                    .context("gateway did not return a session")?
+                    .to_owned()
+            };
+            #[cfg(not(feature = "external"))]
             let token = if cfg.admin_token.is_empty() {
                 &cfg.token
             } else {
                 &cfg.admin_token
             };
-            let response = magpie_gateway::upstream::http_client()?
-                .get(&url)
-                .bearer_auth(token)
+            let response = client.get(&url).bearer_auth(&token).send().await;
+            #[cfg(feature = "external")]
+            let _ = client
+                .post(format!("{base}/auth/logout"))
+                .bearer_auth(&token)
                 .send()
-                .await
-                .with_context(|| format!("requesting {url}; is the gateway running?"))?;
+                .await;
+            let response =
+                response.with_context(|| format!("requesting {url}; is the gateway running?"))?;
             if !response.status().is_success() {
                 anyhow::bail!("gateway returned {}", response.status());
             }
