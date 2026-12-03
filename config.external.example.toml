@@ -18,7 +18,10 @@ id = "daily"
 name = "Daily"
 routes = ["deepseek/deepseek-chat"]
 
-# Create accounts from the console or run:
+# Initialize the BaiZhi administrator using the hidden password prompts:
+# magpie-external --config ./config.toml account init-admin
+# Sign in as BaiZhi to create users and issue API keys for them in the console.
+# To create an ordinary account from the terminal:
 # magpie-external --config ./config.toml account add alice --role user --group vip
 # Alice can sign in and issue API keys. The console tracks costs per key.
 
