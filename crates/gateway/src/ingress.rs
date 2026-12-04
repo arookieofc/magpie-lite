@@ -63,16 +63,16 @@ impl Ingress {
     ) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), u64> {
         let acct_rpm = rpm.saturating_mul(4).max(rpm);
         let acct_concurrency = concurrency.saturating_mul(4).max(concurrency);
-        let acct_permit = self
-            .accounts
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .enter(account, acct_rpm, acct_concurrency)?;
         let key_permit = self
             .callers
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .enter(caller, rpm, concurrency)?;
+        let acct_permit = self
+            .accounts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .enter(account, acct_rpm, acct_concurrency)?;
         Ok((key_permit, acct_permit))
     }
 

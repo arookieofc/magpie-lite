@@ -81,6 +81,7 @@ struct LaneWaitGuard {
     who: String,
     id: u64,
     armed: bool,
+    rx: oneshot::Receiver<()>,
 }
 
 impl Drop for LaneWaitGuard {
@@ -92,7 +93,7 @@ impl Drop for LaneWaitGuard {
         if let Some(lane) = map.get_mut(&self.who) {
             if let Some(pos) = lane.queue.iter().position(|(id, _)| *id == self.id) {
                 lane.queue.remove(pos);
-            } else {
+            } else if self.rx.try_recv().is_ok() {
                 lane.busy = lane.busy.saturating_sub(1);
                 grant(lane);
             }
@@ -189,15 +190,16 @@ impl Lanes {
             who: who.to_owned(),
             id,
             armed: true,
+            rx,
         };
         let sent = if wait > Duration::ZERO {
-            match timeout(wait, rx).await {
+            match timeout(wait, &mut wait_guard.rx).await {
                 Ok(Ok(())) => Ok(()),
                 Ok(Err(_)) => Err(LaneError::Waited),
                 Err(_) => Err(LaneError::Waited),
             }
         } else {
-            match rx.await {
+            match (&mut wait_guard.rx).await {
                 Ok(()) => Ok(()),
                 Err(_) => Err(LaneError::Waited),
             }
@@ -564,6 +566,41 @@ mod tests {
         ta.await.unwrap();
         tc.await.unwrap();
         assert_eq!(*order.lock().unwrap(), vec!["A", "C"]);
+        assert!(lanes.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelling_or_granting_under_lock_never_undercounts_busy() {
+        let lanes = Lanes::default();
+        let hold = lanes.take("k", 1, 0, Duration::ZERO).await.unwrap();
+        let (tx, rx) = oneshot::channel();
+        let id = {
+            let mut map = lanes.inner.lock().unwrap();
+            let lane = map.get_mut("k").unwrap();
+            let id = lane.next_id;
+            lane.next_id += 1;
+            lane.queue.push_back((id, tx));
+            id
+        };
+        let mut guard = LaneWaitGuard {
+            lanes: lanes.inner.clone(),
+            who: "k".to_owned(),
+            id,
+            armed: true,
+            rx,
+        };
+        // Timeout future drops without polling `guard.rx` after `hold` grants to it,
+        // or if `guard.rx` had already been popped without a successful send.
+        assert!(
+            timeout(Duration::from_millis(1), &mut guard.rx)
+                .await
+                .is_err()
+        );
+        // Dropping `hold` while `guard.rx` is still held inside `guard` grants the slot,
+        // and dropping `guard` afterwards cleanly returns that slot so `busy == 0`.
+        drop(hold);
+        assert_eq!(lanes.snapshot(), vec![("k".to_owned(), 1, 0, 1)]);
+        drop(guard);
         assert!(lanes.snapshot().is_empty());
     }
 }

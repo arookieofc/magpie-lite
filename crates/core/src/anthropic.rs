@@ -496,8 +496,9 @@ fn decode_usage(v: &Value) -> Usage {
             .or_else(|| {
                 v.get("cache_creation").and_then(|c| {
                     Some(
-                        c.get("ephemeral_5m_input_tokens")?.as_u64()?
-                            + c.get("ephemeral_1h_input_tokens")?.as_u64()?,
+                        c.get("ephemeral_5m_input_tokens")?
+                            .as_u64()?
+                            .saturating_add(c.get("ephemeral_1h_input_tokens")?.as_u64()?),
                     )
                 })
             }),
@@ -1030,7 +1031,10 @@ impl AnthropicStreamEncoder {
     }
 
     fn close_open(&mut self) -> Option<String> {
-        let (index, _) = self.open.take()?;
+        let (index, kind) = self.open.take()?;
+        if matches!(kind, BlockKind::ToolUse) {
+            self.tool_blocks.retain(|_, &mut b| b != index);
+        }
         Some(sse(
             "content_block_stop",
             &json!({"type": "content_block_stop", "index": index}),
@@ -1468,6 +1472,17 @@ mod search_state_tests {
                 name: "two".into(),
                 namespace: None,
             },
+            // Late delta/end for already-closed tool call 0 must not emit post-stop events.
+            StreamEvent::ToolCallDelta {
+                index: 0,
+                args: "{\"late\":1}".into(),
+            },
+            StreamEvent::ToolCallEnd { index: 0 },
+            StreamEvent::ToolCallDelta {
+                index: 1,
+                args: "{\"ok\":true}".into(),
+            },
+            StreamEvent::ToolCallEnd { index: 1 },
             StreamEvent::Stop(StopReason::ToolUse),
             StreamEvent::Done,
         ] {
@@ -1477,5 +1492,7 @@ mod search_state_tests {
         }
         assert_eq!(sse_out.matches("event: content_block_start").count(), 3, "{sse_out}");
         assert_eq!(sse_out.matches("event: content_block_stop").count(), 3, "{sse_out}");
+        assert!(!sse_out.contains("late"), "{sse_out}");
+        assert!(sse_out.contains("ok"), "{sse_out}");
     }
 }

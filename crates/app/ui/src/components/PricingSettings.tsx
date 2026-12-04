@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Coins, Plus, Trash2 } from "lucide-react";
 import * as api from "../api";
 import type { Config, ModelPrice, PricePeriod } from "../types";
@@ -70,12 +70,12 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
   const [rows, setRows] = useState<PriceRow[]>([]);
   const [groupRows, setGroupRows] = useState<GroupRow[]>([]);
   const [periodRows, setPeriodRows] = useState<PeriodRow[]>([]);
-  const [dirty, setDirty] = useState(false);
+  const dirtyRef = useRef(false);
   const [message, setMessage] = useState("");
   const revision = config?.revision ?? -1;
 
   useEffect(() => {
-    if (dirty) return;
+    if (dirtyRef.current) return;
     setRows(Object.entries(config?.pricing?.models ?? {}).map(([key, price]) => rowOf(key, price)));
     setGroupRows(
       Object.entries(config?.pricing?.group_multipliers ?? {}).map(([group, multiplier]) =>
@@ -90,20 +90,20 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
         ),
       ),
     );
-  }, [revision, dirty]);
+  }, [revision]);
 
   function patchRow(id: number, patch: Partial<PriceRow>) {
-    setDirty(true);
+    dirtyRef.current = true;
     setRows((prev) => prev.map((row) => (row.id === id ? { ...row, ...patch } : row)));
   }
 
   function patchGroupRow(id: number, patch: Partial<GroupRow>) {
-    setDirty(true);
+    dirtyRef.current = true;
     setGroupRows((prev) => prev.map((row) => (row.id === id ? { ...row, ...patch } : row)));
   }
 
   function patchPeriodRow(id: number, patch: Partial<PeriodRow>) {
-    setDirty(true);
+    dirtyRef.current = true;
     setPeriodRows((prev) => prev.map((row) => (row.id === id ? { ...row, ...patch } : row)));
   }
 
@@ -171,7 +171,7 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
         { models, group_multipliers, time_of_use },
         revision >= 0 ? { revision } : undefined,
       );
-      setDirty(false);
+      dirtyRef.current = false;
       setMessage(t("pricing.saved"));
       onChanged();
     } catch (err) {
@@ -200,7 +200,7 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
             <p className="setting-note">{t("pricing.modelsDesc")}</p>
           </div>
           <button type="button" className="btn sm ghost" disabled={busy} onClick={() => {
-            setDirty(true);
+            dirtyRef.current = true;
             setRows((prev) => [...prev, blankRow()]);
           }}>
             <Plus size={14} aria-hidden="true" />
@@ -277,7 +277,7 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
                   aria-label={t("pricing.remove")}
                   disabled={busy}
                   onClick={() => {
-                    setDirty(true);
+                    dirtyRef.current = true;
                     setRows((prev) => prev.filter((item) => item.id !== row.id));
                   }}
                 >
@@ -300,7 +300,7 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
             className="btn sm ghost"
             disabled={busy}
             onClick={() => {
-              setDirty(true);
+              dirtyRef.current = true;
               setGroupRows((prev) => [...prev, blankGroupRow()]);
             }}
           >
@@ -345,7 +345,7 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
                   aria-label={t("pricing.removeGroup")}
                   disabled={busy}
                   onClick={() => {
-                    setDirty(true);
+                    dirtyRef.current = true;
                     setGroupRows((prev) => prev.filter((item) => item.id !== row.id));
                   }}
                 >
@@ -368,7 +368,7 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
             className="btn sm ghost"
             disabled={busy}
             onClick={() => {
-              setDirty(true);
+              dirtyRef.current = true;
               setPeriodRows((prev) => [
                 ...prev, { id: ++rowSeq, key: "", start: "09:00", end: "18:00", multiplier: "1" },
               ]);
@@ -407,7 +407,7 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
                   aria-label={t("pricing.removePeriod")}
                   disabled={busy}
                   onClick={() => {
-                    setDirty(true);
+                    dirtyRef.current = true;
                     setPeriodRows((prev) => prev.filter((item) => item.id !== row.id));
                   }}
                 >

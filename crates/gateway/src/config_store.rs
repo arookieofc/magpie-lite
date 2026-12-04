@@ -471,17 +471,7 @@ impl ConfigStore {
             };
         }
         #[cfg(feature = "external")]
-        let revoked_accounts: Vec<String> = current
-            .accounts
-            .iter()
-            .filter(|old| {
-                next.accounts
-                    .iter()
-                    .find(|candidate| candidate.name == old.name)
-                    .is_none_or(|candidate| candidate.password_hash != old.password_hash)
-            })
-            .map(|account| account.name.clone())
-            .collect();
+        let revoked_accounts = accounts_to_revoke(&current, &next);
         {
             let mut published = self.0.current.write().unwrap_or_else(|p| p.into_inner());
             self.0.revision.store(revision, Ordering::Release);
@@ -592,10 +582,19 @@ impl ConfigStore {
             }
             // Publish configuration and revision under the same lock so readers
             // cannot pair old configuration with a new revision (or vice versa).
-            let mut published = store.0.current.write().unwrap_or_else(|p| p.into_inner());
-            store.0.revision.store(revision, Ordering::Release);
-            let snapshot = next.snapshot_with_revision(revision);
-            *published = Arc::new(next);
+            #[cfg(feature = "external")]
+            let revoked_accounts = accounts_to_revoke(&current, &next);
+            let snapshot = {
+                let mut published = store.0.current.write().unwrap_or_else(|p| p.into_inner());
+                store.0.revision.store(revision, Ordering::Release);
+                let snapshot = next.snapshot_with_revision(revision);
+                *published = Arc::new(next);
+                snapshot
+            };
+            #[cfg(feature = "external")]
+            for name in revoked_accounts {
+                store.revoke_account_sessions(&name);
+            }
             Ok(snapshot)
         })
         .await
@@ -757,6 +756,8 @@ impl ConfigStore {
                 };
             }
 
+            #[cfg(feature = "external")]
+            let revoked_accounts = accounts_to_revoke(&current, &next);
             let snapshot = next.snapshot_with_revision(revision);
             ledger.entries[entry_index].snapshot = Some(snapshot.clone());
             if ledger.entries.len() > IDEMPOTENCY_RETENTION {
@@ -768,9 +769,15 @@ impl ConfigStore {
                     error = %error.1,
                     "configuration saved but idempotency result could not be committed"
                 );
-                let mut published = store.0.current.write().unwrap_or_else(|p| p.into_inner());
-                store.0.revision.store(revision, Ordering::Release);
-                *published = Arc::new(next);
+                {
+                    let mut published = store.0.current.write().unwrap_or_else(|p| p.into_inner());
+                    store.0.revision.store(revision, Ordering::Release);
+                    *published = Arc::new(next);
+                }
+                #[cfg(feature = "external")]
+                for name in revoked_accounts {
+                    store.revoke_account_sessions(&name);
+                }
                 return Err((
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "configuration was saved but idempotency recovery is required before retrying"
@@ -778,9 +785,15 @@ impl ConfigStore {
                 ));
             }
 
-            let mut published = store.0.current.write().unwrap_or_else(|p| p.into_inner());
-            store.0.revision.store(revision, Ordering::Release);
-            *published = Arc::new(next);
+            {
+                let mut published = store.0.current.write().unwrap_or_else(|p| p.into_inner());
+                store.0.revision.store(revision, Ordering::Release);
+                *published = Arc::new(next);
+            }
+            #[cfg(feature = "external")]
+            for name in revoked_accounts {
+                store.revoke_account_sessions(&name);
+            }
             Ok((snapshot, false))
         })
         .await
@@ -791,6 +804,20 @@ impl ConfigStore {
             )
         })?
     }
+}
+
+#[cfg(feature = "external")]
+fn accounts_to_revoke(old: &Config, next: &Config) -> Vec<String> {
+    old.accounts
+        .iter()
+        .filter(|prev| {
+            next.accounts
+                .iter()
+                .find(|candidate| candidate.name == prev.name)
+                .is_none_or(|candidate| candidate.password_hash != prev.password_hash)
+        })
+        .map(|account| account.name.clone())
+        .collect()
 }
 
 #[cfg(test)]
@@ -1374,6 +1401,49 @@ mod tests {
         assert!(store.reload_from_disk().unwrap());
         assert!(store.authenticate(&alice_session.token).is_none());
         assert!(store.authenticate(&bob_session.token).is_none());
+    }
+
+    #[cfg(feature = "external")]
+    #[tokio::test]
+    async fn atomic_updates_revoke_sessions_once_and_replay_preserves_new_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let initial = Config {
+            token: "gw".into(),
+            accounts: vec![magpie_router::auth::AccountConfig {
+                name: "alice".into(),
+                password_hash: crate::password::hash("first valid password").unwrap(),
+                role: magpie_router::auth::Role::User,
+                ..Default::default()
+            }],
+            ..Config::default()
+        };
+        initial.save_merged(&path, 1).unwrap();
+        let store = ConfigStore::new(initial, Some(path));
+        let old_session = store.issue_session("alice").unwrap();
+        let req = IdempotencyRequest {
+            key: "reset-alice-1".into(),
+            scope: "account.update:alice".into(),
+            digest: store.idempotency_digest("account.update:alice", b"pw2"),
+        };
+        let (_, replayed) = store
+            .update_idempotent(Some(1), req.clone(), |cfg| {
+                cfg.accounts[0].password_hash =
+                    crate::password::hash("second valid password").unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(!replayed);
+        assert!(store.authenticate(&old_session.token).is_none());
+
+        let new_session = store.issue_session("alice").unwrap();
+        let (_, replayed) = store
+            .update_idempotent(Some(1), req, |_| Ok(()))
+            .await
+            .unwrap();
+        assert!(replayed);
+        assert!(store.authenticate(&new_session.token).is_some());
     }
 
     #[test]

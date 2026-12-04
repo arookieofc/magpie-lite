@@ -505,4 +505,58 @@ fn parallel_function_calls_without_ids_pair_uniquely_with_responses() {
     assert_ne!(calls[0].id, calls[1].id);
     assert_eq!(results[0].call_id, calls[0].id);
     assert_eq!(results[1].call_id, calls[1].id);
+
+    // Explicit response id must pop that call so a following id-less response pairs with the other call.
+    let mixed = gemini::decode_request(&json!({
+        "model": "gemini-2.5-flash",
+        "contents": [
+            {"role": "model", "parts": [
+                {"functionCall": {"id": "id_first", "name": "read", "args": {"path": "a"}}},
+                {"functionCall": {"id": "id_second", "name": "read", "args": {"path": "b"}}}
+            ]},
+            {"role": "user", "parts": [
+                {"functionResponse": {"id": "id_first", "name": "read", "response": {"content": "A"}}},
+                {"functionResponse": {"name": "read", "response": {"content": "B"}}}
+            ]}
+        ]
+    }))
+    .unwrap();
+    assert_eq!(mixed.messages[1].parts[0].call_id, "id_first");
+    assert_eq!(mixed.messages[1].parts[1].call_id, "id_second");
+}
+
+#[test]
+fn gemini_stream_encoder_interleaved_and_empty_arg_tool_calls() {
+    let mut enc = gemini::GeminiStreamEncoder::new("gemini-2.5-flash");
+    let mut frames = Vec::new();
+    for event in [
+        magpie_core::stream::StreamEvent::ToolCallStart {
+            index: 0,
+            id: "c0".into(),
+            name: "read".into(),
+            namespace: None,
+        },
+        magpie_core::stream::StreamEvent::ToolCallStart {
+            index: 1,
+            id: "c1".into(),
+            name: "ping".into(),
+            namespace: None,
+        },
+        magpie_core::stream::StreamEvent::ToolCallDelta {
+            index: 0,
+            args: "{\"path\":\"x\"}".into(),
+        },
+        magpie_core::stream::StreamEvent::ToolCallEnd { index: 0 },
+        magpie_core::stream::StreamEvent::ToolCallEnd { index: 1 },
+        magpie_core::stream::StreamEvent::Done,
+    ] {
+        if let Some(frame) = enc.encode(&event) {
+            frames.push(frame);
+        }
+    }
+    let joined = frames.join("");
+    assert!(joined.contains("\"path\":\"x\""), "{joined}");
+    assert!(joined.contains("\"name\":\"ping\""), "{joined}");
+    assert!(joined.contains("\"args\":{}"), "{joined}");
+    assert!(!joined.contains("\"args\":\"\""), "{joined}");
 }

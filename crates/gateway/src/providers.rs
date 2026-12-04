@@ -99,7 +99,8 @@ impl ProviderEdit {
             Some(keys) => (String::new(), keys),
             None => match existing {
                 Some(p)
-                    if !p.api_key_pool().is_empty() && !same_origin(&p.base_url, &self.base_url) =>
+                    if p.api_key_pool().iter().any(|k| !k.is_empty())
+                        && !same_origin(&p.base_url, &self.base_url) =>
                 {
                     return Err(
                         "re-enter API keys when changing a provider's host or scheme".to_owned(),
@@ -373,4 +374,50 @@ pub async fn delete(
             .await
     };
     response(result, StatusCode::OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyless_provider_allows_origin_change_while_keyed_requires_reentry() {
+        let mut cfg = Config::default();
+        let edit_keyless: ProviderEdit = serde_json::from_value(serde_json::json!({
+            "id": "ollama",
+            "protocol": "chat",
+            "base_url": "http://127.0.0.1:11434/v1",
+            "models": ["llama3"]
+        }))
+        .unwrap();
+        edit_keyless.apply(&mut cfg).unwrap();
+
+        let move_keyless: ProviderEdit = serde_json::from_value(serde_json::json!({
+            "id": "ollama",
+            "protocol": "chat",
+            "base_url": "http://127.0.0.1:11435/v1",
+            "models": ["llama3"]
+        }))
+        .unwrap();
+        assert!(move_keyless.materialize(&cfg).is_ok());
+
+        let add_keyed: ProviderEdit = serde_json::from_value(serde_json::json!({
+            "id": "openai",
+            "protocol": "chat",
+            "base_url": "https://api.openai.com/v1",
+            "api_keys": ["sk-test"],
+            "models": ["gpt-5"]
+        }))
+        .unwrap();
+        add_keyed.apply(&mut cfg).unwrap();
+
+        let move_keyed: ProviderEdit = serde_json::from_value(serde_json::json!({
+            "id": "openai",
+            "protocol": "chat",
+            "base_url": "https://proxy.example/v1",
+            "models": ["gpt-5"]
+        }))
+        .unwrap();
+        assert!(move_keyed.materialize(&cfg).is_err());
+    }
 }

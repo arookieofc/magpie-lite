@@ -77,17 +77,27 @@ pub fn secrets_path_for(config_path: &std::path::Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("secrets.enc"))
 }
 
+static MACHINE_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 /// Stable machine code for key derivation. No new deps: OS-native source
 /// first, hostname/user fallback last. Empty means failure, never a
 /// constant key.
 pub fn machine_id() -> anyhow::Result<String> {
-    if let Some(id) = machine_id_native() {
+    if let Some(id) = MACHINE_ID.get() {
+        return Ok(id.clone());
+    }
+    let id = if let Some(id) = machine_id_native() {
         let id = id.trim().to_lowercase();
         if !id.is_empty() {
-            return Ok(id);
+            id
+        } else {
+            machine_id_fallback()?
         }
-    }
-    machine_id_fallback()
+    } else {
+        machine_id_fallback()?
+    };
+    let _ = MACHINE_ID.set(id.clone());
+    Ok(id)
 }
 
 #[cfg(target_os = "windows")]

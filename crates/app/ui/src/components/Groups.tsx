@@ -361,7 +361,8 @@ export default function Groups({ external, config, stats, busy, setBusy, onChang
     setBusy(true);
     setMessage(method === "DELETE" ? t("groups.deleting") : t("common.saving"));
     try {
-      await api.request(path, method, body);
+      const revOpts = config?.revision !== undefined ? { revision: config.revision } : undefined;
+      await api.request(path, method, body, revOpts);
       setMessage(success);
       return true;
     } catch (err) {
@@ -389,7 +390,8 @@ export default function Groups({ external, config, stats, busy, setBusy, onChang
     setBusy(true);
     setVisionMessage(t("groups.visionSaving"));
     try {
-      await api.put("/config/vision", { vision: value });
+      const revOpts = config?.revision !== undefined ? { revision: config.revision } : undefined;
+      await api.put("/config/vision", { vision: value }, revOpts);
       setVisionMessage(
         value === null || value === "off" ? t("groups.visionOff") : t("groups.visionSet", { v: value }),
       );
@@ -584,7 +586,12 @@ export default function Groups({ external, config, stats, busy, setBusy, onChang
     setBusy(true);
     setMessage(t("groups.picking", { m: member }));
     try {
-      await api.put(`/config/groups/${encodeURIComponent(group.id)}`, { ...group, pick: member });
+      const revOpts = config?.revision !== undefined ? { revision: config.revision } : undefined;
+      await api.put(
+        `/config/groups/${encodeURIComponent(group.id)}`,
+        { ...group, pick: member },
+        revOpts,
+      );
       setMessage(t("groups.picked", { id: group.id, m: member }));
       onChanged();
     } catch (err) {
@@ -603,7 +610,7 @@ export default function Groups({ external, config, stats, busy, setBusy, onChang
     const ok = await mutate(
       `/config/groups/${encodeURIComponent(group.id)}`,
       "DELETE",
-      null,
+      undefined,
       group.auto ? t("groups.hiddenMsg") : t("groups.deletedMsg"),
     );
     if (ok) onChanged();

@@ -398,7 +398,10 @@ fn open_request_log(
     #[cfg(feature = "external")]
     {
         let store = shared_store.context("the external gateway requires an audit database")?;
-        return RequestLog::open_audit(store, history_path.or(config.history_path.as_ref()).map(|path| path.as_path()));
+        RequestLog::open_audit(
+            store,
+            history_path.or(config.history_path.as_ref()).map(|path| path.as_path()),
+        )
     }
     #[cfg(not(feature = "external"))]
     {
@@ -653,14 +656,14 @@ async fn stats(
         );
     }
 
-    let mut snapshot = {
-        let log = state.requests.lock().unwrap_or_else(|error| error.into_inner());
-        log.snapshot_filtered(query.from, query.to)
-    };
     #[cfg(feature = "external")]
     let _stats_permit = match ingress.stats_query(principal.name.clone()) {
         Ok(permit) => permit,
         Err(seconds) => return ingress_rejected(CHAT_ERROR_WIRE, "too many usage queries", seconds),
+    };
+    let mut snapshot = {
+        let log = state.requests.lock().unwrap_or_else(|error| error.into_inner());
+        log.snapshot_filtered(query.from, query.to)
     };
     #[cfg(feature = "external")]
     let audit = state.requests.lock().unwrap_or_else(|error| error.into_inner()).audit_store();
@@ -1730,7 +1733,6 @@ async fn update_account(
         },
         None => None,
     };
-    let password_changed = password_hash.is_some();
     let target = name.clone();
     let change = move |config: &mut Config| {
         let Some(account) = config
@@ -1762,9 +1764,6 @@ async fn update_account(
     } else {
         state.config.update_if_revision(expected, change).await
     };
-    if result.is_ok() && password_changed {
-        state.config.revoke_account_sessions(&name);
-    }
     group_update_response(result, StatusCode::OK)
 }
 
@@ -1804,9 +1803,6 @@ async fn delete_account(
     } else {
         state.config.update_if_revision(expected, change).await
     };
-    if result.is_ok() {
-        state.config.revoke_account_sessions(&name);
-    }
     group_update_response(result, StatusCode::OK)
 }
 
@@ -2699,12 +2695,16 @@ fn prepare(
     } else {
         (creq.model.clone(), String::new())
     };
-    let (provider, upstream_model, fixed_effort, levels, group_plan, group_route_index) =
+    let (provider, upstream_model, fixed_effort, levels, group_plan, group_route_index, group_affinity) =
         if let Some(group) = config.group_by_ref(&request_base) {
             // Both spellings land on the internal id, so rotation,
             // affinity and usage count them as one group.
             let group_id = group.id.clone();
             let levels = group.levels.clone();
+            let group_affinity = (
+                group.affinity,
+                group.routing == crate::config::RoutingPolicy::Rotate,
+            );
             let free: Vec<bool> = group
                 .routes
                 .iter()
@@ -2757,6 +2757,7 @@ fn prepare(
                     routes,
                 }),
                 Some(route_index),
+                Some(group_affinity),
             )
         } else {
             let Some((provider, upstream_model)) = config.resolve(&request_base) else {
@@ -2776,15 +2777,13 @@ fn prepare(
                 Vec::new(),
                 None,
                 None,
+                None,
             )
         };
-    let affinity = if let Some(plan) = group_plan.as_ref() {
-        let group = config.group(&plan.id).expect("group just resolved");
-        (
-            format!("group/{}", plan.id),
-            group.affinity,
-            group.routing == crate::config::RoutingPolicy::Rotate,
-        )
+    let affinity = if let (Some(plan), Some((affinity, rotate))) =
+        (group_plan.as_ref(), group_affinity)
+    {
+        (format!("group/{}", plan.id), affinity, rotate)
     } else {
         (
             format!("{}/{}", provider.id, upstream_model),

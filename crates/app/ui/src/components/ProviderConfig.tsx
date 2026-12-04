@@ -411,7 +411,8 @@ export default function ProviderConfig({ config, presets: propPresets, busy, set
     setBusy(true);
     setQuickMsg(t("prov.saving"));
     try {
-      await api.request("/config/providers", "POST", body);
+      const revOpts = config?.revision !== undefined ? { revision: config.revision } : undefined;
+      await api.request("/config/providers", "POST", body, revOpts);
       setQuick(null);
       setQuickMsg("");
       setMessage(t("prov.saved"));
@@ -585,10 +586,12 @@ export default function ProviderConfig({ config, presets: propPresets, busy, set
     setBusy(true);
     setMessage(t("prov.saving"));
     try {
+      const revOpts = config?.revision !== undefined ? { revision: config.revision } : undefined;
       await api.request(
         isNew ? "/config/providers" : `/config/providers/${encodeURIComponent(editing as string)}`,
         isNew ? "POST" : "PUT",
         body,
+        revOpts,
       );
       close();
       setMessage(t("prov.saved"));
@@ -606,7 +609,8 @@ export default function ProviderConfig({ config, presets: propPresets, busy, set
     setBusy(true);
     setMessage(t("prov.deleting"));
     try {
-      await api.del(`/config/providers/${encodeURIComponent(p.id)}`);
+      const revOpts = config?.revision !== undefined ? { revision: config.revision } : undefined;
+      await api.del(`/config/providers/${encodeURIComponent(p.id)}`, revOpts);
       setMessage(t("prov.deleted"));
       onChanged();
       setEditing(false);
@@ -639,19 +643,26 @@ export default function ProviderConfig({ config, presets: propPresets, busy, set
       if (operation === "models") {
         const found = result.models ?? [];
         setDraft((d) => {
-          const patch: Partial<Draft> = {};
+          const buckets = {
+            models: lines(d.models),
+            embeddings: lines(d.embeddings),
+            rerankers: lines(d.rerankers),
+            ocrs: lines(d.ocrs),
+          };
           for (const id of found) {
             const kind = servesOf(id);
             const bucket = kind === "embedding" ? "embeddings"
               : kind === "rerank" ? "rerankers"
               : kind === "ocr" ? "ocrs" : "models";
-            const current = lines(d[bucket]);
-            if (!current.includes(id)) patch[bucket] = [...current, id].join("\n");
+            if (!buckets[bucket].includes(id)) buckets[bucket].push(id);
           }
-          for (const bucket of ["models", "embeddings", "rerankers", "ocrs"] as const) {
-            if (patch[bucket] === undefined) patch[bucket] = lines(d[bucket]).join("\n");
-          }
-          return { ...d, ...patch };
+          return {
+            ...d,
+            models: buckets.models.join("\n"),
+            embeddings: buckets.embeddings.join("\n"),
+            rerankers: buckets.rerankers.join("\n"),
+            ocrs: buckets.ocrs.join("\n"),
+          };
         });
         setDiscovered(found);
         setMessage(t("prov.discovered", { n: found.length }));

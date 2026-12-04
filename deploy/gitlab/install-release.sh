@@ -22,13 +22,13 @@ flock -x 9
 mkdir -p releases
 release="releases/$revision"
 previous="$(readlink current || true)"
+expected_sha="$(awk '{print $1}' "$staging/release.tar.gz.sha256")"
+actual_sha="$(sha256sum "$staging/release.tar.gz" | awk '{print $1}')"
+if [[ ! "$expected_sha" =~ ^[a-f0-9]{64}$ || "$expected_sha" != "$actual_sha" ]]; then
+    printf 'Release archive checksum mismatch.\n' >&2
+    exit 1
+fi
 if [[ ! -d "$release" ]]; then
-    expected_sha="$(awk '{print $1}' "$staging/release.tar.gz.sha256")"
-    actual_sha="$(sha256sum "$staging/release.tar.gz" | awk '{print $1}')"
-    if [[ ! "$expected_sha" =~ ^[a-f0-9]{64}$ || "$expected_sha" != "$actual_sha" ]]; then
-        printf 'Release archive checksum mismatch.\n' >&2
-        exit 1
-    fi
     mkdir "$staging/tree"
     trap 'rm -rf -- "$staging/tree"' EXIT
     tar -xzf "$staging/release.tar.gz" -C "$staging/tree" --no-same-owner --no-same-permissions
@@ -56,15 +56,14 @@ check_health() {
 }
 
 prune_releases() {
-    local keep_current keep_previous entry base kept_new=0
-    keep_current="$(basename "$(readlink current || true)")"
+    local keep_current keep_previous base kept_new=0
+    keep_current="$(basename -- "$(readlink -- current || true)")"
     keep_previous=""
     if [[ -n "$previous" ]]; then
-        keep_previous="$(basename "$previous")"
+        keep_previous="$(basename -- "$previous")"
     fi
-    for entry in $(ls -1dt releases/*/ 2>/dev/null || true); do
-        [[ -d "$entry" ]] || continue
-        base="$(basename "${entry%/}")"
+    while IFS= read -r base; do
+        [[ -n "$base" && -d "releases/$base" ]] || continue
         if [[ "$base" == "$keep_current" || ( -n "$keep_previous" && "$base" == "$keep_previous" ) ]]; then
             continue
         fi
@@ -73,7 +72,7 @@ prune_releases() {
             continue
         fi
         rm -rf -- "releases/$base" || true
-    done
+    done < <(find releases -mindepth 1 -maxdepth 1 -type d -printf '%T@ %f\n' 2>/dev/null | sort -rn | awk '{print $2}')
 }
 
 activate "$release"

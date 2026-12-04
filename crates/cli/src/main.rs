@@ -418,8 +418,14 @@ fn load_config(path: &Option<std::path::PathBuf>) -> Result<Config> {
     Config::load_merged(&path).with_context(|| format!("loading {}", path.display()))
 }
 
-fn save_config(path: &std::path::Path, config: &Config) -> Result<()> {
+fn update_config<T>(
+    path: &std::path::Path,
+    change: impl FnOnce(&mut Config) -> Result<T>,
+) -> Result<T> {
     let _lock = magpie_gateway::config_store::lock_config_file(path)?;
+    let mut cfg =
+        Config::load_merged(path).with_context(|| format!("loading {}", path.display()))?;
+    let outcome = change(&mut cfg)?;
     let revision = if path.exists() {
         Config::persisted_revision(path)?
             .checked_add(1)
@@ -427,8 +433,8 @@ fn save_config(path: &std::path::Path, config: &Config) -> Result<()> {
     } else {
         1
     };
-    config.save_merged(path, revision)?;
-    Ok(())
+    cfg.save_merged(path, revision)?;
+    Ok(outcome)
 }
 
 /// Read a new account password, hashing it the same way the console does.
@@ -599,43 +605,46 @@ pub async fn main() -> Result<()> {
                     api_keys.extend(stdin_keys);
                 }
                 let path = provider_path(&cli.config)?;
-                let mut cfg = Config::load_merged(&path)?;
-                let provider = ProviderConfig {
-                    id: id.clone(),
-                    name: name.unwrap_or_default(),
-                    protocol,
-                    base_url: base_url.clone(),
-                    api_key: String::new(),
-                    api_keys,
-                    models,
-                    embeddings,
-                    rerankers,
-                    ocrs,
-                    contexts: contexts.into_iter().collect(),
-                    outputs: outputs.into_iter().collect(),
-                    free_models,
-                    key_cooldown_ms,
-                    routing,
-                    weights: key_weights,
-                    key_limits,
-                    // A known vendor's host prefills capability metadata;
-                    // a stored provider's customized metadata is kept.
-                    capabilities: presets::capabilities_for_add(
-                        cfg.provider(&id).map(|p| &p.capabilities),
-                        &base_url,
+                let contexts: std::collections::BTreeMap<_, _> = contexts.into_iter().collect();
+                let outputs: std::collections::BTreeMap<_, _> = outputs.into_iter().collect();
+                update_config(&path, |cfg| {
+                    let provider = ProviderConfig {
+                        id: id.clone(),
+                        name: name.unwrap_or_default(),
                         protocol,
-                    ),
-                    affinity,
-                    max_concurrency,
-                    max_rpm,
-                    queue_limit,
-                    queue_wait_s,
-                    pin_upstream,
-                    key_generation: 0,
-                    icon: String::new(),
-                };
-                cfg.set_provider(provider, default)?;
-                save_config(&path, &cfg)?;
+                        base_url: base_url.clone(),
+                        api_key: String::new(),
+                        api_keys,
+                        models,
+                        embeddings,
+                        rerankers,
+                        ocrs,
+                        contexts,
+                        outputs,
+                        free_models,
+                        key_cooldown_ms,
+                        routing,
+                        weights: key_weights,
+                        key_limits,
+                        // A known vendor's host prefills capability metadata;
+                        // a stored provider's customized metadata is kept.
+                        capabilities: presets::capabilities_for_add(
+                            cfg.provider(&id).map(|p| &p.capabilities),
+                            &base_url,
+                            protocol,
+                        ),
+                        affinity,
+                        max_concurrency,
+                        max_rpm,
+                        queue_limit,
+                        queue_wait_s,
+                        pin_upstream,
+                        key_generation: 0,
+                        icon: String::new(),
+                    };
+                    cfg.set_provider(provider, default)?;
+                    Ok(())
+                })?;
                 println!("saved provider `{}` to {}", id, path.display());
             }
             ProviderCommand::List => {
@@ -690,9 +699,10 @@ pub async fn main() -> Result<()> {
             }
             ProviderCommand::Rm { id } => {
                 let path = provider_path(&cli.config)?;
-                let mut cfg = Config::load_merged(&path)?;
-                cfg.remove_provider(&id)?;
-                save_config(&path, &cfg)?;
+                update_config(&path, |cfg| {
+                    cfg.remove_provider(&id)?;
+                    Ok(())
+                })?;
                 println!("removed provider `{id}`");
             }
         },
@@ -714,7 +724,6 @@ pub async fn main() -> Result<()> {
                     pick,
                 } => {
                     let path = provider_path(&cli.config)?;
-                    let mut cfg = Config::load_merged(&path)?;
                     let mut parsed = Vec::with_capacity(rules.len());
                     for (index, raw) in rules.iter().enumerate() {
                         let rule: Rule = serde_json::from_str(raw).with_context(|| {
@@ -744,21 +753,23 @@ pub async fn main() -> Result<()> {
                         group.pick = group.pick_member(&group.pick.clone())?;
                         group.routing = RoutingPolicy::Manual;
                     }
-                    cfg.clean_member_efforts(&mut group);
-                    group.validate()?;
-                    group.check_classifier(&cfg)?;
-                    for route in &group.routes {
-                        let provider = route.split_once('/').unwrap().0;
-                        if cfg.provider(provider).is_none() {
-                            anyhow::bail!("unknown provider `{provider}`");
+                    update_config(&path, |cfg| {
+                        cfg.clean_member_efforts(&mut group);
+                        group.validate()?;
+                        group.check_classifier(cfg)?;
+                        for route in &group.routes {
+                            let provider = route.split_once('/').unwrap().0;
+                            if cfg.provider(provider).is_none() {
+                                anyhow::bail!("unknown provider `{provider}`");
+                            }
                         }
-                    }
-                    match cfg.group.iter().position(|g| g.id == id) {
-                        Some(i) => cfg.group[i] = group,
-                        None => cfg.group.push(group),
-                    }
-                    cfg.hidden_auto_groups.retain(|hidden| hidden != &id);
-                    save_config(&path, &cfg)?;
+                        match cfg.group.iter().position(|g| g.id == id) {
+                            Some(i) => cfg.group[i] = group,
+                            None => cfg.group.push(group),
+                        }
+                        cfg.hidden_auto_groups.retain(|hidden| hidden != &id);
+                        Ok(())
+                    })?;
                     println!("saved group `group/{id}` to {}", path.display());
                 }
                 GroupCommand::List => {
@@ -860,48 +871,53 @@ pub async fn main() -> Result<()> {
                 }
                 GroupCommand::Rm { id } => {
                     let path = provider_path(&cli.config)?;
-                    let mut cfg = Config::load_merged(&path)?;
-                    // A found group is addressed by its public ref too.
-                    let id = cfg.group_by_ref(&id).map(|g| g.id).unwrap_or(id);
-                    let before = cfg.group.len();
-                    cfg.group.retain(|g| g.id != id);
-                    if cfg.group.len() != before {
-                        save_config(&path, &cfg)?;
-                        println!("removed group `{id}`");
-                    } else if cfg.group(&id).is_some() {
-                        // Found, never changed: hide it rather than deleting
-                        // what the providers still derive.
-                        if !cfg.hidden_auto_groups.iter().any(|hidden| hidden == &id) {
-                            cfg.hidden_auto_groups.push(id.clone());
+                    let (id, hid) = update_config(&path, |cfg| {
+                        // A found group is addressed by its public ref too.
+                        let id = cfg.group_by_ref(&id).map(|g| g.id).unwrap_or(id);
+                        let before = cfg.group.len();
+                        cfg.group.retain(|g| g.id != id);
+                        if cfg.group.len() != before {
+                            Ok((id, false))
+                        } else if cfg.group(&id).is_some() {
+                            // Found, never changed: hide it rather than deleting
+                            // what the providers still derive.
+                            if !cfg.hidden_auto_groups.iter().any(|hidden| hidden == &id) {
+                                cfg.hidden_auto_groups.push(id.clone());
+                            }
+                            Ok((id, true))
+                        } else {
+                            anyhow::bail!("no group `{id}`");
                         }
-                        save_config(&path, &cfg)?;
+                    })?;
+                    if hid {
                         println!("hid found group `{id}`; `group list` brings it back");
                     } else {
-                        anyhow::bail!("no group `{id}`");
+                        println!("removed group `{id}`");
                     }
                 }
                 GroupCommand::Pick { id, member } => {
                     let path = provider_path(&cli.config)?;
-                    let mut cfg = Config::load_merged(&path)?;
-                    // A found group is addressed by its public ref too.
-                    let id = cfg.group_by_ref(&id).map(|g| g.id).unwrap_or(id);
-                    let Some(index) = cfg.group.iter().position(|g| g.id == id) else {
-                        anyhow::bail!("no group `{id}`");
-                    };
-                    // Refused when the member is not in the group; a bare
-                    // model id one member has names it (the reference's
-                    // `pickMember`, #317).
-                    let pick = cfg.group[index].pick_member(&member)?;
-                    cfg.group[index].pick = pick.clone();
-                    cfg.group[index].routing = RoutingPolicy::Manual;
-                    cfg.group[index].validate()?;
-                    save_config(&path, &cfg)?;
+                    let (id, pick) = update_config(&path, |cfg| {
+                        // A found group is addressed by its public ref too.
+                        let id = cfg.group_by_ref(&id).map(|g| g.id).unwrap_or(id);
+                        let Some(index) = cfg.group.iter().position(|g| g.id == id) else {
+                            anyhow::bail!("no group `{id}`");
+                        };
+                        // Refused when the member is not in the group; a bare
+                        // model id one member has names it (the reference's
+                        // `pickMember`, #317).
+                        let pick = cfg.group[index].pick_member(&member)?;
+                        cfg.group[index].pick = pick.clone();
+                        cfg.group[index].routing = RoutingPolicy::Manual;
+                        cfg.group[index].validate()?;
+                        Ok((id, pick))
+                    })?;
                     println!("group `group/{id}` now sends every request to `{pick}`");
                 }
                 GroupCommand::Auto { state } => {
                     let path = provider_path(&cli.config)?;
-                    let mut cfg = Config::load_merged(&path)?;
                     let Some(state) = state else {
+                        let cfg = Config::load_merged(&path)?;
                         // Lite classifiers name models, never groups, and
                         // routes name providers directly, so no user group
                         // can hold a found one: turning them off orphans
@@ -923,8 +939,10 @@ pub async fn main() -> Result<()> {
                         "off" | "false" | "no" | "0" => false,
                         _ => anyhow::bail!("magpie-lite group auto [on|off]"),
                     };
-                    cfg.no_auto_groups = !on;
-                    save_config(&path, &cfg)?;
+                    update_config(&path, |cfg| {
+                        cfg.no_auto_groups = !on;
+                        Ok(())
+                    })?;
                     if on {
                         println!(
                             "found groups are on · a model two or more providers serve is a group of them again"
@@ -1008,8 +1026,8 @@ pub async fn main() -> Result<()> {
         }
         Command::Vision { state } => {
             let path = provider_path(&cli.config)?;
-            let mut cfg = Config::load_merged(&path)?;
             let Some(state) = state else {
+                let cfg = Config::load_merged(&path)?;
                 match cfg.vision.as_deref() {
                     None | Some("") | Some("off") => println!(
                         "image recognition is off · a text-only model refuses a current user image and omits the rest; `magpie-lite vision provider/model` describes them instead"
@@ -1025,9 +1043,11 @@ pub async fn main() -> Result<()> {
             } else {
                 Some(state.clone())
             };
-            magpie_gateway::config::check_vision(vision.as_deref(), &cfg)?;
-            cfg.vision = vision.clone();
-            save_config(&path, &cfg)?;
+            update_config(&path, |cfg| {
+                magpie_gateway::config::check_vision(vision.as_deref(), cfg)?;
+                cfg.vision = vision.clone();
+                Ok(())
+            })?;
             match vision.as_deref() {
                 Some("off") => println!("image recognition is off"),
                 Some(want) => println!("image recognition is {want}"),
@@ -1067,6 +1087,7 @@ pub async fn main() -> Result<()> {
                     }
                 }
                 SecretsCommand::Migrate => {
+                    let _lock = magpie_gateway::config_store::lock_config_file(&path)?;
                     let before = Config::load(&path)
                         .with_context(|| format!("loading {}", path.display()))?;
                     if !before.has_secrets() {
@@ -1086,6 +1107,7 @@ pub async fn main() -> Result<()> {
                     );
                 }
                 SecretsCommand::Recover => {
+                    let _lock = magpie_gateway::config_store::lock_config_file(&path)?;
                     Config::recover_secrets(&path)
                         .with_context(|| format!("recovering {}", path.display()))?;
                     println!(
@@ -1117,17 +1139,23 @@ pub async fn main() -> Result<()> {
                         role: Role::Admin,
                         ..Default::default()
                     };
-                    let mut next = cfg.clone();
-                    next.accounts.push(account.clone());
-                    next.validate_accounts_complete()?;
-                    magpie_gateway::ConfigStore::new(cfg, Some(path))
-                        .update(move |config| {
-                            config.accounts.push(account);
-                            Ok(())
-                        })
-                        .await
-                        .map_err(|(_, message)| anyhow::anyhow!(message))?;
-                    println!("created administrator account `{name}`");
+                    let created = update_config(&path, |config| {
+                        if let Some(existing) = config.accounts.iter().find(|a| a.name == name) {
+                            anyhow::ensure!(
+                                existing.role == Role::Admin,
+                                "account `{name}` already exists without the admin role"
+                            );
+                            return Ok(false);
+                        }
+                        config.accounts.push(account);
+                        config.validate_accounts_complete()?;
+                        Ok(true)
+                    })?;
+                    if created {
+                        println!("created administrator account `{name}`");
+                    } else {
+                        println!("administrator account `{name}` already exists");
+                    }
                 }
                 AccountCommand::Add {
                     name,
@@ -1138,27 +1166,28 @@ pub async fn main() -> Result<()> {
                     let role = parse_role(&role)?;
                     let password = read_new_password(password_stdin)?;
                     let hash = magpie_gateway::password::hash(&password)?;
-                    let mut cfg = Config::load_merged(&path)?;
-                    let created = !cfg.accounts.iter().any(|account| account.name == name);
-                    match cfg.accounts.iter_mut().find(|account| account.name == name) {
-                        Some(account) => {
-                            account.role = role;
-                            if let Some(group) = group.clone() {
-                                account.group = group;
+                    let created = update_config(&path, |cfg| {
+                        let created = !cfg.accounts.iter().any(|account| account.name == name);
+                        match cfg.accounts.iter_mut().find(|account| account.name == name) {
+                            Some(account) => {
+                                account.role = role;
+                                if let Some(group) = group.clone() {
+                                    account.group = group;
+                                }
+                                account.password_hash = hash;
+                                account.password.clear();
                             }
-                            account.password_hash = hash;
-                            account.password.clear();
+                            None => cfg.accounts.push(AccountConfig {
+                                name: name.clone(),
+                                password_hash: hash,
+                                password: String::new(),
+                                role,
+                                group: group.clone().unwrap_or_default(),
+                            }),
                         }
-                        None => cfg.accounts.push(AccountConfig {
-                            name: name.clone(),
-                            password_hash: hash,
-                            password: String::new(),
-                            role,
-                            group: group.clone().unwrap_or_default(),
-                        }),
-                    }
-                    cfg.validate_accounts_complete()?;
-                    save_config(&path, &cfg)?;
+                        cfg.validate_accounts_complete()?;
+                        Ok(created)
+                    })?;
                     println!(
                         "{} password account `{name}` ({}) in {}",
                         if created { "created" } else { "updated" },
@@ -1172,15 +1201,16 @@ pub async fn main() -> Result<()> {
                 } => {
                     let password = read_new_password(password_stdin)?;
                     let hash = magpie_gateway::password::hash(&password)?;
-                    let mut cfg = Config::load_merged(&path)?;
-                    let Some(account) =
-                        cfg.accounts.iter_mut().find(|account| account.name == name)
-                    else {
-                        anyhow::bail!("no password account `{name}` in {}", path.display());
-                    };
-                    account.password_hash = hash;
-                    account.password.clear();
-                    save_config(&path, &cfg)?;
+                    update_config(&path, |cfg| {
+                        let Some(account) =
+                            cfg.accounts.iter_mut().find(|account| account.name == name)
+                        else {
+                            anyhow::bail!("no password account `{name}` in {}", path.display());
+                        };
+                        account.password_hash = hash;
+                        account.password.clear();
+                        Ok(())
+                    })?;
                     println!("reset the password for `{name}`");
                 }
                 AccountCommand::List => {
@@ -1201,14 +1231,15 @@ pub async fn main() -> Result<()> {
                     }
                 }
                 AccountCommand::Rm { name } => {
-                    let mut cfg = Config::load_merged(&path)?;
-                    let before = cfg.accounts.len();
-                    cfg.accounts.retain(|account| account.name != name);
-                    if cfg.accounts.len() == before {
-                        anyhow::bail!("no password account `{name}` in {}", path.display());
-                    }
-                    cfg.tokens.retain(|token| token.account != name);
-                    save_config(&path, &cfg)?;
+                    update_config(&path, |cfg| {
+                        let before = cfg.accounts.len();
+                        cfg.accounts.retain(|account| account.name != name);
+                        if cfg.accounts.len() == before {
+                            anyhow::bail!("no password account `{name}` in {}", path.display());
+                        }
+                        cfg.tokens.retain(|token| token.account != name);
+                        Ok(())
+                    })?;
                     println!(
                         "removed password account `{name}`; sign-ins already open stay until the gateway restarts"
                     );
@@ -1235,36 +1266,37 @@ pub async fn main() -> Result<()> {
                             "give at least one of --input, --output, --cache-read, --cache-write"
                         );
                     }
-                    let mut cfg = Config::load_merged(&path)?;
-                    let price = cfg.pricing.models.entry(model.clone()).or_default();
-                    if let Some(value) = input {
-                        price.input = value;
-                    }
-                    if let Some(value) = output {
-                        price.output = value;
-                    }
-                    if let Some(value) = cache_read {
-                        price.cache_read = value;
-                    }
-                    if let Some(value) = cache_write {
-                        price.cache_write = value;
-                    }
-                    cfg.pricing
-                        .validate()
-                        .map_err(|error| anyhow::anyhow!("{error}"))?;
-                    let price = cfg.pricing.models.get(&model).copied().unwrap_or_default();
-                    save_config(&path, &cfg)?;
+                    let price = update_config(&path, |cfg| {
+                        let price = cfg.pricing.models.entry(model.clone()).or_default();
+                        if let Some(value) = input {
+                            price.input = value;
+                        }
+                        if let Some(value) = output {
+                            price.output = value;
+                        }
+                        if let Some(value) = cache_read {
+                            price.cache_read = value;
+                        }
+                        if let Some(value) = cache_write {
+                            price.cache_write = value;
+                        }
+                        cfg.pricing
+                            .validate()
+                            .map_err(|error| anyhow::anyhow!("{error}"))?;
+                        Ok(cfg.pricing.models.get(&model).copied().unwrap_or_default())
+                    })?;
                     println!(
                         "price for `{model}`: input {} / output {} / cache read {} / cache write {} USD per million tokens",
                         price.input, price.output, price.cache_read, price.cache_write
                     );
                 }
                 PriceCommand::Rm { model } => {
-                    let mut cfg = Config::load_merged(&path)?;
-                    if cfg.pricing.models.remove(&model).is_none() {
-                        anyhow::bail!("no sell price for `{model}` in {}", path.display());
-                    }
-                    save_config(&path, &cfg)?;
+                    update_config(&path, |cfg| {
+                        if cfg.pricing.models.remove(&model).is_none() {
+                            anyhow::bail!("no sell price for `{model}` in {}", path.display());
+                        }
+                        Ok(())
+                    })?;
                     println!(
                         "removed our price for `{model}`; it bills at the upstream list price"
                     );
@@ -1297,23 +1329,25 @@ pub async fn main() -> Result<()> {
                 }
                 PriceCommand::Group { command } => match command {
                     PriceGroupCommand::Set { group, multiplier } => {
-                        let mut cfg = Config::load_merged(&path)?;
-                        cfg.pricing
-                            .group_multipliers
-                            .insert(group.clone(), multiplier);
-                        cfg.pricing.validate()?;
-                        save_config(&path, &cfg)?;
+                        update_config(&path, |cfg| {
+                            cfg.pricing
+                                .group_multipliers
+                                .insert(group.clone(), multiplier);
+                            cfg.pricing.validate()?;
+                            Ok(())
+                        })?;
                         println!("group `{group}` pays {multiplier} of the normal sell price");
                     }
                     PriceGroupCommand::Rm { group } => {
-                        let mut cfg = Config::load_merged(&path)?;
-                        if cfg.pricing.group_multipliers.remove(&group).is_none() {
-                            anyhow::bail!(
-                                "no multiplier for group `{group}` in {}",
-                                path.display()
-                            );
-                        }
-                        save_config(&path, &cfg)?;
+                        update_config(&path, |cfg| {
+                            if cfg.pricing.group_multipliers.remove(&group).is_none() {
+                                anyhow::bail!(
+                                    "no multiplier for group `{group}` in {}",
+                                    path.display()
+                                );
+                            }
+                            Ok(())
+                        })?;
                         println!("group `{group}` pays the full price again");
                     }
                     PriceGroupCommand::List => {
@@ -1345,22 +1379,23 @@ pub async fn main() -> Result<()> {
                         Some(secret) => secret,
                         None => magpie_gateway::auth::generate_secret()?,
                     };
-                    let mut cfg = Config::load_merged(&path)?;
-                    if cfg.tokens.iter().any(|token| token.name == name) {
-                        anyhow::bail!(
-                            "token `{name}` already exists; use `magpie-lite token rotate {name}`"
-                        );
-                    }
-                    cfg.tokens.push(TokenConfig {
-                        name: name.clone(),
-                        token: secret.clone(),
-                        role,
-                        #[cfg(feature = "external")]
-                        group: group.clone().unwrap_or_default(),
-                        ..TokenConfig::default()
-                    });
-                    cfg.validate_tokens_complete()?;
-                    save_config(&path, &cfg)?;
+                    update_config(&path, |cfg| {
+                        if cfg.tokens.iter().any(|token| token.name == name) {
+                            anyhow::bail!(
+                                "token `{name}` already exists; use `magpie-lite token rotate {name}`"
+                            );
+                        }
+                        cfg.tokens.push(TokenConfig {
+                            name: name.clone(),
+                            token: secret.clone(),
+                            role,
+                            #[cfg(feature = "external")]
+                            group: group.clone().unwrap_or_default(),
+                            ..TokenConfig::default()
+                        });
+                        cfg.validate_tokens_complete()?;
+                        Ok(())
+                    })?;
                     println!(
                         "created token `{name}` ({})\nsecret: {secret}\nstore it now; it is not shown again",
                         role.as_str()
@@ -1375,13 +1410,15 @@ pub async fn main() -> Result<()> {
                         Some(secret) => secret,
                         None => magpie_gateway::auth::generate_secret()?,
                     };
-                    let mut cfg = Config::load_merged(&path)?;
-                    let Some(token) = cfg.tokens.iter_mut().find(|token| token.name == name) else {
-                        anyhow::bail!("no token `{name}` in {}", path.display());
-                    };
-                    token.token = secret.clone();
-                    cfg.validate_tokens_complete()?;
-                    save_config(&path, &cfg)?;
+                    update_config(&path, |cfg| {
+                        let Some(token) = cfg.tokens.iter_mut().find(|token| token.name == name)
+                        else {
+                            anyhow::bail!("no token `{name}` in {}", path.display());
+                        };
+                        token.token = secret.clone();
+                        cfg.validate_tokens_complete()?;
+                        Ok(())
+                    })?;
                     println!(
                         "rotated token `{name}`\nsecret: {secret}\nthe old secret stops working now"
                     );
@@ -1404,13 +1441,14 @@ pub async fn main() -> Result<()> {
                     }
                 }
                 TokenCommand::Rm { name } => {
-                    let mut cfg = Config::load_merged(&path)?;
-                    let before = cfg.tokens.len();
-                    cfg.tokens.retain(|token| token.name != name);
-                    if cfg.tokens.len() == before {
-                        anyhow::bail!("no token `{name}` in {}", path.display());
-                    }
-                    save_config(&path, &cfg)?;
+                    update_config(&path, |cfg| {
+                        let before = cfg.tokens.len();
+                        cfg.tokens.retain(|token| token.name != name);
+                        if cfg.tokens.len() == before {
+                            anyhow::bail!("no token `{name}` in {}", path.display());
+                        }
+                        Ok(())
+                    })?;
                     println!("revoked token `{name}`");
                 }
             }

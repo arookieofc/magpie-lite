@@ -1,27 +1,32 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { KeyRound } from "lucide-react";
 import * as api from "../api";
 import type { Me } from "../types";
 import { Card } from "./ui";
 import { useT } from "../i18n";
 
-export default function AccountKeys({ refreshedAt: _refreshedAt }: { refreshedAt: string | null }) {
+export default function AccountKeys({ refreshedAt }: { refreshedAt: string | null }) {
   const [me, setMe] = useState<Me | null>(null);
+  const loadedRef = useRef(false);
 
   useEffect(() => {
+    if (loadedRef.current) return;
     let live = true;
     api
       .get<Me>("/auth/me")
       .then((value) => {
-        if (live) setMe(value);
+        if (live) {
+          loadedRef.current = true;
+          setMe(value);
+        }
       })
       .catch(() => {
-        /* keep existing identity on transient failure */
+        /* retry on next refreshedAt poll while me is still unloaded */
       });
     return () => {
       live = false;
     };
-  }, []);
+  }, [refreshedAt]);
 
   return me?.account_session ? <AccountKeySettings key={me.name} /> : null;
 }
@@ -69,7 +74,7 @@ function AccountKeySettings() {
         <div className="setting-text">
           <label className="field-label" htmlFor="new-account-key">{t("tokens.name")}</label>
           <input className="input mono" id="new-account-key" value={name} required
-            pattern="[A-Za-z0-9_\\-]{1,40}" maxLength={40}
+            pattern="[A-Za-z0-9_-]{1,40}" maxLength={40}
             onChange={(event) => setName(event.target.value)} />
         </div>
         <button type="submit" className="btn sm" disabled={busy}>{t("myKeys.create")}</button>

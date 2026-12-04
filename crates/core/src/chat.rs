@@ -387,7 +387,7 @@ fn decode_usage(v: &Value) -> Usage {
             write = anthropic_write;
         }
         let prompt = v.get("prompt_tokens").and_then(Value::as_u64);
-        prompt.is_none_or(|prompt| prompt >= read.unwrap_or(0) + write.unwrap_or(0))
+        prompt.is_none_or(|prompt| prompt >= read.unwrap_or(0).saturating_add(write.unwrap_or(0)))
     } else {
         true
     };
@@ -396,7 +396,7 @@ fn decode_usage(v: &Value) -> Usage {
         .and_then(Value::as_u64)
         .map(|prompt| {
             if whole {
-                prompt.saturating_sub(read.unwrap_or(0) + write.unwrap_or(0))
+                prompt.saturating_sub(read.unwrap_or(0).saturating_add(write.unwrap_or(0)))
             } else {
                 prompt
             }
@@ -430,7 +430,7 @@ fn usage_to_json(u: &Usage) -> Value {
     let mut usage = Map::new();
     usage.insert("prompt_tokens".into(), json!(input));
     usage.insert("completion_tokens".into(), json!(output));
-    usage.insert("total_tokens".into(), json!(input + output));
+    usage.insert("total_tokens".into(), json!(input.saturating_add(output)));
     if !details.is_empty() {
         usage.insert("prompt_tokens_details".into(), Value::Object(details));
     }
@@ -565,6 +565,9 @@ pub fn encode_response(resp: &CompletionResponse) -> Value {
 
 /// Retain Chat opening metadata once per upstream attempt. A role-only lead
 /// is a real beginning, not content; the gateway may safely hold it for retry.
+const MAX_TRACKED_TOOL_CALLS: usize = 256;
+const MAX_HELD_ARGS_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Debug, Default)]
 pub struct ChatStreamDecoder {
     started: bool,
@@ -578,6 +581,7 @@ pub struct ChatStreamDecoder {
     /// accumulate per upstream index and are emitted whole, in start order,
     /// at finish (the reference's `heldCall`, 865df247).
     held: Vec<HeldCall>,
+    held_bytes: usize,
 }
 
 /// One choice's open Chat tool-call streams: the next client-facing index
@@ -747,7 +751,7 @@ impl ChatStreamDecoder {
                     .pointer("/function/arguments")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                self.tool_call(
+                if !self.tool_call(
                     ToolFragment {
                         choice: choice_index,
                         c,
@@ -757,7 +761,9 @@ impl ChatStreamDecoder {
                         args,
                     },
                     &mut out,
-                );
+                ) {
+                    return out;
+                }
             }
         }
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str)
@@ -787,6 +793,7 @@ impl ChatStreamDecoder {
         if self.held.is_empty() {
             return Vec::new();
         }
+        self.held_bytes = 0;
         let mut held = std::mem::take(&mut self.held);
         held.sort_by_key(|call| call.index);
         for state in self.open_calls.values_mut() {
@@ -825,7 +832,18 @@ impl ChatStreamDecoder {
     /// (865df247).
     /// One streamed tool-call fragment: kept as a struct so the reader
     /// stays under the argument-count lint.
-    fn tool_call(&mut self, fragment: ToolFragment<'_>, out: &mut Vec<StreamEvent>) {
+    fn overflow(&mut self, out: &mut Vec<StreamEvent>) -> bool {
+        self.held.clear();
+        self.held_bytes = 0;
+        self.open_calls.clear();
+        out.push(StreamEvent::Error {
+            message: "tool call buffer exceeded limit".to_owned(),
+            code: Some("buffer_overflow".to_owned()),
+        });
+        false
+    }
+
+    fn tool_call(&mut self, fragment: ToolFragment<'_>, out: &mut Vec<StreamEvent>) -> bool {
         let ToolFragment {
             choice,
             c,
@@ -842,11 +860,17 @@ impl ChatStreamDecoder {
         // same id or none continues it; a new id falls through and starts a
         // fresh call.
         if let Some(u) = upstream {
-            for call in self.held.iter_mut() {
-                if call.upstream == u && !new_id(id, &call.id) {
-                    call.args.push_str(args);
-                    return;
+            if let Some(call) = self
+                .held
+                .iter_mut()
+                .find(|call| call.upstream == u && !new_id(id, &call.id))
+            {
+                if self.held_bytes.saturating_add(args.len()) > MAX_HELD_ARGS_BYTES {
+                    return self.overflow(out);
                 }
+                self.held_bytes += args.len();
+                call.args.push_str(args);
+                return true;
             }
         }
         // Fragments without an upstream index share one slot; indexed ones
@@ -879,7 +903,7 @@ impl ChatStreamDecoder {
                 open.id = id.to_owned();
             }
             Self::tool_args(open, args, out);
-            return;
+            return true;
         }
         // A new call starting while any open call's arguments are not yet
         // whole JSON waits for the reply's end instead of interleaving
@@ -891,12 +915,18 @@ impl ChatStreamDecoder {
                 .any(|open| open.open && !open.args_whole)
         }) || !self.held.is_empty();
         if blocked {
+            if self.held.len() >= MAX_TRACKED_TOOL_CALLS
+                || self.held_bytes.saturating_add(args.len()) > MAX_HELD_ARGS_BYTES
+            {
+                return self.overflow(out);
+            }
             let index = {
                 let state = self.open_calls.entry(choice).or_default();
                 let index = upstream.unwrap_or(state.next);
                 state.next = state.next.max(index.saturating_add(1));
                 index
             };
+            self.held_bytes += args.len();
             self.held.push(HeldCall {
                 upstream: upstream.unwrap_or(usize::MAX),
                 index,
@@ -904,11 +934,23 @@ impl ChatStreamDecoder {
                 name: name.to_owned(),
                 args: args.to_owned(),
             });
-            return;
+            return true;
         }
         // Number unindexed calls 0, 1, 2 in the order they start; a call the
         // upstream explicitly numbers keeps its index, and later unindexed
         // calls count past it.
+        if !self
+            .open_calls
+            .get(&choice)
+            .is_some_and(|state| state.opens.contains_key(&slot))
+            && (self.open_calls.len() >= MAX_TRACKED_TOOL_CALLS
+                || self
+                    .open_calls
+                    .get(&choice)
+                    .is_some_and(|state| state.opens.len() >= MAX_TRACKED_TOOL_CALLS))
+        {
+            return self.overflow(out);
+        }
         let state = self.open_calls.entry(choice).or_default();
         let index = upstream.unwrap_or(state.next);
         state.next = state.next.max(index.saturating_add(1));
@@ -928,6 +970,7 @@ impl ChatStreamDecoder {
             });
         }
         Self::tool_args(open, args, out);
+        true
     }
 
     /// A piece of the open call's arguments; marks them whole once the JSON
@@ -1396,5 +1439,30 @@ mod stream_opening_tests {
             "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
         }));
         assert!(finished.iter().any(|e| matches!(e, StreamEvent::ToolCallStart { id, .. } if id == "c2")));
+    }
+
+    #[test]
+    fn held_tool_call_buffer_overflow_emits_error_and_drops_retained_state() {
+        let mut decoder = ChatStreamDecoder::default();
+        decoder.decode(&json!({
+            "choices": [{"index": 0, "delta": {"tool_calls": [{
+                "index": 0, "id": "c1", "type": "function",
+                "function": {"name": "a", "arguments": "{\"x\":"}
+            }]}}]
+        }));
+        let huge = "x".repeat(MAX_HELD_ARGS_BYTES + 1);
+        let events = decoder.decode(&json!({
+            "choices": [{"index": 0, "delta": {"tool_calls": [{
+                "index": 1, "id": "c2", "type": "function",
+                "function": {"name": "b", "arguments": huge}
+            }]}}]
+        }));
+        assert!(matches!(
+            events.as_slice(),
+            [StreamEvent::Error { code: Some(code), .. }] if code == "buffer_overflow"
+        ));
+        assert!(decoder.held.is_empty());
+        assert_eq!(decoder.held_bytes, 0);
+        assert!(decoder.open_calls.is_empty());
     }
 }

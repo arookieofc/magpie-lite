@@ -7,7 +7,7 @@
 
 mod grounding;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{CoreError, Result};
@@ -182,7 +182,14 @@ pub fn decode_request(v: &Value) -> Result<CompletionRequest> {
                     .get("id")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
+                    .map(|explicit| {
+                        if let Some(queue) = pending_calls.get_mut(&name)
+                            && let Some(pos) = queue.iter().position(|id| id == explicit)
+                        {
+                            queue.remove(pos);
+                        }
+                        explicit.to_owned()
+                    })
                     .or_else(|| {
                         pending_calls
                             .get_mut(&name)
@@ -1311,7 +1318,6 @@ impl GeminiStreamDecoder {
 
 #[derive(Debug)]
 struct PendingTool {
-    index: usize,
     signature: String,
     id: String,
     name: String,
@@ -1323,7 +1329,7 @@ struct PendingTool {
 pub struct GeminiStreamEncoder {
     model: String,
     id: String,
-    tool: Option<PendingTool>,
+    tools: BTreeMap<usize, PendingTool>,
     usage: Usage,
     stop_reason: Option<StopReason>,
     finished: bool,
@@ -1334,7 +1340,7 @@ impl GeminiStreamEncoder {
         Self {
             model: model.into(),
             id: response_id(),
-            tool: None,
+            tools: BTreeMap::new(),
             usage: Usage::default(),
             stop_reason: None,
             finished: false,
@@ -1360,20 +1366,35 @@ impl GeminiStreamEncoder {
         format!("data: {message}\n\n")
     }
 
-    fn flush_tool(&mut self) -> Option<String> {
-        let tool = self.tool.take()?;
+    fn flush_tool(&mut self, index: usize) -> Option<String> {
+        let tool = self.tools.remove(&index)?;
+        let args = if tool.args.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str::<Value>(&tool.args).unwrap_or_else(|_| json!(tool.args))
+        };
         let mut part = json!({
             "functionCall": {
-                "id": if tool.id.is_empty() { format!("call_{}", response_id()) } else { tool.id.clone() },
+                "id": if tool.id.is_empty() { format!("call_{}", response_id()) } else { tool.id },
                 "name": tool.name,
-                "args": serde_json::from_str::<Value>(&tool.args)
-                    .unwrap_or_else(|_| json!(tool.args)),
+                "args": args,
             }
         });
         if !tool.signature.is_empty() {
             part["thoughtSignature"] = json!(tool.signature);
         }
         Some(self.sse(json!([part]), None, false))
+    }
+
+    fn flush_all_tools(&mut self) -> Option<String> {
+        let indexes: Vec<usize> = self.tools.keys().copied().collect();
+        let mut out = String::new();
+        for index in indexes {
+            if let Some(frame) = self.flush_tool(index) {
+                out.push_str(&frame);
+            }
+        }
+        (!out.is_empty()).then_some(out)
     }
 
     pub fn encode(&mut self, event: &StreamEvent) -> Option<String> {
@@ -1385,7 +1406,7 @@ impl GeminiStreamEncoder {
                 None
             }
             StreamEvent::TextDelta { text } => {
-                let frame = self.flush_tool();
+                let frame = self.flush_all_tools();
                 let chunk = self.sse(json!([{"text": text}]), None, false);
                 Some(match frame {
                     Some(mut frame) => {
@@ -1396,7 +1417,7 @@ impl GeminiStreamEncoder {
                 })
             }
             StreamEvent::ThinkingDelta { text } => {
-                let frame = self.flush_tool();
+                let frame = self.flush_all_tools();
                 let chunk = self.sse(json!([{"text": text, "thought": true}]), None, false);
                 Some(match frame {
                     Some(mut frame) => {
@@ -1415,14 +1436,12 @@ impl GeminiStreamEncoder {
                     return None;
                 }
                 if let SignatureTarget::Tool { index } = target {
-                    if let Some(tool) = &mut self.tool
-                        && tool.index == *index
-                    {
+                    if let Some(tool) = self.tools.get_mut(index) {
                         tool.signature.push_str(signature);
                     }
                     return None;
                 }
-                let mut out = self.flush_tool().unwrap_or_default();
+                let mut out = self.flush_all_tools().unwrap_or_default();
                 let mut part = json!({"text":"","thoughtSignature":signature});
                 if *target == SignatureTarget::Thinking {
                     part["thought"] = json!(true);
@@ -1441,7 +1460,7 @@ impl GeminiStreamEncoder {
                 if !search.is_public_result() {
                     return None;
                 }
-                let mut frame = self.flush_tool().unwrap_or_default();
+                let mut frame = self.flush_all_tools().unwrap_or_default();
                 let message = json!({"candidates":[{"content":{"role":"model","parts":[]},
                     "groundingMetadata":search_metadata(search), "index":0}],
                     "modelVersion":self.model,"responseId":self.id});
@@ -1449,30 +1468,32 @@ impl GeminiStreamEncoder {
                 Some(frame)
             }
             StreamEvent::Image { image } => {
-                let mut frame = self.flush_tool().unwrap_or_default();
+                let mut frame = self.flush_all_tools().unwrap_or_default();
                 frame.push_str(&self.sse(json!([attachment_value(image)]), None, false));
                 Some(frame)
             }
             StreamEvent::ToolCallStart {
                 index, id, name, ..
             } => {
-                let frame = self.flush_tool();
-                self.tool = Some(PendingTool {
-                    index: *index,
-                    signature: String::new(),
-                    id: id.clone(),
-                    name: name.clone(),
-                    args: String::new(),
-                });
+                let frame = self.flush_tool(*index);
+                self.tools.insert(
+                    *index,
+                    PendingTool {
+                        signature: String::new(),
+                        id: id.clone(),
+                        name: name.clone(),
+                        args: String::new(),
+                    },
+                );
                 frame
             }
-            StreamEvent::ToolCallDelta { args, .. } => {
-                if let Some(tool) = &mut self.tool {
+            StreamEvent::ToolCallDelta { index, args } => {
+                if let Some(tool) = self.tools.get_mut(index) {
                     tool.args.push_str(args);
                 }
                 None
             }
-            StreamEvent::ToolCallEnd { .. } => self.flush_tool(),
+            StreamEvent::ToolCallEnd { index } => self.flush_tool(*index),
             StreamEvent::Usage(usage) => {
                 self.usage.merge(usage);
                 None
@@ -1486,7 +1507,7 @@ impl GeminiStreamEncoder {
                     return None;
                 }
                 self.finished = true;
-                let mut out = self.flush_tool().unwrap_or_default();
+                let mut out = self.flush_all_tools().unwrap_or_default();
                 let reason = self.stop_reason.take().unwrap_or(StopReason::EndTurn);
                 out.push_str(&self.sse(json!([]), Some(stop_to_gemini(reason)), true));
                 Some(out)

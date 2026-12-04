@@ -1275,7 +1275,7 @@ fn decode_usage(v: &Value) -> Usage {
     let input = v
         .get("input_tokens")
         .and_then(Value::as_u64)
-        .map(|whole| whole.saturating_sub(cache_read.unwrap_or(0) + cache_write.unwrap_or(0)));
+        .map(|whole| whole.saturating_sub(cache_read.unwrap_or(0).saturating_add(cache_write.unwrap_or(0))));
     Usage {
         input,
         output: v.get("output_tokens").and_then(Value::as_u64),
@@ -1470,6 +1470,16 @@ pub fn decode_response(v: &Value) -> Result<CompletionResponse> {
                 call.namespace = namespace;
                 parts.push(call);
             }
+            "custom_tool_call" => {
+                has_tool_call = true;
+                let call_id = item
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let name = item.get("name").and_then(Value::as_str).unwrap_or_default();
+                let input_raw = item.get("input").and_then(Value::as_str).unwrap_or_default();
+                parts.push(Part::tool_call(call_id, name, json!({ "input": input_raw })));
+            }
             "reasoning" => parts.push(decode_reasoning(item)),
             _ => {}
         }
@@ -1619,9 +1629,13 @@ fn encode_response_with_bindings(
 /// Stateful decoder for a Responses stream. Argument deltas are kept across
 /// events so a translated custom tool can be streamed without exposing the
 /// function-shaped JSON wrapper to the client.
+const MAX_OPEN_CALLS: usize = 256;
+const MAX_CALL_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Debug, Default)]
 pub struct ResponsesStreamDecoder {
     calls: HashMap<usize, CallStream>,
+    buffer_bytes: usize,
 }
 
 #[derive(Debug)]
@@ -1642,10 +1656,39 @@ struct CallStream {
     wrapper_open: bool,
 }
 
+impl CallStream {
+    fn buffer_len(&self) -> usize {
+        self.sent
+            .len()
+            .saturating_add(self.held.len())
+            .saturating_add(self.full.len())
+    }
+}
+
 impl ResponsesStreamDecoder {
     /// A decoder with no open calls.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn overflow(&mut self) -> Vec<StreamEvent> {
+        self.calls.clear();
+        self.buffer_bytes = 0;
+        vec![StreamEvent::Error {
+            message: "tool call buffer exceeded limit".to_owned(),
+            code: Some("buffer_overflow".to_owned()),
+        }]
+    }
+
+    fn try_reserve(&mut self, add: usize) -> bool {
+        let Some(next) = self.buffer_bytes.checked_add(add) else {
+            return false;
+        };
+        if next > MAX_CALL_BUFFER_BYTES {
+            return false;
+        }
+        self.buffer_bytes = next;
+        true
     }
 
     /// Decode one Responses SSE payload, retaining call state between events.
@@ -1657,10 +1700,21 @@ impl ResponsesStreamDecoder {
             "response.function_call_arguments.done" => {
                 let index = output_index(v);
                 let done = v.get("arguments").and_then(Value::as_str);
-                if let (Some(call), Some(arguments)) = (self.calls.get_mut(&index), done)
+                if let (Some(old_len), Some(arguments)) =
+                    (self.calls.get(&index).map(|c| c.full.len()), done)
                     && !arguments.is_empty()
                 {
-                    call.full = arguments.to_owned();
+                    let base = self.buffer_bytes.saturating_sub(old_len);
+                    let Some(next) = base.checked_add(arguments.len()) else {
+                        return self.overflow();
+                    };
+                    if next > MAX_CALL_BUFFER_BYTES {
+                        return self.overflow();
+                    }
+                    self.buffer_bytes = next;
+                    if let Some(call) = self.calls.get_mut(&index) {
+                        call.full = arguments.to_owned();
+                    }
                 }
                 Vec::new()
             }
@@ -1685,12 +1739,15 @@ impl ResponsesStreamDecoder {
             return out;
         };
         let index = output_index(v);
+        if self.calls.len() >= MAX_OPEN_CALLS && !self.calls.contains_key(&index) {
+            return self.overflow();
+        }
         let call_id = item
             .get("call_id")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        self.calls.insert(
+        if let Some(previous) = self.calls.insert(
             index,
             CallStream {
                 call_id: call_id.clone(),
@@ -1701,7 +1758,9 @@ impl ResponsesStreamDecoder {
                 native_custom: ty == "custom_tool_call",
                 wrapper_open: false,
             },
-        );
+        ) {
+            self.buffer_bytes = self.buffer_bytes.saturating_sub(previous.buffer_len());
+        }
         out.push(StreamEvent::ToolCallStart {
             index,
             id: call_id,
@@ -1716,20 +1775,39 @@ impl ResponsesStreamDecoder {
     /// foreign dialects, so the encoder has one representation to stream.
     fn decode_custom_input_delta(&mut self, v: &Value, done: bool) -> Vec<StreamEvent> {
         let index = output_index(v);
-        let Some(call) = self.calls.get_mut(&index) else {
+        if !self.calls.contains_key(&index) {
             return Vec::new();
-        };
+        }
         let text = v
             .get(if done { "input" } else { "delta" })
             .and_then(Value::as_str)
             .unwrap_or("");
         if done {
-            call.full = json!({"input": text}).to_string();
+            let full = json!({"input": text}).to_string();
+            let old_len = self.calls.get(&index).map(|c| c.full.len()).unwrap_or(0);
+            let base = self.buffer_bytes.saturating_sub(old_len);
+            let Some(next) = base.checked_add(full.len()) else {
+                return self.overflow();
+            };
+            if next > MAX_CALL_BUFFER_BYTES {
+                return self.overflow();
+            }
+            self.buffer_bytes = next;
+            if let Some(call) = self.calls.get_mut(&index) {
+                call.full = full;
+            }
             return Vec::new();
         }
         if text.is_empty() {
             return Vec::new();
         }
+        let need_wrapper = !self.calls[&index].wrapper_open;
+        let escaped = json_string_content(text);
+        let add = escaped.len().saturating_add(if need_wrapper { r#"{"input":""#.len() } else { 0 });
+        if !self.try_reserve(add) {
+            return self.overflow();
+        }
+        let call = self.calls.get_mut(&index).expect("checked");
         let mut out = Vec::new();
         if !call.wrapper_open {
             call.wrapper_open = true;
@@ -1739,7 +1817,6 @@ impl ResponsesStreamDecoder {
                 args: r#"{"input":""#.to_owned(),
             });
         }
-        let escaped = json_string_content(text);
         call.sent.push_str(&escaped);
         out.push(StreamEvent::ToolCallDelta {
             index,
@@ -1753,7 +1830,7 @@ impl ResponsesStreamDecoder {
         let Some(delta) = v.get("delta").and_then(Value::as_str) else {
             return Vec::new();
         };
-        let Some(call) = self.calls.get_mut(&index) else {
+        if !self.calls.contains_key(&index) {
             return if delta.is_empty() {
                 Vec::new()
             } else {
@@ -1762,12 +1839,29 @@ impl ResponsesStreamDecoder {
                     args: delta.to_owned(),
                 }]
             };
+        }
+        let held_complete = {
+            let call = self.calls.get_mut(&index).expect("checked");
+            call.whole.feed(delta)
         };
-        if call.whole.feed(delta) {
+        if held_complete {
+            if !self.try_reserve(delta.len()) {
+                return self.overflow();
+            }
+            let call = self.calls.get_mut(&index).expect("checked");
             call.held.push_str(delta);
             Vec::new()
         } else {
-            let text = std::mem::take(&mut call.held) + delta;
+            let old_held = self.calls[&index].held.len();
+            let text = {
+                let call = self.calls.get_mut(&index).expect("checked");
+                std::mem::take(&mut call.held) + delta
+            };
+            self.buffer_bytes = self.buffer_bytes.saturating_sub(old_held);
+            if !self.try_reserve(text.len()) {
+                return self.overflow();
+            }
+            let call = self.calls.get_mut(&index).expect("checked");
             call.sent.push_str(&text);
             (!text.is_empty())
                 .then_some(StreamEvent::ToolCallDelta { index, args: text })
@@ -1792,6 +1886,7 @@ impl ResponsesStreamDecoder {
             out.push(StreamEvent::ToolCallEnd { index });
             return out;
         };
+        self.buffer_bytes = self.buffer_bytes.saturating_sub(call.buffer_len());
         let args = if call.native_custom {
             json!({"input": item.get("input").and_then(Value::as_str).unwrap_or("")}).to_string()
         } else {
@@ -1846,6 +1941,7 @@ impl ResponsesStreamDecoder {
             .unwrap_or_default();
         let mut indexes: Vec<usize> = self.calls.keys().copied().collect();
         indexes.sort_unstable();
+        self.buffer_bytes = 0;
         for index in indexes {
             let Some(call) = self.calls.remove(&index) else {
                 continue;
@@ -2037,8 +2133,12 @@ fn decode_chunk_legacy(v: &Value) -> Vec<StreamEvent> {
                 .pointer("/response/output")
                 .and_then(Value::as_array)
                 .map(|a| {
-                    a.iter()
-                        .any(|i| i.get("type") == Some(&json!("function_call")))
+                    a.iter().any(|i| {
+                        matches!(
+                            i.get("type").and_then(Value::as_str),
+                            Some("function_call" | "custom_tool_call")
+                        )
+                    })
                 })
                 .unwrap_or(false);
             let stop = if incomplete {
@@ -2262,7 +2362,8 @@ impl ResponsesStreamEncoder {
 
     fn close_tools(&mut self) -> String {
         let mut out = String::new();
-        let indexes: Vec<usize> = self.tools.keys().copied().collect();
+        let mut indexes: Vec<usize> = self.tools.keys().copied().collect();
+        indexes.sort_unstable();
         for index in indexes {
             if let Some(frame) = self.encode(&StreamEvent::ToolCallEnd { index }) {
                 out.push_str(&frame);
@@ -2779,5 +2880,64 @@ mod tool_search_tests {
         assert!(frames.contains("tsc_"), "{frames}");
         assert!(!frames.contains("function_call_arguments.done"), "{frames}");
         assert!(frames.contains("mail"), "{frames}");
+    }
+
+    #[test]
+    fn decodes_custom_tool_call_in_response_and_stream() {
+        let resp = decode_response(&json!({
+            "model": "gpt-5",
+            "status": "completed",
+            "output": [{
+                "type": "custom_tool_call",
+                "call_id": "ct_1",
+                "name": "apply_patch",
+                "input": "*** Begin Patch\n"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(resp.stop, StopReason::ToolUse);
+        assert_eq!(resp.message.parts.len(), 1);
+        assert_eq!(resp.message.parts[0].id, "ct_1");
+        assert_eq!(resp.message.parts[0].name, "apply_patch");
+        assert_eq!(
+            resp.message.parts[0].args,
+            json!({ "input": "*** Begin Patch\n" })
+        );
+
+        let mut dec = ResponsesStreamDecoder::new();
+        let terminal = dec.decode(&json!({
+            "type": "response.completed",
+            "response": {
+                "output": [{
+                    "type": "custom_tool_call",
+                    "call_id": "ct_1",
+                    "name": "apply_patch",
+                    "input": "hi"
+                }]
+            }
+        }));
+        assert!(terminal.contains(&StreamEvent::Stop(StopReason::ToolUse)));
+    }
+
+    #[test]
+    fn responses_stream_decoder_bounds_call_buffers() {
+        let mut dec = ResponsesStreamDecoder::new();
+        dec.decode(&json!({
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": { "type": "function_call", "call_id": "c0", "name": "f" }
+        }));
+        let huge = "a".repeat(MAX_CALL_BUFFER_BYTES + 1);
+        let events = dec.decode(&json!({
+            "type": "response.function_call_arguments.delta",
+            "output_index": 0,
+            "delta": huge
+        }));
+        assert!(matches!(
+            events.as_slice(),
+            [StreamEvent::Error { code: Some(code), .. }] if code == "buffer_overflow"
+        ));
+        assert!(dec.calls.is_empty());
+        assert_eq!(dec.buffer_bytes, 0);
     }
 }

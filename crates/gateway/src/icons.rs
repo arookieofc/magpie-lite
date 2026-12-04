@@ -217,22 +217,33 @@ fn is_disallowed_ip(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
     match ip.to_canonical() {
         std::net::IpAddr::V4(v4) => {
             let octets = v4.octets();
+            let current_net = octets[0] == 0;
             let cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+            let benchmark = octets[0] == 198 && (octets[1] & 0xfe) == 18;
+            let reserved = octets[0] >= 240;
             v4.is_unspecified()
+                || current_net
                 || v4.is_link_local()
                 || v4.is_private()
                 || cgnat
+                || benchmark
+                || reserved
                 || v4.is_multicast()
                 || v4.is_broadcast()
                 || (!allow_loopback && v4.is_loopback())
         }
         std::net::IpAddr::V6(v6) => {
-            let first = v6.segments()[0];
+            let segs = v6.segments();
+            let first = segs[0];
             let link_local = (first & 0xffc0) == 0xfe80;
             let unique_local = (first & 0xfe00) == 0xfc00;
+            let nat64 = segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && (segs[2] == 0x0001 || segs[2..6] == [0, 0, 0, 0]);
             v6.is_unspecified()
                 || link_local
                 || unique_local
+                || nat64
                 || v6.is_multicast()
                 || (!allow_loopback && v6.is_loopback())
         }
@@ -265,45 +276,60 @@ fn allow_url(raw: &str) -> Result<reqwest::Url, &'static str> {
     Ok(url)
 }
 
-async fn validate_resolved_target(url: &reqwest::Url) -> Result<(), &'static str> {
+async fn validate_resolved_target(
+    url: &reqwest::Url,
+) -> Result<Vec<std::net::SocketAddr>, &'static str> {
     let host = url.host_str().ok_or("that address is not a valid URL")?;
     let allow_loopback = is_loopback(host);
     let stripped = host
         .strip_prefix('[')
         .and_then(|rest| rest.strip_suffix(']'))
         .unwrap_or(host);
+    let port = url
+        .port_or_known_default()
+        .ok_or("that address is not a valid URL")?;
     if let Ok(ip) = stripped.parse::<std::net::IpAddr>() {
         if is_disallowed_ip(ip, allow_loopback) {
             return Err("icons are fetched from public https addresses");
         }
-        return Ok(());
+        return Ok(vec![std::net::SocketAddr::new(ip, port)]);
     }
-    let port = url
-        .port_or_known_default()
-        .ok_or("that address is not a valid URL")?;
-    let addrs = tokio::net::lookup_host((stripped, port))
+    let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host((stripped, port))
         .await
-        .map_err(|_| "that address could not be reached")?;
-    let mut any = false;
-    for addr in addrs {
-        any = true;
+        .map_err(|_| "that address could not be reached")?
+        .collect();
+    if resolved.is_empty() {
+        return Err("that address could not be reached");
+    }
+    for addr in &resolved {
         if is_disallowed_ip(addr.ip(), allow_loopback) {
             return Err("icons are fetched from public https addresses");
         }
     }
-    if !any {
-        return Err("that address could not be reached");
-    }
-    Ok(())
+    Ok(resolved)
 }
 
-fn http() -> Result<reqwest::Client, Response> {
-    reqwest::Client::builder()
+fn http_pinned(
+    url: &reqwest::Url,
+    addrs: &[std::net::SocketAddr],
+) -> Result<reqwest::Client, &'static str> {
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(10));
+    if let Some(host) = url.host_str() {
+        let stripped = host
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .unwrap_or(host);
+        if stripped.parse::<std::net::IpAddr>().is_err() && !addrs.is_empty() {
+            builder = builder.resolve_to_addrs(stripped, addrs);
+        }
+    }
+    builder
         .build()
-        .map_err(|_| bad("could not create icon HTTP client"))
+        .map_err(|_| "could not create icon HTTP client")
 }
 
 async fn get_bytes(http: &reqwest::Client, url: &reqwest::Url) -> Result<Vec<u8>, &'static str> {
@@ -316,10 +342,10 @@ async fn get_bytes(http: &reqwest::Client, url: &reqwest::Url) -> Result<Vec<u8>
     if !response.status().is_success() {
         return Err("that address could not be reached");
     }
-    if let Some(length) = response.content_length() {
-        if length > MAX_ICON_BYTES as u64 {
-            return Err("the picture is larger than 200 KiB");
-        }
+    if let Some(length) = response.content_length()
+        && length > MAX_ICON_BYTES as u64
+    {
+        return Err("the picture is larger than 200 KiB");
     }
     let mut bytes = Vec::new();
     let mut body = response;
@@ -336,6 +362,12 @@ async fn get_bytes(http: &reqwest::Client, url: &reqwest::Url) -> Result<Vec<u8>
     Ok(bytes)
 }
 
+async fn fetch_validated_bytes(url: &reqwest::Url) -> Result<Vec<u8>, &'static str> {
+    let addrs = validate_resolved_target(url).await?;
+    let http = http_pinned(url, &addrs)?;
+    get_bytes(&http, url).await
+}
+
 /// Where a site's own mark may live: the conventional files first, then
 /// whatever the homepage's `<link rel="icon">` points at.
 pub fn favicon_candidates(origin: &str, link_href: Option<&str>) -> Vec<String> {
@@ -344,10 +376,10 @@ pub fn favicon_candidates(origin: &str, link_href: Option<&str>) -> Vec<String> 
         format!("{origin}/favicon.svg"),
         format!("{origin}/apple-touch-icon.png"),
     ];
-    if let Some(href) = link_href.filter(|href| !href.is_empty()) {
-        if !out.contains(&href.to_owned()) {
-            out.push(href.to_owned());
-        }
+    if let Some(href) = link_href.filter(|href| !href.is_empty())
+        && !out.contains(&href.to_owned())
+    {
+        out.push(href.to_owned());
     }
     out
 }
@@ -434,14 +466,7 @@ pub async fn url_icon(bytes: Bytes) -> Response {
         Ok(url) => url,
         Err(why) => return fell_back(why),
     };
-    if let Err(why) = validate_resolved_target(&url).await {
-        return fell_back(why);
-    }
-    let http = match http() {
-        Ok(http) => http,
-        Err(response) => return response,
-    };
-    let bytes = match get_bytes(&http, &url).await {
+    let bytes = match fetch_validated_bytes(&url).await {
         Ok(bytes) => bytes,
         Err(why) => return fell_back(why),
     };
@@ -475,28 +500,19 @@ pub async fn favicon(bytes: Bytes) -> Response {
         Some(port) => format!("{origin}:{port}"),
         None => origin,
     };
-    let http = match http() {
-        Ok(http) => http,
-        Err(response) => return response,
-    };
     // The homepage's `<link rel="icon">` wins when present; the
     // conventional files are the fallback.
     let mut link = None;
     if let Ok(home) = allow_url(&format!("{origin}/"))
-        && validate_resolved_target(&home).await.is_ok()
+        && let Ok(html) = fetch_validated_bytes(&home).await
     {
-        if let Ok(html) = get_bytes(&http, &home).await {
-            link = link_icon(&html, &origin);
-        }
+        link = link_icon(&html, &origin);
     }
     for candidate in favicon_candidates(&origin, link.as_deref()) {
         let Ok(url) = allow_url(&candidate) else {
             continue;
         };
-        if validate_resolved_target(&url).await.is_err() {
-            continue;
-        }
-        let Ok(bytes) = get_bytes(&http, &url).await else {
+        let Ok(bytes) = fetch_validated_bytes(&url).await else {
             continue;
         };
         if let Ok(icon) = validated(bytes) {
@@ -695,5 +711,13 @@ mod tests {
         assert!(validate_provider_icon("evil);background:url(//x").is_err());
         let bad_svg = data_url("image/svg+xml", b"<svg><foreignObject><body onload=alert(1)/></foreignObject></svg>");
         assert!(validate_provider_icon(&bad_svg).is_err());
+    }
+
+    #[test]
+    fn blocks_reserved_and_nat64_ips() {
+        for addr in ["0.1.2.3", "198.18.0.1", "240.0.0.1", "64:ff9b::127.0.0.1"] {
+            let ip: std::net::IpAddr = addr.parse().unwrap();
+            assert!(is_disallowed_ip(ip, false), "expected disallowed IP {addr}");
+        }
     }
 }

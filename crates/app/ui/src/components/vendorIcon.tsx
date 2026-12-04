@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Avatar } from "./ui";
 import type { VendorPreset } from "../types";
 
@@ -36,6 +36,9 @@ export default function VendorIcon({
   size?: "sm" | "md" | "lg";
 }) {
   const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    setFailed(false);
+  }, [icon]);
   if (!icon || failed) return <Avatar name={name} size={size} />;
   // Only allow safe local vendored icon filenames or base64 `data:image/*` URLs.
   const safeDataUrl =
