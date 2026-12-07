@@ -1472,13 +1472,23 @@ pub fn decode_response(v: &Value) -> Result<CompletionResponse> {
             }
             "custom_tool_call" => {
                 has_tool_call = true;
-                let call_id = item
-                    .get("call_id")
+                let namespace = item
+                    .get("namespace")
                     .and_then(Value::as_str)
-                    .unwrap_or_default();
+                    .map(str::to_owned);
                 let name = item.get("name").and_then(Value::as_str).unwrap_or_default();
                 let input_raw = item.get("input").and_then(Value::as_str).unwrap_or_default();
-                parts.push(Part::tool_call(call_id, name, json!({ "input": input_raw })));
+                let mut call = Part::tool_call(
+                    item.get("call_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                    namespace
+                        .as_deref()
+                        .map_or_else(|| name.to_owned(), |n| flat_name(n, name)),
+                    json!({ "input": input_raw }),
+                );
+                call.namespace = namespace;
+                parts.push(call);
             }
             "reasoning" => parts.push(decode_reasoning(item)),
             _ => {}
@@ -2887,22 +2897,35 @@ mod tool_search_tests {
         let resp = decode_response(&json!({
             "model": "gpt-5",
             "status": "completed",
-            "output": [{
-                "type": "custom_tool_call",
-                "call_id": "ct_1",
-                "name": "apply_patch",
-                "input": "*** Begin Patch\n"
-            }]
+            "output": [
+                {
+                    "type": "custom_tool_call",
+                    "call_id": "ct_1",
+                    "name": "apply_patch",
+                    "input": "*** Begin Patch\n"
+                },
+                {
+                    "type": "custom_tool_call",
+                    "call_id": "ct_2",
+                    "namespace": "mcp__fs",
+                    "name": "patch",
+                    "input": "ok"
+                }
+            ]
         }))
         .unwrap();
         assert_eq!(resp.stop, StopReason::ToolUse);
-        assert_eq!(resp.message.parts.len(), 1);
+        assert_eq!(resp.message.parts.len(), 2);
         assert_eq!(resp.message.parts[0].id, "ct_1");
         assert_eq!(resp.message.parts[0].name, "apply_patch");
+        assert_eq!(resp.message.parts[0].namespace, None);
         assert_eq!(
             resp.message.parts[0].args,
             json!({ "input": "*** Begin Patch\n" })
         );
+        assert_eq!(resp.message.parts[1].id, "ct_2");
+        assert_eq!(resp.message.parts[1].name, "mcp__fs__patch");
+        assert_eq!(resp.message.parts[1].namespace.as_deref(), Some("mcp__fs"));
 
         let mut dec = ResponsesStreamDecoder::new();
         let terminal = dec.decode(&json!({

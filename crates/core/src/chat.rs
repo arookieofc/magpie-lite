@@ -859,19 +859,18 @@ impl ChatStreamDecoder {
         // A held call of the same upstream index takes its next fragment:
         // same id or none continues it; a new id falls through and starts a
         // fresh call.
-        if let Some(u) = upstream {
-            if let Some(call) = self
+        if let Some(u) = upstream
+            && let Some(call) = self
                 .held
                 .iter_mut()
                 .find(|call| call.upstream == u && !new_id(id, &call.id))
-            {
-                if self.held_bytes.saturating_add(args.len()) > MAX_HELD_ARGS_BYTES {
-                    return self.overflow(out);
-                }
-                self.held_bytes += args.len();
-                call.args.push_str(args);
-                return true;
+        {
+            if self.held_bytes.saturating_add(args.len()) > MAX_HELD_ARGS_BYTES {
+                return self.overflow(out);
             }
+            self.held_bytes += args.len();
+            call.args.push_str(args);
+            return true;
         }
         // Fragments without an upstream index share one slot; indexed ones
         // address their own, so one choice can stream parallel calls.
