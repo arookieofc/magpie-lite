@@ -45,17 +45,23 @@ cache_write = 0.0
 [pricing.group_multipliers]
 vip = 0.9
 
-# Optional daily sell-price periods in Beijing time (UTC+8).
-# Each period includes its start and excludes its end. Other hours use the base price.
+# Optional daily selling prices in Beijing time (UTC+8), USD per million tokens.
+# Each period includes its start and excludes its end; other hours use the base price.
 [[pricing.time_of_use.models."deepseek/deepseek-chat"]]
 start = "09:00"
 end = "18:00"
-multiplier = 1.2
+input = 1.80
+output = 4.80
+cache_read = 0.18
+cache_write = 0.0
 
 [[pricing.time_of_use.models."deepseek/deepseek-chat"]]
 start = "23:00"
 end = "07:00"
-multiplier = 0.6
+input = 0.90
+output = 2.40
+cache_read = 0.09
+cache_write = 0.0
 
 # Requests per rolling minute and maximum simultaneous inference calls.
 # Uncomment trusted_proxy when using Caddyfile.external.example. The proxy

@@ -278,7 +278,10 @@ export interface ModelPrice {
 export interface PricePeriod {
   start: string;
   end: string;
-  multiplier: number;
+  input: number;
+  output: number;
+  cache_read?: number;
+  cache_write?: number;
 }
 
 export interface PricingConfig {

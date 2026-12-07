@@ -667,7 +667,7 @@ export const zh = {
   "pricing.badGroup": "分组名 {group} 不能包含空白字符。",
   "pricing.badMultiplier": "{group} 的倍率必须是大于等于 0 的有限数字。",
   "pricing.periods": "峰谷价",
-  "pricing.periodsDesc": "按供应商和模型设置每日售价倍率。时段统一使用北京时间（UTC+8），支持跨午夜，其余时间按基础售价计费。",
+  "pricing.periodsDesc": "按 provider/model 设置每日分时售价（单位 USD / 百万 tokens）。时段统一使用北京时间（UTC+8），支持跨午夜，命中时覆盖基础售价，其余时间按基础售价计费。",
   "pricing.periodStart": "开始时间",
   "pricing.periodEnd": "结束时间（不含）",
   "pricing.badPeriod": "请为 {key} 设置不同的开始和结束时间。",

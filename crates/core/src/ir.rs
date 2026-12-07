@@ -318,7 +318,7 @@ pub struct Tool {
 }
 
 /// Token accounting, as far as the protocols agree.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Usage {
     /// Input (prompt) tokens.
     pub input: Option<u64>,
@@ -330,9 +330,30 @@ pub struct Usage {
     pub cache_write: Option<u64>,
     /// Output tokens spent on reasoning, when a protocol reports them.
     pub reasoning: Option<u64>,
+    /// Upstream-reported USD cost for the request (for example OpenRouter `usage.cost`).
+    pub cost: Option<f64>,
+}
+
+/// Parse an upstream-reported USD cost (`cost` or `total_cost`) when present,
+/// finite, and non-negative.
+pub(crate) fn decode_reported_cost(v: &serde_json::Value) -> Option<f64> {
+    v.get("cost")
+        .and_then(serde_json::Value::as_f64)
+        .or_else(|| v.get("total_cost").and_then(serde_json::Value::as_f64))
+        .filter(|cost| cost.is_finite() && *cost >= 0.0)
 }
 
 impl Usage {
+    /// Whether no token counter or reported cost has been observed yet.
+    pub fn is_empty(&self) -> bool {
+        self.input.is_none()
+            && self.output.is_none()
+            && self.cache_read.is_none()
+            && self.cache_write.is_none()
+            && self.reasoning.is_none()
+            && self.cost.is_none()
+    }
+
     /// Merge cumulative reports: later known counters replace earlier ones,
     /// while absent fields retain their last reported value.
     pub fn merge(&mut self, other: &Usage) {
@@ -350,6 +371,9 @@ impl Usage {
         }
         if other.reasoning.is_some() {
             self.reasoning = other.reasoning;
+        }
+        if let Some(cost) = other.cost.filter(|c| c.is_finite() && *c >= 0.0) {
+            self.cost = Some(cost);
         }
     }
 }

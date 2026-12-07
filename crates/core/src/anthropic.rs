@@ -503,6 +503,7 @@ fn decode_usage(v: &Value) -> Usage {
                 })
             }),
         reasoning: None,
+        cost: crate::ir::decode_reported_cost(v),
     }
 }
 

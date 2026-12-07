@@ -8,7 +8,6 @@ mod ingress;
 pub mod password;
 pub mod provider_tools;
 pub mod providers;
-#[cfg(not(feature = "external"))]
 pub mod retrieval;
 pub mod server;
 #[cfg(feature = "external")]

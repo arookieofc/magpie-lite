@@ -69,18 +69,22 @@ pub fn build_request(
     let host = reqwest::Url::parse(&p.base_url)
         .ok()
         .and_then(|url| url.host_str().map(str::to_owned));
-    if p.protocol == Protocol::Chat
-        && host.as_deref() == Some("openrouter.ai")
-        && let Some(options) = body.get("web_search_options")
-    {
-        if options.as_object().is_none_or(|m| !m.is_empty()) {
-            return Err(magpie_core::CoreError::Invalid { field: "web_search",
-                detail: "configured Chat search options cannot be translated to the OpenRouter web plugin".into() });
+    if p.protocol == Protocol::Chat && host.as_deref() == Some("openrouter.ai") {
+        if body.get("usage").is_none() {
+            body["usage"] = json!({"include": true});
         }
-        body.as_object_mut()
-            .expect("request body object")
-            .remove("web_search_options");
-        body["plugins"] = json!([{"id":"web"}]);
+        if let Some(options) = body.get("web_search_options") {
+            if options.as_object().is_none_or(|m| !m.is_empty()) {
+                return Err(magpie_core::CoreError::Invalid {
+                    field: "web_search",
+                    detail: "configured Chat search options cannot be translated to the OpenRouter web plugin".into(),
+                });
+            }
+            body.as_object_mut()
+                .expect("request body object")
+                .remove("web_search_options");
+            body["plugins"] = json!([{"id":"web"}]);
+        }
     }
     // DeepSeek's chat API has no max_completion_tokens and ignores one,
     // so a client that asks OpenAI's way gets DeepSeek's 8K default. A
@@ -965,5 +969,36 @@ mod pin_tests {
             json!({"gateway": {"only": ["other"]}}),
             "client's own options stand, {kept}"
         );
+    }
+
+    #[test]
+    fn openrouter_requests_usage_cost_accounting_only_on_exact_host() {
+        for url in [
+            "https://openrouter.ai/api/v1",
+            "https://OPENROUTER.AI:443/api/v1",
+        ] {
+            let out = build_request(
+                &provider(url, false),
+                &chat_request(),
+                "openai/gpt-4o",
+                false,
+            )
+            .unwrap();
+            assert_eq!(out["usage"], json!({"include": true}), "{out}");
+        }
+        for url in [
+            "https://openrouter.ai.evil.invalid/v1",
+            "https://example.invalid/openrouter.ai/v1",
+            "https://api.openai.com/v1",
+        ] {
+            let out = build_request(
+                &provider(url, false),
+                &chat_request(),
+                "gpt-4o",
+                false,
+            )
+            .unwrap();
+            assert!(out.get("usage").is_none(), "{out}");
+        }
     }
 }

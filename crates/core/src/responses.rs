@@ -1285,6 +1285,7 @@ fn decode_usage(v: &Value) -> Usage {
             .get("output_tokens_details")
             .and_then(|d| d.get("reasoning_tokens"))
             .and_then(Value::as_u64),
+        cost: crate::ir::decode_reported_cost(v),
     }
 }
 

@@ -26,7 +26,10 @@ interface PeriodRow {
   key: string;
   start: string;
   end: string;
-  multiplier: string;
+  input: string;
+  output: string;
+  cacheRead: string;
+  cacheWrite: string;
 }
 
 let rowSeq = 0;
@@ -39,6 +42,32 @@ function rowOf(key: string, price: ModelPrice): PriceRow {
     output: String(price.output ?? 0),
     cacheRead: String(price.cache_read ?? 0),
     cacheWrite: String(price.cache_write ?? 0),
+  };
+}
+
+function periodRowOf(key: string, period: PricePeriod): PeriodRow {
+  return {
+    id: ++rowSeq,
+    key,
+    start: period.start,
+    end: period.end,
+    input: String(period.input ?? 0),
+    output: String(period.output ?? 0),
+    cacheRead: String(period.cache_read ?? 0),
+    cacheWrite: String(period.cache_write ?? 0),
+  };
+}
+
+function blankPeriodRow(): PeriodRow {
+  return {
+    id: ++rowSeq,
+    key: "",
+    start: "09:00",
+    end: "18:00",
+    input: "0",
+    output: "0",
+    cacheRead: "0",
+    cacheWrite: "0",
   };
 }
 
@@ -56,6 +85,19 @@ function blankGroupRow(): GroupRow {
 
 function priceValue(value: string): number {
   return value.trim() === "" ? 0 : Number(value);
+}
+
+function parsePriceFields(
+  row: { input: string; output: string; cacheRead: string; cacheWrite: string },
+): ModelPrice | null {
+  const values = [row.input, row.output, row.cacheRead, row.cacheWrite].map(priceValue);
+  if (values.some((value) => !Number.isFinite(value) || value < 0)) return null;
+  return {
+    input: values[0],
+    output: values[1],
+    cache_read: values[2],
+    cache_write: values[3],
+  };
 }
 
 interface Props {
@@ -85,9 +127,7 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
     const schedule = config?.pricing?.time_of_use;
     setPeriodRows(
       Object.entries(schedule?.models ?? {}).flatMap(([key, periods]) =>
-        periods.map(({ start, end, multiplier }) =>
-          ({ id: ++rowSeq, key, start, end, multiplier: String(multiplier) }),
-        ),
+        periods.map((period) => periodRowOf(key, period)),
       ),
     );
   }, [revision]);
@@ -117,17 +157,12 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
         setMessage(t("pricing.badKey", { key }));
         return;
       }
-      const values = [row.input, row.output, row.cacheRead, row.cacheWrite].map(priceValue);
-      if (values.some((value) => !Number.isFinite(value) || value < 0)) {
+      const parsed = parsePriceFields(row);
+      if (!parsed) {
         setMessage(t("pricing.badNumber", { key }));
         return;
       }
-      models[key] = {
-        input: values[0],
-        output: values[1],
-        cache_read: values[2],
-        cache_write: values[3],
-      };
+      models[key] = parsed;
     }
     const group_multipliers: Record<string, number> = {};
     for (const row of groupRows) {
@@ -147,6 +182,7 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
     const periodModels: Record<string, PricePeriod[]> = {};
     for (const row of periodRows) {
       const key = row.key.trim();
+      if (!key) continue;
       if (!/^[^/\s]+\/\S+$/.test(key)) {
         setMessage(t("pricing.badKey", { key }));
         return;
@@ -155,14 +191,14 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
         setMessage(t("pricing.badPeriod", { key }));
         return;
       }
-      const multiplier = Number(row.multiplier);
-      if (!row.multiplier.trim() || !Number.isFinite(multiplier) || multiplier < 0) {
-        setMessage(t("pricing.badMultiplier", { group: key }));
+      const parsed = parsePriceFields(row);
+      if (!parsed) {
+        setMessage(t("pricing.badNumber", { key }));
         return;
       }
-      (periodModels[key] ??= []).push({ start: row.start, end: row.end, multiplier });
+      (periodModels[key] ??= []).push({ start: row.start, end: row.end, ...parsed });
     }
-    const time_of_use = periodRows.length ? { models: periodModels } : null;
+    const time_of_use = Object.keys(periodModels).length ? { models: periodModels } : null;
     setBusy(true);
     setMessage(t("pricing.saving"));
     try {
@@ -369,9 +405,7 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
             disabled={busy}
             onClick={() => {
               dirtyRef.current = true;
-              setPeriodRows((prev) => [
-                ...prev, { id: ++rowSeq, key: "", start: "09:00", end: "18:00", multiplier: "1" },
-              ]);
+              setPeriodRows((prev) => [...prev, blankPeriodRow()]);
             }}
           >
             <Plus size={14} aria-hidden="true" />
@@ -384,7 +418,10 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
               <span>{t("pricing.key")}</span>
               <span>{t("pricing.periodStart")}</span>
               <span>{t("pricing.periodEnd")}</span>
-              <span>{t("pricing.multiplier")}</span>
+              <span>{t("pricing.input")}</span>
+              <span>{t("pricing.output")}</span>
+              <span>{t("pricing.cacheRead")}</span>
+              <span>{t("pricing.cacheWrite")}</span>
               <span />
             </div>
             {periodRows.map((row) => (
@@ -398,9 +435,18 @@ export default function PricingSettings({ config, busy, setBusy, onChanged }: Pr
                 <Input size="sm" type="time" aria-label={t("pricing.periodEnd")}
                   value={row.end} disabled={busy}
                   onChange={(e) => patchPeriodRow(row.id, { end: e.target.value })} />
-                <Input size="sm" type="number" min="0" step="any" aria-label={t("pricing.multiplier")}
-                  value={row.multiplier} disabled={busy}
-                  onChange={(e) => patchPeriodRow(row.id, { multiplier: e.target.value })} />
+                <Input size="sm" type="number" min="0" step="0.0001" aria-label={t("pricing.input")}
+                  value={row.input} disabled={busy}
+                  onChange={(e) => patchPeriodRow(row.id, { input: e.target.value })} />
+                <Input size="sm" type="number" min="0" step="0.0001" aria-label={t("pricing.output")}
+                  value={row.output} disabled={busy}
+                  onChange={(e) => patchPeriodRow(row.id, { output: e.target.value })} />
+                <Input size="sm" type="number" min="0" step="0.0001" aria-label={t("pricing.cacheRead")}
+                  value={row.cacheRead} disabled={busy}
+                  onChange={(e) => patchPeriodRow(row.id, { cacheRead: e.target.value })} />
+                <Input size="sm" type="number" min="0" step="0.0001" aria-label={t("pricing.cacheWrite")}
+                  value={row.cacheWrite} disabled={busy}
+                  onChange={(e) => patchPeriodRow(row.id, { cacheWrite: e.target.value })} />
                 <button
                   type="button"
                   className="icon-btn tiny"

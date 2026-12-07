@@ -134,12 +134,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/config/tokens/{name}",
             put(update_token).delete(delete_token),
         )
-        .route("/health", get(health));
-    #[cfg(not(feature = "external"))]
-    let routes = routes
         .route("/v1/embeddings", post(crate::retrieval::embeddings))
         .route("/v1/rerank", post(crate::retrieval::rerank))
-        .route("/v1/ocr", post(crate::retrieval::ocr));
+        .route("/v1/ocr", post(crate::retrieval::ocr))
+        .route("/health", get(health));
     #[cfg(feature = "external")]
     let routes = routes
         .route("/auth/login", post(login))
@@ -347,7 +345,9 @@ fn is_loopback_host(authority: &str) -> bool {
 #[cfg(feature = "external")]
 fn inference_wire(path: &str) -> Option<ClientWire> {
     match path {
-        "/v1/chat/completions" => Some(CHAT_ERROR_WIRE),
+        "/v1/chat/completions" | "/v1/embeddings" | "/v1/rerank" | "/v1/ocr" => {
+            Some(CHAT_ERROR_WIRE)
+        }
         "/v1/messages" => Some(ClientWire::Anthropic),
         "/v1/responses" => Some(ClientWire::Responses),
         path if path.starts_with("/v1beta/models/") => Some(ClientWire::Gemini),

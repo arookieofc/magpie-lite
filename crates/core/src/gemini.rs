@@ -694,6 +694,7 @@ fn decode_usage(v: &Value) -> Usage {
         cache_read,
         cache_write: None,
         reasoning,
+        cost: crate::ir::decode_reported_cost(v),
     }
 }
 

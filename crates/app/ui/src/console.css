@@ -2139,8 +2139,8 @@ button.sel.open .sel-chev { transform: rotate(180deg); }
   min-width: 380px;
 }
 .pricing-row-period {
-  grid-template-columns: minmax(165px, 1.5fr) repeat(2, minmax(110px, 1fr)) minmax(74px, .65fr) 32px;
-  min-width: 525px;
+  grid-template-columns: minmax(160px, 1.4fr) repeat(2, minmax(96px, 0.9fr)) repeat(4, minmax(72px, 0.85fr)) 32px;
+  min-width: 780px;
 }
 
 .group-grid { display: grid; gap: 10px; }

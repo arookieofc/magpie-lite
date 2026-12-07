@@ -1658,7 +1658,23 @@ pub struct TimeOfUsePricing {
 pub struct PricePeriod {
     pub start: String,
     pub end: String,
-    pub multiplier: f64,
+    pub input: f64,
+    pub output: f64,
+    #[serde(default)]
+    pub cache_read: f64,
+    #[serde(default)]
+    pub cache_write: f64,
+}
+
+impl PricePeriod {
+    pub fn price(&self) -> crate::prices::ModelPrice {
+        crate::prices::ModelPrice {
+            input: self.input,
+            output: self.output,
+            cache_read: self.cache_read,
+            cache_write: self.cache_write,
+        }
+    }
 }
 
 fn clock_minutes(value: &str) -> Option<i32> {
@@ -1714,10 +1730,17 @@ impl TimeOfUsePricing {
                         "pricing periods for `{key}` must have different start and end times"
                     );
                 }
-                if !period.multiplier.is_finite() || period.multiplier < 0.0 {
-                    anyhow::bail!(
-                        "pricing period multiplier for `{key}` must be finite and at least 0"
-                    );
+                for (field, value) in [
+                    ("input", period.input),
+                    ("output", period.output),
+                    ("cache_read", period.cache_read),
+                    ("cache_write", period.cache_write),
+                ] {
+                    if !value.is_finite() || value < 0.0 {
+                        anyhow::bail!(
+                            "pricing period {field} for `{key}` must be finite and at least 0"
+                        );
+                    }
                 }
                 if bounds.iter().any(|&(previous_start, previous_end)| {
                     period_contains(previous_start, previous_end, start)
@@ -1732,7 +1755,12 @@ impl TimeOfUsePricing {
     }
 
     #[cfg(feature = "time-pricing")]
-    fn multiplier_at(&self, provider: &str, model: &str, unix_ms: u64) -> Option<f64> {
+    fn price_at(
+        &self,
+        provider: &str,
+        model: &str,
+        unix_ms: u64,
+    ) -> Option<crate::prices::ModelPrice> {
         const BEIJING_OFFSET_MINUTES: i32 = 8 * 60;
         let key = format!("{provider}/{model}");
         let periods = self.models.get(&key).or_else(|| {
@@ -1746,7 +1774,7 @@ impl TimeOfUsePricing {
         periods.iter().find_map(|period| {
             let start = clock_minutes(&period.start)?;
             let end = clock_minutes(&period.end)?;
-            period_contains(start, end, minute).then_some(period.multiplier)
+            period_contains(start, end, minute).then(|| period.price())
         })
     }
 }
@@ -1925,21 +1953,24 @@ impl PricingConfig {
         group: &str,
         started_unix_ms: u64,
     ) -> Option<(f64, bool)> {
-        let (cost, explicit) = self.sell_quote_with(
+        let group_multiplier = self.multiplier_for(group);
+        if let Some(period_price) = self.time_of_use.as_ref().and_then(|schedule| {
+            schedule
+                .price_at(provider, upstream_model, started_unix_ms)
+                .or_else(|| schedule.price_at(provider, requested_model, started_unix_ms))
+        }) {
+            let (input, output, cache_read, cache_write) = tokens;
+            let cost = period_price.cost(input, output, cache_read, cache_write) * group_multiplier;
+            return (cost.is_finite() && cost >= 0.0).then_some((cost, true));
+        }
+        self.sell_quote_with(
             provider,
             requested_model,
             upstream_model,
             tokens,
             upstream_cost,
-            self.multiplier_for(group),
-        )?;
-        let multiplier = self
-            .time_of_use
-            .as_ref()
-            .and_then(|schedule| schedule.multiplier_at(provider, upstream_model, started_unix_ms))
-            .unwrap_or(1.0);
-        let cost = cost * multiplier;
-        (cost.is_finite() && cost >= 0.0).then_some((cost, explicit))
+            group_multiplier,
+        )
     }
 }
 
@@ -5933,27 +5964,40 @@ password = "short"
                 "deepseek",
                 "daily",
                 "deepseek-chat",
-                (0, 0, 0, 0),
-                Some(8.0),
+                (0, 1_000_000, 0, 0),
+                None,
                 "vip",
                 60 * 60_000,
             )
             .unwrap();
-        assert!((cost - 8.64).abs() < 1e-9);
+        assert!((cost - 4.32).abs() < 1e-9, "{cost}");
+        assert!(explicit);
+        let (cost, explicit) = reloaded
+            .sell_quote_at(
+                "deepseek",
+                "daily",
+                "deepseek-chat",
+                (0, 1_000_000, 0, 0),
+                Some(8.0),
+                "vip",
+                59 * 60_000,
+            )
+            .unwrap();
+        assert!((cost - 7.2).abs() < 1e-9, "{cost}");
         assert!(!explicit);
     }
 
     #[cfg(feature = "time-pricing")]
     #[test]
     fn time_of_use_rejects_invalid_and_overlapping_periods() {
-        let parse = |offset, start, end, multiplier| {
+        let parse = |offset, start, end, output| {
             let pricing: PricingConfig = serde_json::from_value(serde_json::json!({
                 "time_of_use": {
                     "utc_offset": offset,
                     "models": {
                         "mock/model": [
-                            { "start": "23:00", "end": "07:00", "multiplier": 0.6 },
-                            { "start": start, "end": end, "multiplier": multiplier },
+                            { "start": "23:00", "end": "07:00", "input": 0.9, "output": 2.4 },
+                            { "start": start, "end": end, "input": 1.0, "output": output },
                         ],
                     },
                 },

@@ -4937,12 +4937,12 @@ async fn account_api_keys_track_separate_usage_costs_without_wallets() {
     pricing["time_of_use"] = json!({
         "models": {
             "mock/mock-model": [
-                { "start": "00:00", "end": "12:00", "multiplier": 0.5 },
-                { "start": "12:00", "end": "00:00", "multiplier": 0.5 },
+                { "start": "00:00", "end": "12:00", "input": 0.5, "output": 1.0, "cache_read": 0.05, "cache_write": 0.0 },
+                { "start": "12:00", "end": "00:00", "input": 0.5, "output": 1.0, "cache_read": 0.05, "cache_write": 0.0 },
             ],
             "mock/premium": [
-                { "start": "00:00", "end": "12:00", "multiplier": 2.0 },
-                { "start": "12:00", "end": "00:00", "multiplier": 2.0 },
+                { "start": "00:00", "end": "12:00", "input": 0.0, "output": 1000.0, "cache_read": 0.0, "cache_write": 0.0 },
+                { "start": "12:00", "end": "00:00", "input": 0.0, "output": 1000.0, "cache_read": 0.0, "cache_write": 0.0 },
             ],
         },
     });
@@ -5289,4 +5289,138 @@ async fn account_key_issuance_prevents_enumeration_and_caps_keys_per_account() {
         .unwrap();
     assert_eq!(over_cap.status(), StatusCode::BAD_REQUEST);
     task.abort();
+}
+
+#[tokio::test]
+async fn upstream_reported_cost_and_stream_options_include_usage() {
+    let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let captured = seen.clone();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let captured = captured.clone();
+            async move {
+                let mut calls = captured.lock().unwrap();
+                let index = calls.len();
+                calls.push(body.clone());
+                drop(calls);
+
+                if body.get("stream").and_then(Value::as_bool) == Some(true) {
+                    if index == 1 {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            axum::Json(json!({
+                                "error": {
+                                    "message": "Unsupported parameter: 'stream_options'",
+                                    "code": "unsupported_parameter",
+                                    "param": "stream_options"
+                                }
+                            })),
+                        )
+                            .into_response();
+                    }
+                    let sse = concat!(
+                        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"cost\":0.0042}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from(sse))
+                        .unwrap();
+                }
+
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "id": "chatcmpl-cost",
+                        "object": "chat.completion",
+                        "model": "m",
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "hi"},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {
+                            "prompt_tokens": 20,
+                            "completion_tokens": 5,
+                            "total_tokens": 25,
+                            "cost": 0.01234
+                        }
+                    })),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let gw = spawn_gateway(format!("http://{addr}")).await;
+    let client = reqwest::Client::new();
+
+    // 1. Non-stream: upstream reports usage.cost; client does not see usage.cost, trace & stats do.
+    let resp = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth("magpie-lite")
+        .json(&json!({
+            "model": "mock/mock-model",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["usage"]["prompt_tokens"], 20);
+    assert!(body["usage"].get("cost").is_none());
+    assert!(body["usage"].get("total_cost").is_none());
+
+    // 2. Stream: Magpie sends stream_options.include_usage=true; upstream refuses once with
+    // unsupported_parameter -> Magpie retries cleanly without stream_options and still bills cost.
+    let stream_resp = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth("magpie-lite")
+        .json(&json!({
+            "model": "mock/mock-model",
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream_resp.status(), StatusCode::OK);
+    let sse_text = stream_resp.text().await.unwrap();
+    assert!(!sse_text.contains("0.0042"));
+
+    let recorded = seen.lock().unwrap();
+    assert_eq!(recorded.len(), 3);
+    assert!(recorded[0].get("stream_options").is_none());
+    assert_eq!(
+        recorded[1]["stream_options"],
+        json!({"include_usage": true})
+    );
+    assert!(recorded[2].get("stream_options").is_none());
+
+    let trace: Value = client
+        .get(format!("{gw}/api/trace"))
+        .bearer_auth("magpie-lite")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let routes = trace["routes"].as_array().unwrap();
+    assert_eq!(routes.len(), 2);
+    assert!((routes[0]["upstream_cost"].as_f64().unwrap() - 0.01234).abs() < 1e-12);
+    assert!(!routes[0]["upstream_cost_estimated"].as_bool().unwrap_or(false));
+    assert!((routes[1]["upstream_cost"].as_f64().unwrap() - 0.0042).abs() < 1e-12);
+    assert!(!routes[1]["upstream_cost_estimated"].as_bool().unwrap_or(false));
+    server.abort();
 }

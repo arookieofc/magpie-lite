@@ -667,7 +667,7 @@ export const en = {
   "pricing.badGroup": "Group name {group} must not contain whitespace.",
   "pricing.badMultiplier": "The multiplier for {group} must be a finite number at least 0.",
   "pricing.periods": "Peak and off-peak pricing",
-  "pricing.periodsDesc": "Set daily sell-price multipliers per provider/model. All times use Beijing time (UTC+8). Periods can cross midnight. Outside a period, the base sell price applies.",
+  "pricing.periodsDesc": "Set daily sell prices (USD per million tokens) per provider/model. All times use Beijing time (UTC+8). Periods can cross midnight and override the base price; outside a period, the base price applies.",
   "pricing.periodStart": "Starts at",
   "pricing.periodEnd": "Ends before",
   "pricing.badPeriod": "Set distinct start and end times for {key}.",

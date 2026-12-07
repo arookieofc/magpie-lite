@@ -353,6 +353,9 @@ pub fn encode_request(req: &CompletionRequest, model: &str) -> Result<Value> {
         out.insert("stop".into(), json!(req.stop));
     }
     out.insert("stream".into(), json!(req.stream));
+    if req.stream {
+        out.insert("stream_options".into(), json!({"include_usage": true}));
+    }
     crate::search::encode(req, crate::search::SearchProtocol::Chat, &mut out)?;
     Ok(Value::Object(out))
 }
@@ -410,6 +413,7 @@ fn decode_usage(v: &Value) -> Usage {
             .get("completion_tokens_details")
             .and_then(|d| d.get("reasoning_tokens"))
             .and_then(Value::as_u64),
+        cost: crate::ir::decode_reported_cost(v),
     }
 }
 
@@ -1463,5 +1467,51 @@ mod stream_opening_tests {
         assert!(decoder.held.is_empty());
         assert_eq!(decoder.held_bytes, 0);
         assert!(decoder.open_calls.is_empty());
+    }
+
+    #[test]
+    fn encode_request_requests_stream_usage_only_when_streaming() {
+        let mut req = decode_request(&json!({
+            "model": "gpt-4o",
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        let streaming = encode_request(&req, "gpt-4o").unwrap();
+        assert_eq!(streaming["stream"], true);
+        assert_eq!(streaming["stream_options"], json!({"include_usage": true}));
+
+        req.stream = false;
+        let non_streaming = encode_request(&req, "gpt-4o").unwrap();
+        assert_eq!(non_streaming["stream"], false);
+        assert!(non_streaming.get("stream_options").is_none());
+    }
+
+    #[test]
+    fn decode_usage_captures_valid_reported_cost_without_leaking_downstream() {
+        let from_cost = decode_usage(&json!({
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "cost": 0.00125
+        }));
+        assert_eq!(from_cost.cost, Some(0.00125));
+        let downstream = usage_to_json(&from_cost);
+        assert!(downstream.get("cost").is_none());
+        assert!(downstream.get("total_cost").is_none());
+
+        let from_total_cost = decode_usage(&json!({
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "total_cost": 0.0025
+        }));
+        assert_eq!(from_total_cost.cost, Some(0.0025));
+
+        for invalid in [
+            json!({"prompt_tokens": 10, "cost": -0.5}),
+            json!({"prompt_tokens": 10, "cost": "0.5"}),
+            json!({"prompt_tokens": 10, "total_cost": -1}),
+        ] {
+            assert_eq!(decode_usage(&invalid).cost, None);
+        }
     }
 }

@@ -11,6 +11,7 @@ fn cumulative_usage_replaces_reported_counters_without_erasing_absent_fields() {
         cache_read: Some(0),
         cache_write: None,
         reasoning: None,
+        cost: None,
     };
     usage.merge(&Usage {
         input: None,
@@ -18,6 +19,7 @@ fn cumulative_usage_replaces_reported_counters_without_erasing_absent_fields() {
         cache_read: Some(2),
         cache_write: Some(4),
         reasoning: Some(1),
+        cost: Some(0.005),
     });
     assert_eq!(
         usage,
@@ -26,7 +28,8 @@ fn cumulative_usage_replaces_reported_counters_without_erasing_absent_fields() {
             output: Some(3),
             cache_read: Some(2),
             cache_write: Some(4),
-            reasoning: Some(1)
+            reasoning: Some(1),
+            cost: Some(0.005),
         }
     );
     usage.merge(&Usage::default());

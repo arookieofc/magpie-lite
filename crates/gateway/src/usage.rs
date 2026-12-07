@@ -1712,6 +1712,7 @@ impl RequestTracker {
                 .unwrap_or(0);
         }
         self.record.usage = UsageSnapshot::from(&total);
+        let reported_upstream_cost = total.cost.filter(|c| c.is_finite() && *c >= 0.0);
         let quote = if !self.base_url.is_empty() {
             magpie_router::prices::quote_of(&self.base_url, &self.record.upstream_model)
         } else {
@@ -1723,10 +1724,16 @@ impl RequestTracker {
             total.cache_read.unwrap_or(0),
             total.cache_write.unwrap_or(0),
         );
-        let upstream_cost = quote.map(|q| q.price.cost(tokens.0, tokens.1, tokens.2, tokens.3));
+        let (upstream_cost, upstream_cost_estimated) = match reported_upstream_cost {
+            Some(cost) => (Some(cost), false),
+            None => {
+                let cost = quote.map(|q| q.price.cost(tokens.0, tokens.1, tokens.2, tokens.3));
+                let estimated = cost.is_some() && !quote.is_some_and(|q| q.listed);
+                (cost, estimated)
+            }
+        };
         self.record.upstream_cost = upstream_cost;
-        self.record.upstream_cost_estimated =
-            upstream_cost.is_some() && !quote.is_some_and(|q| q.listed);
+        self.record.upstream_cost_estimated = upstream_cost_estimated;
         #[cfg(feature = "external")]
         let sell = self.pricing.sell_quote_at(
             &self.record.provider,
@@ -1873,12 +1880,23 @@ fn add_counter(left: Option<u64>, right: Option<u64>) -> Option<u64> {
 }
 
 fn add_usage(left: &Usage, right: &Usage) -> Usage {
+    let cost = if left.is_empty() {
+        right.cost
+    } else if right.is_empty() {
+        left.cost
+    } else {
+        match (left.cost, right.cost) {
+            (Some(l), Some(r)) => Some(l + r),
+            _ => None,
+        }
+    };
     Usage {
         input: add_counter(left.input, right.input),
         output: add_counter(left.output, right.output),
         cache_read: add_counter(left.cache_read, right.cache_read),
         cache_write: add_counter(left.cache_write, right.cache_write),
         reasoning: add_counter(left.reasoning, right.reasoning),
+        cost,
     }
 }
 
@@ -2350,6 +2368,7 @@ mod tests {
             cache_read: None,
             cache_write: None,
             reasoning: None,
+            cost: None,
         });
         tracker.observe_usage(&Usage {
             input: None,
@@ -2357,6 +2376,7 @@ mod tests {
             cache_read: Some(2),
             cache_write: None,
             reasoning: None,
+            cost: None,
         });
         tracker.finish("ok", &Usage::default());
 
@@ -2376,6 +2396,7 @@ mod tests {
             cache_read: Some(4),
             cache_write: None,
             reasoning: None,
+            cost: None,
         });
         tracker.begin_reask();
         tracker.observe_usage(&Usage {
@@ -2384,6 +2405,7 @@ mod tests {
             cache_read: None,
             cache_write: Some(5),
             reasoning: None,
+            cost: None,
         });
         tracker.finish("ok", &Usage::default());
 
@@ -2404,6 +2426,7 @@ mod tests {
             cache_read: Some(4),
             cache_write: Some(5),
             reasoning: None,
+            cost: None,
         });
         tracker.begin_attempt("backup", "backup-model", 1);
         tracker.observe_usage(&Usage {
@@ -2412,6 +2435,7 @@ mod tests {
             cache_read: None,
             cache_write: None,
             reasoning: None,
+            cost: None,
         });
         tracker.finish("ok", &Usage::default());
 
@@ -2516,6 +2540,7 @@ mod tests {
                 cache_read: None,
                 cache_write: None,
                 reasoning: None,
+                cost: None,
             });
             tracker.finish("ok", &Usage::default());
             tracker.finish("upstream_error", &Usage::default());
@@ -2589,6 +2614,7 @@ mod tests {
             cache_read: Some(1_000_000),
             cache_write: None,
             reasoning: None,
+            cost: None,
         });
         t.finish("ok", &Usage::default());
 
@@ -2628,6 +2654,7 @@ mod tests {
             cache_read: Some(1_000_000),
             cache_write: None,
             reasoning: None,
+            cost: None,
         });
         t.finish("ok", &Usage::default());
 
@@ -2667,6 +2694,7 @@ mod tests {
             cache_read: Some(1_000_000),
             cache_write: None,
             reasoning: None,
+            cost: None,
         });
         t.finish("ok", &Usage::default());
 
@@ -2687,7 +2715,10 @@ mod tests {
             [[time_of_use.models."deepseek/deepseek-v4-pro"]]
             start = "08:00"
             end = "08:01"
-            multiplier = 0.5
+            input = 0.33
+            output = 0.99
+            cache_read = 0.0
+            cache_write = 0.0
             "#,
         )
         .unwrap();
@@ -2705,7 +2736,8 @@ mod tests {
         let record = &log.lock().unwrap().snapshot().recent_requests[0];
         assert_eq!(record.provider, "deepseek");
         assert_eq!(record.upstream_cost, Some(0.66 + 1.98));
-        assert_eq!(record.cost, Some((0.66 + 1.98) * 0.5));
+        assert_eq!(record.cost, Some(0.33 + 0.99));
+        assert!(!record.cost_estimated);
     }
 
     #[test]
@@ -2721,6 +2753,7 @@ mod tests {
             cache_read: None,
             cache_write: None,
             reasoning: None,
+            cost: None,
         });
         t.finish("ok", &Usage::default());
 
@@ -3007,5 +3040,139 @@ mod tests {
             upstream_cost_estimated: false,
         };
         assert!(rec.decode().is_none());
+    }
+
+    #[test]
+    fn upstream_reported_cost_overrides_catalog_and_handles_reasks() {
+        // Overrides built-in catalog rate and clears upstream_cost_estimated.
+        let log = Arc::new(Mutex::new(RequestLog::default()));
+        let mut t = tracker(log.clone());
+        t.set_base_url("https://relay.example.com/v1");
+        t.set_route("relay", "gpt-4o", 0);
+        t.observe_usage(&Usage {
+            input: Some(1_000_000),
+            output: Some(1_000_000),
+            cost: Some(0.1234),
+            ..Usage::default()
+        });
+        t.finish("ok", &Usage::default());
+        let record = &log.lock().unwrap().snapshot().recent_requests[0];
+        assert_eq!(record.upstream_cost, Some(0.1234));
+        assert!(!record.upstream_cost_estimated);
+        assert_eq!(record.cost, Some(0.1234));
+
+        // Works even when host/model is completely unlisted in prices.json.
+        let log = Arc::new(Mutex::new(RequestLog::default()));
+        let mut t = tracker(log.clone());
+        t.set_base_url("https://custom.example.com/v1");
+        t.set_route("custom", "private-model", 0);
+        t.observe_usage(&Usage {
+            input: Some(100),
+            output: Some(50),
+            cost: Some(0.0042),
+            ..Usage::default()
+        });
+        t.finish("ok", &Usage::default());
+        let record = &log.lock().unwrap().snapshot().recent_requests[0];
+        assert_eq!(record.upstream_cost, Some(0.0042));
+        assert!(!record.upstream_cost_estimated);
+
+        // Sums reported costs across reasks when every attempt reports cost.
+        let log = Arc::new(Mutex::new(RequestLog::default()));
+        let mut t = tracker(log.clone());
+        t.set_base_url("https://relay.example.com/v1");
+        t.set_route("relay", "gpt-4o", 0);
+        t.observe_usage(&Usage {
+            input: Some(100),
+            output: Some(10),
+            cost: Some(0.01),
+            ..Usage::default()
+        });
+        t.begin_reask();
+        t.observe_usage(&Usage {
+            input: Some(120),
+            output: Some(20),
+            cost: Some(0.025),
+            ..Usage::default()
+        });
+        t.finish("ok", &Usage::default());
+        let record = &log.lock().unwrap().snapshot().recent_requests[0];
+        assert!((record.upstream_cost.unwrap() - 0.035).abs() < 1e-12);
+        assert!(!record.upstream_cost_estimated);
+
+        // If one reask omits reported cost, fall back to token catalog pricing rather than undercounting.
+        let log = Arc::new(Mutex::new(RequestLog::default()));
+        let mut t = tracker(log.clone());
+        t.set_base_url("https://api.deepseek.com/v1");
+        t.set_route("deepseek", "deepseek-v4-pro", 0);
+        t.observe_usage(&Usage {
+            input: Some(1_000_000),
+            output: Some(0),
+            cost: Some(0.5),
+            ..Usage::default()
+        });
+        t.begin_reask();
+        t.observe_usage(&Usage {
+            input: Some(0),
+            output: Some(1_000_000),
+            cost: None,
+            ..Usage::default()
+        });
+        t.finish("ok", &Usage::default());
+        let record = &log.lock().unwrap().snapshot().recent_requests[0];
+        assert!((record.upstream_cost.unwrap() - (0.66 + 1.98)).abs() < 1e-6);
+        assert!(!record.upstream_cost_estimated);
+    }
+
+    #[test]
+    #[cfg(feature = "external")]
+    fn external_sell_price_uses_explicit_override_or_scales_reported_upstream_cost() {
+        let log = Arc::new(Mutex::new(RequestLog::default()));
+        let mut t = tracker(log.clone());
+        t.set_base_url("https://relay.example.com/v1");
+        t.set_route("relay", "unlisted-model", 0);
+        t.set_group("vip");
+        let pricing: crate::config::PricingConfig = toml::from_str(
+            r#"
+            [models."relay/explicit-model"]
+            input = 2.0
+            output = 4.0
+            [group_multipliers]
+            vip = 1.5
+            "#,
+        )
+        .unwrap();
+        t.set_pricing(&pricing);
+        t.observe_usage(&Usage {
+            input: Some(100),
+            output: Some(50),
+            cost: Some(0.02),
+            ..Usage::default()
+        });
+        t.finish("ok", &Usage::default());
+        let rec = &log.lock().unwrap().snapshot().recent_requests[0];
+        assert_eq!(rec.upstream_cost, Some(0.02));
+        assert!(!rec.upstream_cost_estimated);
+        assert!((rec.cost.unwrap() - 0.03).abs() < 1e-12);
+        assert!(rec.cost_estimated);
+
+        let log = Arc::new(Mutex::new(RequestLog::default()));
+        let mut t = tracker(log.clone());
+        t.set_base_url("https://relay.example.com/v1");
+        t.set_route("relay", "explicit-model", 0);
+        t.set_group("vip");
+        t.set_pricing(&pricing);
+        t.observe_usage(&Usage {
+            input: Some(1_000_000),
+            output: Some(1_000_000),
+            cost: Some(0.02),
+            ..Usage::default()
+        });
+        t.finish("ok", &Usage::default());
+        let rec = &log.lock().unwrap().snapshot().recent_requests[0];
+        assert_eq!(rec.upstream_cost, Some(0.02));
+        assert!(!rec.upstream_cost_estimated);
+        assert!((rec.cost.unwrap() - 9.0).abs() < 1e-12);
+        assert!(!rec.cost_estimated);
     }
 }
