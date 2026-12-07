@@ -255,8 +255,11 @@ fn a_window_cleans_to_one_spelling_and_refuses_bad_times() {
 
 // ---- folders --------------------------------------------------------------
 
+static RULES_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[test]
 fn folder_keys_equal_the_same_path_spelled_each_way() {
+    let _guard = RULES_LOCK.blocking_lock();
     magpie_gateway::rules::set_rule_home("/home/me");
     assert_eq!(folder_key("C:\\Work\\X"), "/mnt/c/work/x");
     assert_eq!(folder_key("/mnt/c/work/x"), "/mnt/c/work/x");
@@ -779,6 +782,7 @@ fn message() -> Value {
 
 #[tokio::test]
 async fn an_agents_rule_puts_its_member_first() {
+    let _guard = RULES_LOCK.lock().await;
     let mut rule = Rule {
         use_: "b/two".into(),
         agents: vec!["codex".into()],
@@ -804,6 +808,7 @@ async fn an_agents_rule_puts_its_member_first() {
 
 #[tokio::test]
 async fn a_pause_rule_leaves_its_member_out_while_it_holds() {
+    let _guard = RULES_LOCK.lock().await;
     let mut pause = Rule {
         use_: "a/one".into(),
         pause: true,
@@ -826,6 +831,7 @@ async fn a_pause_rule_leaves_its_member_out_while_it_holds() {
 
 #[tokio::test]
 async fn a_turn_decided_at_its_start_keeps_its_member() {
+    let _guard = RULES_LOCK.lock().await;
     // The rule only matches the first request of a conversation: a long one.
     // The tool result going back within the turn stays with the member the
     // rule sent the turn to, though it no longer matches the rule itself.
@@ -864,6 +870,7 @@ async fn a_turn_decided_at_its_start_keeps_its_member() {
 
 #[tokio::test]
 async fn then_uses_are_the_fallbacks_ahead_of_the_groups_others() {
+    let _guard = RULES_LOCK.lock().await;
     // The matching rule's member fails over to the members the later rules
     // also name before the group's own order — so with b/two first by rule
     // and a/one the group's first, a b failure should still try a/one (the

@@ -585,9 +585,9 @@ async fn deepseek_goes_on_in_its_prefix_mode_under_beta() {
 async fn an_anthropic_upstream_goes_on_natively() {
     let f = Arc::new(CutAnthropic {
         journal: Journal::default(),
-        cuts: vec![vec![anth_start("m", 7), anth_text("hel")]],
+        cuts: vec![vec![anth_start("m-native", 7), anth_text("hel")]],
         whole: vec![
-            anth_start("m", 11),
+            anth_start("m-native", 11),
             anth_text("lo"),
             anth_stop(4),
             anth_end(),
@@ -600,9 +600,9 @@ async fn an_anthropic_upstream_goes_on_natively() {
             .with_state(f.clone()),
     )
     .await;
-    let gw = gateway(provider(Protocol::Anthropic, up.url.clone(), "m")).await;
+    let gw = gateway(provider(Protocol::Anthropic, up.url.clone(), "m-native")).await;
 
-    let body = ask(&gw.url, Protocol::Chat, "up/m").await;
+    let body = ask(&gw.url, Protocol::Chat, "up/m-native").await;
 
     assert_eq!(f.journal.calls(), 2);
     let last = f.journal.body(1)["messages"]
@@ -621,9 +621,9 @@ async fn an_anthropic_upstream_goes_on_natively() {
 async fn a_prefills_trailing_whitespace_is_trimmed() {
     let f = Arc::new(CutAnthropic {
         journal: Journal::default(),
-        cuts: vec![vec![anth_start("m", 7), anth_text("hel\n")]],
+        cuts: vec![vec![anth_start("m-trim", 7), anth_text("hel\n")]],
         whole: vec![
-            anth_start("m", 11),
+            anth_start("m-trim", 11),
             anth_text("lo"),
             anth_stop(4),
             anth_end(),
@@ -636,9 +636,9 @@ async fn a_prefills_trailing_whitespace_is_trimmed() {
             .with_state(f.clone()),
     )
     .await;
-    let gw = gateway(provider(Protocol::Anthropic, up.url.clone(), "m")).await;
+    let gw = gateway(provider(Protocol::Anthropic, up.url.clone(), "m-trim")).await;
 
-    let body = ask(&gw.url, Protocol::Chat, "up/m").await;
+    let body = ask(&gw.url, Protocol::Chat, "up/m-trim").await;
 
     assert_eq!(f.journal.calls(), 2);
     let last = f.journal.body(1)["messages"]
@@ -664,7 +664,7 @@ async fn a_prefills_trailing_whitespace_is_trimmed() {
 async fn a_prefill_refused_ends_the_reply_with_what_cut_it() {
     let f = Arc::new(CutAnthropic {
         journal: Journal::default(),
-        cuts: vec![vec![anth_start("m", 7), anth_text("hel")]],
+        cuts: vec![vec![anth_start("m-refused", 7), anth_text("hel")]],
         whole: vec![],
         fails: vec![
             (0, String::new()),
@@ -681,9 +681,9 @@ async fn a_prefill_refused_ends_the_reply_with_what_cut_it() {
             .with_state(f.clone()),
     )
     .await;
-    let gw = gateway(provider(Protocol::Anthropic, up.url.clone(), "m")).await;
+    let gw = gateway(provider(Protocol::Anthropic, up.url.clone(), "m-refused")).await;
 
-    let body = ask(&gw.url, Protocol::Chat, "up/m").await;
+    let body = ask(&gw.url, Protocol::Chat, "up/m-refused").await;
 
     assert_eq!(f.journal.calls(), 2);
     assert_eq!(chat_text(&body), "hel");
@@ -702,12 +702,12 @@ async fn a_plain_chat_upstream_is_never_asked_to_go_on() {
     let f = Arc::new(CutChat {
         journal: Journal::default(),
         cuts: vec![vec![chat_text_ev(
-            "m",
+            "m-plain",
             "Go's garbage collector is a concurrent, tri-color",
         )]],
         whole: vec![
-            chat_text_ev("m", "Go uses a concurrent, tri-color mark-and-sweep"),
-            chat_stop("m"),
+            chat_text_ev("m-plain", "Go uses a concurrent, tri-color mark-and-sweep"),
+            chat_stop("m-plain"),
         ],
         fails: vec![],
     });
@@ -717,10 +717,10 @@ async fn a_plain_chat_upstream_is_never_asked_to_go_on() {
             .with_state(f.clone()),
     )
     .await;
-    // "m" names neither vendor's model: on this relay nothing fronts one.
-    let gw = gateway(provider(Protocol::Chat, format!("{}/v1", up.url), "m")).await;
+    // "m-plain" names neither vendor's model: on this relay nothing fronts one.
+    let gw = gateway(provider(Protocol::Chat, format!("{}/v1", up.url), "m-plain")).await;
 
-    let body = ask(&gw.url, Protocol::Anthropic, "up/m").await;
+    let body = ask(&gw.url, Protocol::Anthropic, "up/m-plain").await;
 
     assert_eq!(
         f.journal.calls(),
@@ -742,7 +742,7 @@ async fn a_prefill_refusal_is_answered_with_a_user_turn_and_remembered() {
     let f = Arc::new(CutChat {
         journal: Journal::default(),
         cuts: vec![],
-        whole: vec![chat_text_ev("m", "ok"), chat_stop("m")],
+        whole: vec![chat_text_ev("m-remembered", "ok"), chat_stop("m-remembered")],
         fails: vec![
             (
                 400,
@@ -759,7 +759,12 @@ async fn a_prefill_refusal_is_answered_with_a_user_turn_and_remembered() {
             .with_state(f.clone()),
     )
     .await;
-    let gw = gateway(provider(Protocol::Chat, format!("{}/v1", up.url), "m")).await;
+    let gw = gateway(provider(
+        Protocol::Chat,
+        format!("{}/v1", up.url),
+        "m-remembered",
+    ))
+    .await;
 
     let ask = || {
         let url = gw.url.clone();
@@ -768,7 +773,7 @@ async fn a_prefill_refusal_is_answered_with_a_user_turn_and_remembered() {
                 .post(format!("{url}/v1/chat/completions"))
                 .bearer_auth(TOKEN)
                 .json(&json!({
-                    "model": "up/m",
+                    "model": "up/m-remembered",
                     "messages": [
                         {"role": "user", "content": "hi"},
                         {"role": "assistant", "content": "a beginning"},
@@ -817,7 +822,10 @@ async fn an_anthropic_clients_prefill_is_its_own_ask() {
     let f = Arc::new(CutChat {
         journal: Journal::default(),
         cuts: vec![],
-        whole: vec![chat_text_ev("m", "ok"), chat_stop("m")],
+        whole: vec![
+            chat_text_ev("m-client-prefill", "ok"),
+            chat_stop("m-client-prefill"),
+        ],
         fails: vec![],
     });
     let up = serve(
@@ -826,13 +834,18 @@ async fn an_anthropic_clients_prefill_is_its_own_ask() {
             .with_state(f.clone()),
     )
     .await;
-    let gw = gateway(provider(Protocol::Chat, format!("{}/v1", up.url), "m")).await;
+    let gw = gateway(provider(
+        Protocol::Chat,
+        format!("{}/v1", up.url),
+        "m-client-prefill",
+    ))
+    .await;
 
     let resp = reqwest::Client::new()
         .post(format!("{}/v1/messages", gw.url))
         .bearer_auth(TOKEN)
         .json(&json!({
-            "model": "up/m",
+            "model": "up/m-client-prefill",
             "max_tokens": 32000,
             "messages": [
                 {"role": "user", "content": "hi"},

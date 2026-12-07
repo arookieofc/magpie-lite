@@ -5361,7 +5361,13 @@ async fn upstream_reported_cost_and_stream_options_include_usage() {
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    let gw = spawn_gateway(format!("http://{addr}")).await;
+    let gw = spawn_gateway_with_models(
+        format!("http://{addr}"),
+        Protocol::Chat,
+        vec!["cost-stream-model".into()],
+        Vec::new(),
+    )
+    .await;
     let client = reqwest::Client::new();
 
     // 1. Non-stream: upstream reports usage.cost; client does not see usage.cost, trace & stats do.
@@ -5369,7 +5375,7 @@ async fn upstream_reported_cost_and_stream_options_include_usage() {
         .post(format!("{gw}/v1/chat/completions"))
         .bearer_auth("magpie-lite")
         .json(&json!({
-            "model": "mock/mock-model",
+            "model": "mock/cost-stream-model",
             "messages": [{"role": "user", "content": "hi"}]
         }))
         .send()
@@ -5387,7 +5393,7 @@ async fn upstream_reported_cost_and_stream_options_include_usage() {
         .post(format!("{gw}/v1/chat/completions"))
         .bearer_auth("magpie-lite")
         .json(&json!({
-            "model": "mock/mock-model",
+            "model": "mock/cost-stream-model",
             "stream": true,
             "messages": [{"role": "user", "content": "hi"}]
         }))

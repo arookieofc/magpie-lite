@@ -144,8 +144,11 @@ async fn ask(gw: &str, model: &str) -> reqwest::Response {
 /// The model out of its day is answered with its refusal without
 /// asking the vendor again, while the provider's other models still
 /// answer.
+static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn rested_model_is_answered_without_asking_and_others_still_answer() {
+    let _guard = TEST_LOCK.lock().await;
     model_rest::reset();
     let asked: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let upstream = fake(
@@ -207,6 +210,7 @@ async fn rested_model_is_answered_without_asking_and_others_still_answer() {
 /// ask for the same model still reaches the vendor.
 #[tokio::test]
 async fn another_vendors_same_words_rest_its_key() {
+    let _guard = TEST_LOCK.lock().await;
     model_rest::reset();
     let asked: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let upstream = fake(
@@ -236,6 +240,7 @@ async fn another_vendors_same_words_rest_its_key() {
 /// A Cline 429 that doesn't name the model's limit rests the key too.
 #[tokio::test]
 async fn plain_cline_rate_limit_rests_the_key() {
+    let _guard = TEST_LOCK.lock().await;
     model_rest::reset();
     let asked: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let upstream = fake(
