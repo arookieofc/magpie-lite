@@ -86,8 +86,11 @@ pub fn resting(provider_id: &str, model: &str) -> Option<ModelRest> {
 mod tests {
     use super::*;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn a_rested_model_is_held_and_released() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         reset();
         assert!(resting("cline", "m").is_none());
         rest("cline", "m", Duration::from_secs(60), "out of its day");
@@ -101,6 +104,7 @@ mod tests {
 
     #[test]
     fn a_later_rest_holds_longer_and_zero_rests_nothing() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         reset();
         rest("cline", "m", Duration::from_secs(60), "first");
         let first = resting("cline", "m").expect("resting");
@@ -115,6 +119,7 @@ mod tests {
 
     #[test]
     fn oversized_rest_duration_does_not_overflow_instant() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         reset();
         rest("cline", "m", Duration::from_millis(u64::MAX), "capped");
         let held = resting("cline", "m").expect("resting");
