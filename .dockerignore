@@ -1,0 +1,13 @@
+target/
+.git/
+.cargo-ci/
+.npm/
+dist/
+package/
+crates/app/node_modules/
+crates/app/ui/dist/
+*.db
+*.db-wal
+*.db-shm
+secrets.enc
+*.pre-secrets.bak

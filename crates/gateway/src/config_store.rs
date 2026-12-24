@@ -460,13 +460,7 @@ impl ConfigStore {
         // a changed base URL or key pool starts a fresh schedule.
         for provider in &mut next.provider {
             provider.key_generation = match current.provider(&provider.id) {
-                Some(old)
-                    if old.protocol == provider.protocol
-                        && old.base_url == provider.base_url
-                        && old.api_key_pool() == provider.api_key_pool() =>
-                {
-                    old.key_generation
-                }
+                Some(old) if old.same_endpoint_and_keys(provider) => old.key_generation,
                 _ => self.0.next_key_generation.fetch_add(1, Ordering::Relaxed),
             };
         }
@@ -570,13 +564,7 @@ impl ConfigStore {
             // a new schedule. Metadata/group edits preserve active cooldowns.
             for provider in &mut next.provider {
                 provider.key_generation = match current.provider(&provider.id) {
-                    Some(old)
-                        if old.protocol == provider.protocol
-                            && old.base_url == provider.base_url
-                            && old.api_key_pool() == provider.api_key_pool() =>
-                    {
-                        old.key_generation
-                    }
+                    Some(old) if old.same_endpoint_and_keys(provider) => old.key_generation,
                     _ => store.0.next_key_generation.fetch_add(1, Ordering::Relaxed),
                 };
             }
@@ -745,13 +733,7 @@ impl ConfigStore {
             }
             for provider in &mut next.provider {
                 provider.key_generation = match current.provider(&provider.id) {
-                    Some(old)
-                        if old.protocol == provider.protocol
-                            && old.base_url == provider.base_url
-                            && old.api_key_pool() == provider.api_key_pool() =>
-                    {
-                        old.key_generation
-                    }
+                    Some(old) if old.same_endpoint_and_keys(provider) => old.key_generation,
                     _ => store.0.next_key_generation.fetch_add(1, Ordering::Relaxed),
                 };
             }
@@ -1043,6 +1025,15 @@ mod tests {
                     embeddings: Vec::new(),
                     rerankers: Vec::new(),
                     ocrs: Vec::new(),
+                    images: Vec::new(),
+                    path_template: String::new(),
+                    auth_header: String::new(),
+                    auth_prefix: None,
+                    extra_headers: Default::default(),
+                    tls_ca_cert: String::new(),
+                    tls_insecure_skip_verify: false,
+                    tls_server_name: String::new(),
+                    host_header: String::new(),
                     contexts: Default::default(),
                     outputs: Default::default(),
                     free_models: Default::default(),
@@ -1177,6 +1168,15 @@ mod tests {
                             embeddings: Vec::new(),
                             rerankers: Vec::new(),
                             ocrs: Vec::new(),
+                            images: Vec::new(),
+                            path_template: String::new(),
+                            auth_header: String::new(),
+                            auth_prefix: None,
+                            extra_headers: Default::default(),
+                            tls_ca_cert: String::new(),
+                            tls_insecure_skip_verify: false,
+                            tls_server_name: String::new(),
+                            host_header: String::new(),
                             contexts: Default::default(),
                             outputs: Default::default(),
                             free_models: Default::default(),
@@ -1305,6 +1305,15 @@ mod tests {
             embeddings: Vec::new(),
             rerankers: Vec::new(),
             ocrs: Vec::new(),
+            images: Vec::new(),
+            path_template: String::new(),
+            auth_header: String::new(),
+            auth_prefix: None,
+            extra_headers: Default::default(),
+            tls_ca_cert: String::new(),
+            tls_insecure_skip_verify: false,
+            tls_server_name: String::new(),
+            host_header: String::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),

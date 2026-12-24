@@ -353,6 +353,37 @@ enum ProviderCommand {
         /// OCR model ids served at `/v1/ocr`, kept out of chat pickers.
         #[arg(long, num_args = 1..)]
         ocrs: Vec<String>,
+        /// Image generation model ids served at `/v1/images/generations`, kept
+        /// out of chat pickers.
+        #[arg(long, num_args = 1..)]
+        images: Vec<String>,
+        /// Optional upstream path template appended to `--base-url`, e.g.
+        /// `/{model}/v1/chat/completions` or `/{model}/v1/{endpoint}`.
+        #[arg(long)]
+        path_template: Option<String>,
+        /// Optional custom HTTP header carrying the API key (e.g. `X-API-Key`).
+        #[arg(long)]
+        auth_header: Option<String>,
+        /// Optional prefix prepended to the API key in the auth header (e.g.
+        /// `"Bearer "` or `""` for a raw token).
+        #[arg(long)]
+        auth_prefix: Option<String>,
+        /// Static extra HTTP header sent with every upstream request, as
+        /// `Name=Value` (or `Name: Value`); repeat for each header.
+        #[arg(long = "header", value_parser = parse_header)]
+        extra_headers: Vec<(String, String)>,
+        /// Custom CA certificate for HTTPS upstreams (PEM file path or inline PEM).
+        #[arg(long)]
+        tls_ca_cert: Option<String>,
+        /// Skip TLS certificate verification for self-signed upstreams.
+        #[arg(long)]
+        tls_insecure_skip_verify: bool,
+        /// Explicit TLS SNI server name (e.g. when `--base-url` targets an IP).
+        #[arg(long)]
+        tls_server_name: Option<String>,
+        /// Explicit HTTP `Host` header override for upstream requests.
+        #[arg(long)]
+        host_header: Option<String>,
         /// Known context window in tokens, as model=window; repeat for each
         /// model. A group member whose window cannot hold a request is not
         /// asked it.
@@ -539,6 +570,19 @@ fn parse_output(value: &str) -> Result<(String, u64)> {
     Ok((model.to_owned(), limit))
 }
 
+fn parse_header(value: &str) -> Result<(String, String)> {
+    let (name, val) = value
+        .split_once('=')
+        .or_else(|| value.split_once(':'))
+        .context("--header takes Name=Value (or Name: Value)")?;
+    let name = name.trim();
+    let val = val.trim();
+    if name.is_empty() {
+        anyhow::bail!("--header requires a non-empty header name");
+    }
+    Ok((name.to_owned(), val.to_owned()))
+}
+
 #[tokio::main]
 pub async fn main() -> Result<()> {
     if magpie_gateway::EXTERNAL_BUILD != cfg!(feature = "external") {
@@ -570,6 +614,15 @@ pub async fn main() -> Result<()> {
                 embeddings,
                 rerankers,
                 ocrs,
+                images,
+                path_template,
+                auth_header,
+                auth_prefix,
+                extra_headers,
+                tls_ca_cert,
+                tls_insecure_skip_verify,
+                tls_server_name,
+                host_header,
                 contexts,
                 outputs,
                 free_models,
@@ -604,9 +657,15 @@ pub async fn main() -> Result<()> {
                     }
                     api_keys.extend(stdin_keys);
                 }
+                let tls_ca_cert = tls_ca_cert.unwrap_or_default();
+                if !tls_ca_cert.is_empty() {
+                    magpie_gateway::upstream::validate_tls_ca_cert(&tls_ca_cert)?;
+                }
                 let path = provider_path(&cli.config)?;
                 let contexts: std::collections::BTreeMap<_, _> = contexts.into_iter().collect();
                 let outputs: std::collections::BTreeMap<_, _> = outputs.into_iter().collect();
+                let extra_headers: std::collections::BTreeMap<_, _> =
+                    extra_headers.into_iter().collect();
                 update_config(&path, |cfg| {
                     let provider = ProviderConfig {
                         id: id.clone(),
@@ -619,6 +678,15 @@ pub async fn main() -> Result<()> {
                         embeddings,
                         rerankers,
                         ocrs,
+                        images,
+                        path_template: path_template.unwrap_or_default(),
+                        auth_header: auth_header.unwrap_or_default(),
+                        auth_prefix,
+                        extra_headers,
+                        tls_ca_cert,
+                        tls_insecure_skip_verify,
+                        tls_server_name: tls_server_name.unwrap_or_default(),
+                        host_header: host_header.unwrap_or_default(),
                         contexts,
                         outputs,
                         free_models,
@@ -691,6 +759,46 @@ pub async fn main() -> Result<()> {
                         if p.free_model(m) {
                             println!("               ↳ free");
                         }
+                    }
+                    if !p.path_template.is_empty() {
+                        println!("               ↳ path template {}", p.path_template);
+                    }
+                    if !p.auth_header.is_empty() || p.auth_prefix.is_some() {
+                        println!(
+                            "               ↳ auth header {}{}",
+                            if p.auth_header.is_empty() {
+                                "(default)"
+                            } else {
+                                p.auth_header.as_str()
+                            },
+                            match &p.auth_prefix {
+                                Some(prefix) => format!(" (prefix {:?})", prefix),
+                                None => String::new(),
+                            }
+                        );
+                    }
+                    if p.tls_insecure_skip_verify
+                        || !p.tls_ca_cert.is_empty()
+                        || !p.tls_server_name.is_empty()
+                        || !p.host_header.is_empty()
+                    {
+                        let mut parts = Vec::new();
+                        if !p.tls_server_name.is_empty() {
+                            parts.push(format!("sni={}", p.tls_server_name));
+                        }
+                        if !p.host_header.is_empty() {
+                            parts.push(format!("host={}", p.host_header));
+                        }
+                        if !p.tls_ca_cert.is_empty() {
+                            parts.push("custom-ca".to_owned());
+                        }
+                        if p.tls_insecure_skip_verify {
+                            parts.push("insecure-skip-verify".to_owned());
+                        }
+                        println!("               ↳ transport {}", parts.join(", "));
+                    }
+                    if !p.images.is_empty() {
+                        println!("               ↳ images {}", p.images.join(", "));
                     }
                     if p.pin_upstream {
                         println!("               ↳ pin DeepSeek and GLM models to their own API");
@@ -811,7 +919,8 @@ pub async fn main() -> Result<()> {
                                 "llm" => "models",
                                 "embedding" => "embeddings",
                                 "rerank" => "rerankers",
-                                _ => "ocrs",
+                                "ocr" => "ocrs",
+                                _ => "images",
                             };
                             println!(
                                 "{:<26} default: each provider's {field} in order; `group rm {}` hides it",
@@ -1062,6 +1171,10 @@ pub async fn main() -> Result<()> {
                         .with_context(|| format!("loading {}", path.display()))?;
                     let blob = magpie_gateway::secrets::secrets_path_for(&path);
                     println!("config: {}", path.display());
+                    println!(
+                        "encryption key source: {}",
+                        magpie_gateway::secrets::key_source()
+                    );
                     println!(
                         "secrets blob: {} ({})",
                         blob.display(),

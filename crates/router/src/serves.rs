@@ -14,6 +14,8 @@ pub enum Serves {
     Rerank,
     /// `/v1/ocr`, image/document text extraction.
     Ocr,
+    /// `/v1/images/generations`, OpenAI's image generation shape.
+    Image,
     /// `/v1/audio/transcriptions`, Whisper's shape.
     Transcription,
     /// `/v1/audio/speech`, OpenAI's TTS shape.
@@ -36,6 +38,22 @@ pub fn serves_of(id: &str) -> Serves {
         Serves::Ocr
     } else if id.contains("embed") || id.starts_with("bge-") || id.starts_with("voyage-") {
         Serves::Embedding
+    } else if id.starts_with("dall-e")
+        || id.starts_with("gpt-image")
+        || id.starts_with("imagen")
+        || id.starts_with("flux")
+        || id.contains("stable-diffusion")
+        || id.starts_with("sdxl")
+        || id.starts_with("sd3")
+        || id.starts_with("kolors")
+        || id.starts_with("cogview")
+        || id.starts_with("wanx")
+        || id.contains("qwen-image")
+        || id.starts_with("seedream")
+        || id.starts_with("ideogram")
+        || id.starts_with("recraft")
+    {
+        Serves::Image
     } else if id.contains("whisper") || id.contains("transcribe") {
         Serves::Transcription
     } else if id.starts_with("tts-") || id.contains("-tts") {
@@ -57,6 +75,10 @@ mod tests {
         assert_eq!(serves_of("bge-reranker-v2-m3"), Serves::Rerank);
         assert_eq!(serves_of("cohere/rerank-3-lite"), Serves::Rerank);
         assert_eq!(serves_of("ocr-model"), Serves::Ocr);
+        assert_eq!(serves_of("gpt-image-1"), Serves::Image);
+        assert_eq!(serves_of("dall-e-3"), Serves::Image);
+        assert_eq!(serves_of("flux-schnell"), Serves::Image);
+        assert_eq!(serves_of("qwen-image-2.0"), Serves::Image);
         assert_eq!(serves_of("whisper-1"), Serves::Transcription);
         assert_eq!(serves_of("gpt-4o-mini-tts"), Serves::Speech);
         assert_eq!(serves_of("tts-1"), Serves::Speech);

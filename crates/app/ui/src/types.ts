@@ -178,6 +178,15 @@ export interface ProviderConfig {
   embeddings?: string[];
   rerankers?: string[];
   ocrs?: string[];
+  images?: string[];
+  path_template?: string;
+  auth_header?: string;
+  auth_prefix?: string | null;
+  extra_headers?: Record<string, string>;
+  tls_ca_cert?: string;
+  tls_insecure_skip_verify?: boolean;
+  tls_server_name?: string;
+  host_header?: string;
   contexts?: Record<string, number>;
   outputs?: Record<string, number>;
   free_models?: string[];
@@ -327,8 +336,8 @@ export interface TraceResponse {
   now: number;
 }
 
-export const DEFAULT_GROUP_IDS = new Set(["llm", "embedding", "rerank", "ocr"]);
-export const RETRIEVAL_GROUP_IDS = new Set(["embedding", "rerank", "ocr"]);
+export const DEFAULT_GROUP_IDS = new Set(["llm", "embedding", "rerank", "ocr", "image"]);
+export const RETRIEVAL_GROUP_IDS = new Set(["embedding", "rerank", "ocr", "image"]);
 
 export function groupRef(group: { id: string; auto?: boolean; name?: string }): string {
   if (!DEFAULT_GROUP_IDS.has(group.id) && group.auto && group.name) return `auto/${group.name}`;

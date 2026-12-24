@@ -70,12 +70,9 @@ fn input(state: &AppState, bytes: &[u8]) -> ToolResult<(ProviderConfig, Option<S
     Ok((provider, input.model))
 }
 
-fn client() -> ToolResult<reqwest::Client> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(10))
-        .build()
+async fn client_for_provider(provider: &ProviderConfig) -> ToolResult<reqwest::Client> {
+    upstream::tool_client_for(provider)
+        .await
         .map_err(|_| failed("could not create provider HTTP client"))
 }
 
@@ -137,7 +134,7 @@ pub async fn models(State(state): State<Arc<AppState>>, bytes: Bytes) -> Respons
 }
 
 async fn discover(provider: &ProviderConfig) -> ToolResult<Vec<String>> {
-    let http = client()?;
+    let http = client_for_provider(provider).await?;
     let mut remaining = BYTE_LIMIT;
     let mut last_error = failed("no provider credentials were attempted");
     for key in provider.api_key_pool().into_iter().take(KEY_LIMIT) {
@@ -157,11 +154,19 @@ async fn catalog(
     key: &str,
     remaining: &mut usize,
 ) -> Result<Vec<String>, (ToolError, bool)> {
+    if provider.base_url.contains("{model}") {
+        return Err((
+            bad("model discovery is unavailable when base_url contains `{model}`; list models explicitly"),
+            false,
+        ));
+    }
     let base = provider.base_url.trim_end_matches('/');
-    let url = match provider.protocol {
+    let raw_url = match provider.protocol {
         Protocol::Anthropic => format!("{base}/v1/models"),
         _ => format!("{base}/models"),
     };
+    let url = upstream::rewrite_url_for_sni(&raw_url, provider)
+        .map_err(|_| (failed("invalid provider TLS SNI configuration"), false))?;
     let mut cursor: Option<String> = None;
     let mut cursors = HashSet::new();
     let mut ids = Vec::new();
@@ -181,7 +186,8 @@ async fn catalog(
         }
         // A Cline catalog check is answered like the desktop app's own
         // asks; any other host's request is untouched (`cline.go`).
-        let mut request = upstream::authenticate(request, provider.protocol, key);
+        let mut request = upstream::authenticate_provider(request, provider, key);
+        request = upstream::apply_provider_headers(request, provider);
         if let Some(headers) = crate::cline::cline_headers(&provider.base_url) {
             for (name, value) in headers {
                 request = request.header(name, value);
@@ -328,7 +334,7 @@ pub async fn test(State(state): State<Arc<AppState>>, bytes: Bytes) -> Response 
 /// `stream: true` away with a 400 is asked once more plain. Returns
 /// whether the winning answer arrived as a stream.
 async fn probe(provider: &ProviderConfig, model: &str) -> ToolResult<bool> {
-    let http = client()?;
+    let http = client_for_provider(provider).await?;
     // Probes are synthetic: no agent wire, so no billing line to strip.
     let stream_body = upstream::build_request(
         provider,

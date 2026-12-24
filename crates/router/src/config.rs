@@ -151,6 +151,42 @@ pub struct ProviderConfig {
     /// of agents' chat pickers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ocrs: Vec<String>,
+    /// Image generation model ids served at `/v1/images/generations`:
+    /// non-chat models, kept out of agents' chat pickers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
+    /// Optional upstream path template appended to `base_url` instead of the
+    /// protocol/endpoint default (for example `/{model}/v1/chat/completions`
+    /// or `/{model}/v1/{endpoint}`). Supports `{model}` and `{endpoint}`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path_template: String,
+    /// Optional custom HTTP header name carrying the provider API key
+    /// (for example `X-API-Key` or `Authorization`). Empty uses the
+    /// protocol default.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub auth_header: String,
+    /// Optional prefix prepended to the API key in the auth header (for
+    /// example `"Bearer "` or `""` for a raw token). When omitted, defaults
+    /// to `"Bearer "` for `Authorization` and `""` for other headers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_prefix: Option<String>,
+    /// Optional static extra HTTP headers sent with every upstream request.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_headers: BTreeMap<String, String>,
+    /// Optional custom CA certificate for HTTPS upstreams: either a file path
+    /// to a PEM bundle or inline PEM text starting with `-----BEGIN`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tls_ca_cert: String,
+    /// Skip TLS certificate verification for self-signed enterprise upstreams.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tls_insecure_skip_verify: bool,
+    /// Explicit TLS SNI server name (for example when connecting to an IP
+    /// endpoint such as `https://100.67.8.211:31666` behind SNI routing).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tls_server_name: String,
+    /// Explicit HTTP `Host` header override for upstream requests.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host_header: String,
     /// Known context windows by model id, in tokens, for room-aware group
     /// selection: a member whose model cannot hold the request is not asked it.
     /// A model absent here has no known window.
@@ -243,6 +279,70 @@ pub fn default_provider_routing() -> RoutingPolicy {
     RoutingPolicy::Rotate
 }
 
+fn validate_custom_header_name(name: &str, field: &str) -> anyhow::Result<()> {
+    if name.is_empty()
+        || name.len() > 128
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        anyhow::bail!("{field} must contain only ASCII letters, digits, '-' or '_'");
+    }
+    if matches!(
+        name.to_ascii_lowercase().as_str(),
+        "host" | "content-length" | "transfer-encoding" | "connection" | "content-type"
+    ) {
+        anyhow::bail!("{field} cannot override `{name}` (use host_header for Host)");
+    }
+    Ok(())
+}
+
+fn validate_sni_hostname(host: &str) -> anyhow::Result<()> {
+    if host.len() > 253
+        || host.contains("://")
+        || host.contains('/')
+        || host.contains(':')
+        || host.chars().any(|c| c.is_whitespace() || c.is_control())
+        || host.parse::<std::net::IpAddr>().is_ok()
+    {
+        anyhow::bail!("tls_server_name must be a DNS hostname (no scheme, port, or IP address)");
+    }
+    if !host
+        .split('.')
+        .all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+    {
+        anyhow::bail!("tls_server_name must be a valid DNS hostname");
+    }
+    Ok(())
+}
+
+fn validate_host_header(host: &str) -> anyhow::Result<()> {
+    if host.len() > 255
+        || host.contains("://")
+        || host.contains('/')
+        || host.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        anyhow::bail!("host_header must be a hostname or host:port without scheme or path");
+    }
+    if let Some((h, port)) = host.rsplit_once(':') {
+        if !host.starts_with('[') && !h.contains(':') {
+            if port.is_empty() || port.parse::<u16>().is_err() {
+                anyhow::bail!("host_header port must be a valid TCP port");
+            }
+            if h.is_empty() {
+                anyhow::bail!("host_header cannot have an empty host");
+            }
+        }
+    }
+    Ok(())
+}
+
 impl ProviderConfig {
     /// Shared validation for console and CLI writes. Errors never quote secrets.
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -261,8 +361,7 @@ impl ProviderConfig {
             anyhow::bail!("base URL cannot contain whitespace");
         }
         self.capabilities.validate(self.protocol)?;
-        let url = url::Url::parse(&self.base_url)
-            .map_err(|_| anyhow::anyhow!("base URL must be an absolute HTTP or HTTPS URL"))?;
+        let url = Self::parse_base_url(&self.base_url)?;
         if !matches!(url.scheme(), "http" | "https")
             || url.host_str().is_none()
             || !url.username().is_empty()
@@ -293,6 +392,70 @@ impl ProviderConfig {
                 }
             }
         }
+        if !self.path_template.is_empty() {
+            if !self.path_template.starts_with('/')
+                || self.path_template.contains("://")
+                || self.path_template.contains('#')
+                || self
+                    .path_template
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control())
+                || self
+                    .path_template
+                    .split('?')
+                    .next()
+                    .unwrap_or("")
+                    .split('/')
+                    .any(|seg| seg == "..")
+            {
+                anyhow::bail!(
+                    "path_template must start with '/', contain no whitespace, control characters, fragment, or '..' segments"
+                );
+            }
+        }
+        if !self.auth_header.is_empty() {
+            validate_custom_header_name(&self.auth_header, "auth_header")?;
+        }
+        if let Some(prefix) = &self.auth_prefix {
+            if prefix.len() > 128
+                || prefix
+                    .bytes()
+                    .any(|b| b.is_ascii_control() || b == 0x7f)
+            {
+                anyhow::bail!("auth_prefix cannot contain control characters or exceed 128 bytes");
+            }
+        }
+        for (name, value) in &self.extra_headers {
+            validate_custom_header_name(name, "extra_headers key")?;
+            if value.len() > 4096
+                || value
+                    .bytes()
+                    .any(|b| (b.is_ascii_control() && b != b'\t') || b == 0x7f)
+            {
+                anyhow::bail!(
+                    "extra_headers value for `{name}` cannot contain control characters or exceed 4096 bytes"
+                );
+            }
+        }
+        if !self.tls_ca_cert.is_empty() {
+            let trimmed = self.tls_ca_cert.trim();
+            if trimmed.is_empty() || self.tls_ca_cert.contains('\0') {
+                anyhow::bail!("tls_ca_cert cannot be blank or contain NUL bytes");
+            }
+            if trimmed.starts_with("-----BEGIN") {
+                if !trimmed.contains("-----END CERTIFICATE-----") {
+                    anyhow::bail!("inline tls_ca_cert must contain a PEM certificate block");
+                }
+            } else if self.tls_ca_cert.contains('\r') || self.tls_ca_cert.contains('\n') {
+                anyhow::bail!("tls_ca_cert file path cannot contain newlines");
+            }
+        }
+        if !self.tls_server_name.is_empty() {
+            validate_sni_hostname(&self.tls_server_name)?;
+        }
+        if !self.host_header.is_empty() {
+            validate_host_header(&self.host_header)?;
+        }
         let keys = if self.api_keys.is_empty() {
             vec![&self.api_key]
         } else {
@@ -315,6 +478,7 @@ impl ProviderConfig {
             ("embedding models", &self.embeddings),
             ("rerank models", &self.rerankers),
             ("ocr models", &self.ocrs),
+            ("image models", &self.images),
         ] {
             if list
                 .iter()
@@ -419,8 +583,42 @@ impl ProviderConfig {
             .any(|free| free.eq_ignore_ascii_case(model))
     }
 
-    /// Whether any of the provider's listed models — chat, embedding or
-    /// rerank — is `model`: a route is spelled as written when it names
+    /// Parse `base_url`, allowing `{model}` template placeholders only inside
+    /// the URL path segment(s).
+    pub fn parse_base_url(base_url: &str) -> anyhow::Result<url::Url> {
+        if let Some(scheme_end) = base_url.find("://") {
+            let after_scheme = &base_url[scheme_end + 3..];
+            let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+            if authority.contains('{') || authority.contains('}') {
+                anyhow::bail!("base URL template placeholders are only allowed in the path");
+            }
+        }
+        let substituted = base_url.replace("{model}", "model");
+        if substituted.contains('{') || substituted.contains('}') {
+            anyhow::bail!("base URL only supports the {{model}} template placeholder");
+        }
+        url::Url::parse(&substituted)
+            .map_err(|_| anyhow::anyhow!("base URL must be an absolute HTTP or HTTPS URL"))
+    }
+
+    /// Whether two providers share the same upstream endpoint and credential
+    /// configuration (used to preserve key cooldowns across metadata edits).
+    pub fn same_endpoint_and_keys(&self, other: &Self) -> bool {
+        self.protocol == other.protocol
+            && self.base_url == other.base_url
+            && self.path_template == other.path_template
+            && self.auth_header == other.auth_header
+            && self.auth_prefix == other.auth_prefix
+            && self.extra_headers == other.extra_headers
+            && self.tls_ca_cert == other.tls_ca_cert
+            && self.tls_insecure_skip_verify == other.tls_insecure_skip_verify
+            && self.tls_server_name == other.tls_server_name
+            && self.host_header == other.host_header
+            && self.api_key_pool() == other.api_key_pool()
+    }
+
+    /// Whether any of the provider's listed models — chat, embedding, rerank,
+    /// ocr or image — is `model`: a route is spelled as written when it names
     /// one, so a fixed-effort suffix is not mistaken for part of the id
     /// (`member_effort`).
     pub fn serves(&self, model: &str) -> bool {
@@ -428,6 +626,7 @@ impl ProviderConfig {
             || self.embeddings.iter().any(|m| m == model)
             || self.rerankers.iter().any(|m| m == model)
             || self.ocrs.iter().any(|m| m == model)
+            || self.images.iter().any(|m| m == model)
     }
 
     /// The models this provider lists for one retrieval API, `None` for
@@ -437,6 +636,7 @@ impl ProviderConfig {
             crate::serves::Serves::Embedding => Some(&self.embeddings),
             crate::serves::Serves::Rerank => Some(&self.rerankers),
             crate::serves::Serves::Ocr => Some(&self.ocrs),
+            crate::serves::Serves::Image => Some(&self.images),
             _ => None,
         }
     }
@@ -1426,6 +1626,34 @@ pub struct ProviderConfigSnapshot {
     /// OCR model ids served at `/v1/ocr`, kept out of agents' chat pickers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ocrs: Vec<String>,
+    /// Image generation model ids served at `/v1/images/generations`, kept out
+    /// of agents' chat pickers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
+    /// Optional upstream path template (`/{model}/v1/chat/completions`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path_template: String,
+    /// Optional custom auth header carrying the API key.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub auth_header: String,
+    /// Optional auth header value prefix (`"Bearer "` or `""`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_prefix: Option<String>,
+    /// Optional static extra HTTP headers sent with every upstream request.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_headers: BTreeMap<String, String>,
+    /// Optional custom CA certificate path or PEM text.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tls_ca_cert: String,
+    /// Whether TLS certificate verification is skipped for this provider.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tls_insecure_skip_verify: bool,
+    /// Optional explicit TLS SNI server name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tls_server_name: String,
+    /// Optional explicit HTTP `Host` header override.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host_header: String,
     /// Known context windows by model id, in tokens. A model absent here has
     /// no known window.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -2108,7 +2336,7 @@ fn default_key_cooldown_ms() -> u64 {
 /// Default groups that collect retrieval models rather than chat ones;
 /// they stay out of `/v1/models` and agents' chat pickers.
 fn is_retrieval_group(id: &str) -> bool {
-    matches!(id, "embedding" | "rerank" | "ocr")
+    matches!(id, "embedding" | "rerank" | "ocr" | "image")
 }
 
 /// The tail of a found group's id: the model id lowercase, every run of
@@ -2573,22 +2801,28 @@ impl Config {
     /// this configuration. The returned metadata keeps every routing
     /// field; the returned [`SecretsFile`] keeps only non-empty secrets.
     /// The default gateway token is public knowledge, so it stays in the
-    /// TOML instead of moving into the blob.
+    /// TOML instead of moving into the blob. Indirect `env:VAR_NAME`
+    /// references are also non-secret pointers and stay in the TOML so
+    /// read-only container configs never need to be rewritten.
     pub fn split_secrets(&self) -> (Self, SecretsFile) {
         let mut metadata = self.clone();
         let mut secrets = SecretsFile::default();
-        if metadata.token != default_token() {
+        if metadata.token != default_token()
+            && crate::secrets::env_secret_ref(&metadata.token).is_none()
+        {
             secrets.token = metadata.token.clone();
             metadata.token.clear();
         }
         // The admin token is never a public default: it always moves into
-        // the blob.
-        if !metadata.admin_token.is_empty() {
+        // the blob unless it is an `env:VAR_NAME` pointer.
+        if !metadata.admin_token.is_empty()
+            && crate::secrets::env_secret_ref(&metadata.admin_token).is_none()
+        {
             secrets.admin_token = metadata.admin_token.clone();
             metadata.admin_token.clear();
         }
         for token in &mut metadata.tokens {
-            if token.token.is_empty() {
+            if token.token.is_empty() || crate::secrets::env_secret_ref(&token.token).is_some() {
                 continue;
             }
             secrets
@@ -2614,13 +2848,50 @@ impl Config {
             .into_iter()
             .filter(|key| !key.is_empty())
             .collect();
-            if !keys.is_empty() {
+            let has_raw = keys
+                .iter()
+                .any(|key| crate::secrets::env_secret_ref(key).is_none());
+            if has_raw {
                 secrets.api_keys.insert(full.id.clone(), keys);
+                stripped.api_key.clear();
+                stripped.api_keys.clear();
             }
-            stripped.api_key.clear();
-            stripped.api_keys.clear();
         }
         (metadata, secrets)
+    }
+
+    /// Resolve `env:VAR_NAME` references and optional `MAGPIE_TOKEN` /
+    /// `MAGPIE_ADMIN_TOKEN` overrides in memory without mutating disk files.
+    pub fn resolve_env_secrets(&mut self) -> anyhow::Result<()> {
+        self.token = crate::secrets::resolve_env_secret(&self.token)?;
+        self.admin_token = crate::secrets::resolve_env_secret(&self.admin_token)?;
+        if let Ok(token) = std::env::var("MAGPIE_TOKEN") {
+            let token = token.trim();
+            if !token.is_empty() {
+                self.token = token.to_owned();
+            }
+        }
+        if let Ok(admin_token) = std::env::var("MAGPIE_ADMIN_TOKEN") {
+            let admin_token = admin_token.trim();
+            if !admin_token.is_empty() {
+                self.admin_token = admin_token.to_owned();
+            }
+        }
+        for token in &mut self.tokens {
+            token.token = crate::secrets::resolve_env_secret(&token.token)?;
+        }
+        for provider in &mut self.provider {
+            if !provider.api_key.is_empty() {
+                provider.api_key = crate::secrets::resolve_env_secret(&provider.api_key)?;
+            }
+            for key in &mut provider.api_keys {
+                if !key.is_empty() {
+                    *key = crate::secrets::resolve_env_secret(key)?;
+                }
+            }
+            provider.validate()?;
+        }
+        Ok(())
     }
 
     /// Merge a decrypted [`SecretsFile`] into this configuration. An empty
@@ -2652,16 +2923,18 @@ impl Config {
         }
     }
 
-    /// Whether this configuration carries migrate-worthy secrets: a
-    /// non-default gateway token or any non-empty provider key.
+    /// Whether this configuration carries migrate-worthy plaintext secrets:
+    /// a non-default gateway token or any non-empty provider key that is not
+    /// an `env:VAR_NAME` pointer.
     pub fn has_secrets(&self) -> bool {
-        if !self.token.is_empty() && self.token != default_token() {
+        let is_raw = |v: &str| !v.is_empty() && crate::secrets::env_secret_ref(v).is_none();
+        if is_raw(&self.token) && self.token != default_token() {
             return true;
         }
-        if !self.admin_token.is_empty() {
+        if is_raw(&self.admin_token) {
             return true;
         }
-        if self.tokens.iter().any(|token| !token.token.is_empty()) {
+        if self.tokens.iter().any(|token| is_raw(&token.token)) {
             return true;
         }
         if self
@@ -2672,7 +2945,7 @@ impl Config {
             return true;
         }
         self.provider.iter().any(|provider| {
-            !provider.api_key.is_empty() || provider.api_keys.iter().any(|key| !key.is_empty())
+            is_raw(&provider.api_key) || provider.api_keys.iter().any(|key| is_raw(key))
         })
     }
 
@@ -2715,7 +2988,7 @@ impl Config {
                 anyhow::anyhow!("cannot unlock {}: {error:#}; restore the plaintext backup with `magpie-lite secrets recover --config {}`",
                     secrets_path.display(), path.display())
             })?;
-            let merged = match crate::secrets::load_secrets(&secrets_path, &machine).map_err(|error| {
+            let mut merged = match crate::secrets::load_secrets(&secrets_path, &machine).map_err(|error| {
                 anyhow::anyhow!("cannot unlock {}: {error:#}; restore the plaintext backup with `magpie-lite secrets recover --config {}`",
                     secrets_path.display(), path.display())
             })? {
@@ -2729,21 +3002,24 @@ impl Config {
             // A hand-edited `password` wins over the stored hash, and must
             // reach the blob before the plaintext leaves the TOML.
             #[cfg(feature = "accounts")]
-            let mut merged = merged;
-            #[cfg(feature = "accounts")]
             let absorbed = merged.absorb_plaintext_account_passwords()?;
-            // The admin token lives in the blob, so the TOML check cannot
-            // see it; the merged pair is what runs.
-            merged.validate_tokens_complete()?;
-            merged.validate_accounts_complete()?;
+            // Save absorbed passwords before resolving env overrides so env
+            // pointers remain untouched on disk.
             #[cfg(feature = "accounts")]
             if absorbed {
                 let revision = Self::persisted_revision(path).unwrap_or(1);
                 merged.save_merged(path, revision)?;
             }
+            merged.resolve_env_secrets()?;
+            // The admin token lives in the blob, so the TOML check cannot
+            // see it; the merged pair is what runs.
+            merged.validate_tokens_complete()?;
+            merged.validate_accounts_complete()?;
             return Ok(merged);
         }
         if !path.exists() || !config.has_secrets() {
+            let mut config = config;
+            config.resolve_env_secrets()?;
             config.validate_tokens_complete()?;
             config.validate_accounts_complete()?;
             return Ok(config);
@@ -2754,7 +3030,6 @@ impl Config {
                 path.display()
             )
         })?;
-        #[cfg(feature = "accounts")]
         let mut config = config;
         #[cfg(feature = "accounts")]
         config.absorb_plaintext_account_passwords()?;
@@ -2775,6 +3050,9 @@ impl Config {
             )
         })?;
         stripped.save_with_revision(path, revision)?;
+        config.resolve_env_secrets()?;
+        config.validate_tokens_complete()?;
+        config.validate_accounts_complete()?;
         Ok(config)
     }
 
@@ -2943,6 +3221,15 @@ impl Config {
                     embeddings: p.embeddings.clone(),
                     rerankers: p.rerankers.clone(),
                     ocrs: p.ocrs.clone(),
+                    images: p.images.clone(),
+                    path_template: p.path_template.clone(),
+                    auth_header: p.auth_header.clone(),
+                    auth_prefix: p.auth_prefix.clone(),
+                    extra_headers: p.extra_headers.clone(),
+                    tls_ca_cert: p.tls_ca_cert.clone(),
+                    tls_insecure_skip_verify: p.tls_insecure_skip_verify,
+                    tls_server_name: p.tls_server_name.clone(),
+                    host_header: p.host_header.clone(),
                     contexts: p.contexts.clone(),
                     outputs: p.outputs.clone(),
                     free_models: p.free_models.clone(),
@@ -3221,7 +3508,7 @@ impl Config {
             }
         }
         let now = std::time::SystemTime::now();
-        for id in ["llm", "embedding", "rerank", "ocr"] {
+        for id in ["llm", "embedding", "rerank", "ocr", "image"] {
             if self.group.iter().any(|g| g.id == id) {
                 continue;
             }
@@ -3235,7 +3522,8 @@ impl Config {
                     "llm" => &p.models,
                     "embedding" => &p.embeddings,
                     "rerank" => &p.rerankers,
-                    _ => &p.ocrs,
+                    "ocr" => &p.ocrs,
+                    _ => &p.images,
                 };
                 for model in listed {
                     if model.is_empty() {
@@ -3408,46 +3696,76 @@ impl Config {
         self.provider.first().map(|p| (p, model.to_owned()))
     }
 
-    /// Resolve a retrieval model reference for `/v1/embeddings`,
-    /// `/v1/rerank` or `/v1/ocr`. Unlike a chat ask, a bare id only names a
-    /// listed model — embeddings, rerankers or ocrs per `kind` — and never
-    /// falls back to the default provider: there is nothing to translate the call
-    /// into when no provider claims it (the reference's
-    /// `resolveRetrievalModel`). `group/<id>` tries the group's routes in
-    /// order; `provider/model` names the provider's model as written.
-    ///
-    /// `kind` is [`crate::serves::Serves::Embedding`],
-    /// [`crate::serves::Serves::Rerank`] or [`crate::serves::Serves::Ocr`];
-    /// any other variant never matches a bare id.
+    /// Resolve a retrieval or image-generation model reference for
+    /// `/v1/embeddings`, `/v1/rerank`, `/v1/ocr` or `/v1/images/generations`.
+    /// Unlike a chat ask, a bare id only names a listed model — embeddings,
+    /// rerankers, ocrs or images per `kind` — and never falls back to the
+    /// default provider. `group/<id>` returns all matching routes in order
+    /// so the gateway can failover across providers; `provider/model` names
+    /// the provider's model as written.
+    pub fn resolve_retrieval_candidates(
+        &self,
+        model: &str,
+        kind: crate::serves::Serves,
+    ) -> Vec<(&ProviderConfig, String)> {
+        if let Some(id) = model.strip_prefix("group/")
+            && let Some(group) = self.group(id)
+        {
+            if group.routing == RoutingPolicy::Manual {
+                let picked = if !group.pick.is_empty() {
+                    group.pick.as_str()
+                } else {
+                    group.routes.first().map(String::as_str).unwrap_or("")
+                };
+                let member = self.member_effort(picked).0;
+                if let Some((pid, rest)) = member.split_once('/')
+                    && let Some(provider) = self.provider(pid)
+                    && provider.lists_retrieval(rest, kind)
+                {
+                    return vec![(provider, rest.to_owned())];
+                }
+                return Vec::new();
+            }
+            return group
+                .routes
+                .iter()
+                .filter_map(|route| {
+                    let member = self.member_effort(route).0;
+                    let (pid, rest) = member.split_once('/')?;
+                    let provider = self.provider(pid)?;
+                    provider
+                        .lists_retrieval(rest, kind)
+                        .then(|| (provider, rest.to_owned()))
+                })
+                .collect();
+        }
+        if let Some((pid, rest)) = model.split_once('/') {
+            let Some(provider) = self.provider(pid) else {
+                return Vec::new();
+            };
+            return provider
+                .lists_retrieval(rest, kind)
+                .then(|| vec![(provider, rest.to_owned())])
+                .unwrap_or_default();
+        }
+        let mut out = Vec::new();
+        for p in &self.provider {
+            if p.lists_retrieval(model, kind) {
+                out.push((p, model.to_owned()));
+            }
+        }
+        out
+    }
+
+    /// Resolve the primary retrieval/image model reference.
     pub fn resolve_retrieval(
         &self,
         model: &str,
         kind: crate::serves::Serves,
     ) -> Option<(&ProviderConfig, String)> {
-        if let Some(id) = model.strip_prefix("group/")
-            && let Some(group) = self.group(id)
-        {
-            return group.routes.iter().find_map(|route| {
-                let member = self.member_effort(route).0;
-                let (pid, rest) = member.split_once('/')?;
-                let provider = self.provider(pid)?;
-                provider
-                    .lists_retrieval(rest, kind)
-                    .then(|| (provider, rest.to_owned()))
-            });
-        }
-        if let Some((pid, rest)) = model.split_once('/') {
-            let provider = self.provider(pid)?;
-            return provider
-                .lists_retrieval(rest, kind)
-                .then(|| (provider, rest.to_owned()));
-        }
-        for p in &self.provider {
-            if p.lists_retrieval(model, kind) {
-                return Some((p, model.to_owned()));
-            }
-        }
-        None
+        self.resolve_retrieval_candidates(model, kind)
+            .into_iter()
+            .next()
     }
 
     /// Every model the catalog lists, as agents pick them (`provider/model`
@@ -3561,6 +3879,15 @@ base_url = "http://127.0.0.1:1/v1"
             embeddings: Vec::new(),
             rerankers: Vec::new(),
             ocrs: Vec::new(),
+            images: Vec::new(),
+            path_template: String::new(),
+            auth_header: String::new(),
+            auth_prefix: None,
+            extra_headers: Default::default(),
+            tls_ca_cert: String::new(),
+            tls_insecure_skip_verify: false,
+            tls_server_name: String::new(),
+            host_header: String::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
@@ -3603,6 +3930,15 @@ base_url = "http://127.0.0.1:1/v1"
             embeddings: Vec::new(),
             rerankers: Vec::new(),
             ocrs: Vec::new(),
+            images: Vec::new(),
+            path_template: String::new(),
+            auth_header: String::new(),
+            auth_prefix: None,
+            extra_headers: Default::default(),
+            tls_ca_cert: String::new(),
+            tls_insecure_skip_verify: false,
+            tls_server_name: String::new(),
+            host_header: String::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
@@ -3653,6 +3989,15 @@ base_url = "http://127.0.0.1:1/v1"
             embeddings: Vec::new(),
             rerankers: Vec::new(),
             ocrs: Vec::new(),
+            images: Vec::new(),
+            path_template: String::new(),
+            auth_header: String::new(),
+            auth_prefix: None,
+            extra_headers: Default::default(),
+            tls_ca_cert: String::new(),
+            tls_insecure_skip_verify: false,
+            tls_server_name: String::new(),
+            host_header: String::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
@@ -3703,6 +4048,15 @@ base_url = "http://127.0.0.1:1/v1"
             embeddings: Vec::new(),
             rerankers: Vec::new(),
             ocrs: Vec::new(),
+            images: Vec::new(),
+            path_template: String::new(),
+            auth_header: String::new(),
+            auth_prefix: None,
+            extra_headers: Default::default(),
+            tls_ca_cert: String::new(),
+            tls_insecure_skip_verify: false,
+            tls_server_name: String::new(),
+            host_header: String::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
@@ -3746,6 +4100,15 @@ base_url = "http://127.0.0.1:1/v1"
             embeddings: Vec::new(),
             rerankers: Vec::new(),
             ocrs: Vec::new(),
+            images: Vec::new(),
+            path_template: String::new(),
+            auth_header: String::new(),
+            auth_prefix: None,
+            extra_headers: Default::default(),
+            tls_ca_cert: String::new(),
+            tls_insecure_skip_verify: false,
+            tls_server_name: String::new(),
+            host_header: String::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
@@ -3784,6 +4147,15 @@ base_url = "http://127.0.0.1:1/v1"
             embeddings: Vec::new(),
             rerankers: Vec::new(),
             ocrs: Vec::new(),
+            images: Vec::new(),
+            path_template: String::new(),
+            auth_header: String::new(),
+            auth_prefix: None,
+            extra_headers: Default::default(),
+            tls_ca_cert: String::new(),
+            tls_insecure_skip_verify: false,
+            tls_server_name: String::new(),
+            host_header: String::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
@@ -4083,6 +4455,15 @@ base_url = "http://127.0.0.1:1/v1"
                 embeddings: Vec::new(),
                 rerankers: Vec::new(),
                 ocrs: Vec::new(),
+                images: Vec::new(),
+                path_template: String::new(),
+                auth_header: String::new(),
+                auth_prefix: None,
+                extra_headers: Default::default(),
+                tls_ca_cert: String::new(),
+                tls_insecure_skip_verify: false,
+                tls_server_name: String::new(),
+                host_header: String::new(),
                 contexts: Default::default(),
                 outputs: Default::default(),
                 free_models: Default::default(),
@@ -4131,6 +4512,15 @@ base_url = "http://127.0.0.1:1/v1"
             embeddings: Vec::new(),
             rerankers: Vec::new(),
             ocrs: Vec::new(),
+            images: Vec::new(),
+            path_template: String::new(),
+            auth_header: String::new(),
+            auth_prefix: None,
+            extra_headers: Default::default(),
+            tls_ca_cert: String::new(),
+            tls_insecure_skip_verify: false,
+            tls_server_name: String::new(),
+            host_header: String::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
@@ -4323,6 +4713,15 @@ affinity = "session"
             embeddings: Vec::new(),
             rerankers: Vec::new(),
             ocrs: Vec::new(),
+            images: Vec::new(),
+            path_template: String::new(),
+            auth_header: String::new(),
+            auth_prefix: None,
+            extra_headers: Default::default(),
+            tls_ca_cert: String::new(),
+            tls_insecure_skip_verify: false,
+            tls_server_name: String::new(),
+            host_header: String::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
@@ -4442,6 +4841,15 @@ affinity = "session"
             embeddings: Vec::new(),
             rerankers: Vec::new(),
             ocrs: Vec::new(),
+            images: Vec::new(),
+            path_template: String::new(),
+            auth_header: String::new(),
+            auth_prefix: None,
+            extra_headers: Default::default(),
+            tls_ca_cert: String::new(),
+            tls_insecure_skip_verify: false,
+            tls_server_name: String::new(),
+            host_header: String::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Vec::new(),
@@ -4480,6 +4888,15 @@ affinity = "session"
                     embeddings: Vec::new(),
                     rerankers: Vec::new(),
                     ocrs: Vec::new(),
+                    images: Vec::new(),
+                    path_template: String::new(),
+                    auth_header: String::new(),
+                    auth_prefix: None,
+                    extra_headers: Default::default(),
+                    tls_ca_cert: String::new(),
+                    tls_insecure_skip_verify: false,
+                    tls_server_name: String::new(),
+                    host_header: String::new(),
                     contexts: Default::default(),
                     outputs: Default::default(),
                     free_models: Vec::new(),
@@ -4508,6 +4925,15 @@ affinity = "session"
                     embeddings: Vec::new(),
                     rerankers: Vec::new(),
                     ocrs: Vec::new(),
+                    images: Vec::new(),
+                    path_template: String::new(),
+                    auth_header: String::new(),
+                    auth_prefix: None,
+                    extra_headers: Default::default(),
+                    tls_ca_cert: String::new(),
+                    tls_insecure_skip_verify: false,
+                    tls_server_name: String::new(),
+                    host_header: String::new(),
                     contexts: Default::default(),
                     outputs: Default::default(),
                     free_models: vec!["m".into()],
@@ -4570,6 +4996,15 @@ affinity = "session"
             embeddings: Vec::new(),
             rerankers: Vec::new(),
             ocrs: Vec::new(),
+            images: Vec::new(),
+            path_template: String::new(),
+            auth_header: String::new(),
+            auth_prefix: None,
+            extra_headers: Default::default(),
+            tls_ca_cert: String::new(),
+            tls_insecure_skip_verify: false,
+            tls_server_name: String::new(),
+            host_header: String::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: vec!["flash-free".into()],
@@ -4807,6 +5242,15 @@ affinity = "session"
             embeddings: Vec::new(),
             rerankers: Vec::new(),
             ocrs: Vec::new(),
+            images: Vec::new(),
+            path_template: String::new(),
+            auth_header: String::new(),
+            auth_prefix: None,
+            extra_headers: Default::default(),
+            tls_ca_cert: String::new(),
+            tls_insecure_skip_verify: false,
+            tls_server_name: String::new(),
+            host_header: String::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
@@ -5260,6 +5704,15 @@ affinity = "session"
             embeddings: Vec::new(),
             rerankers: Vec::new(),
             ocrs: Vec::new(),
+            images: Vec::new(),
+            path_template: String::new(),
+            auth_header: String::new(),
+            auth_prefix: None,
+            extra_headers: Default::default(),
+            tls_ca_cert: String::new(),
+            tls_insecure_skip_verify: false,
+            tls_server_name: String::new(),
+            host_header: String::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
@@ -5347,6 +5800,15 @@ mod loop_guard_config_tests {
             embeddings: Vec::new(),
             rerankers: Vec::new(),
             ocrs: Vec::new(),
+            images: Vec::new(),
+            path_template: String::new(),
+            auth_header: String::new(),
+            auth_prefix: None,
+            extra_headers: Default::default(),
+            tls_ca_cert: String::new(),
+            tls_insecure_skip_verify: false,
+            tls_server_name: String::new(),
+            host_header: String::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
@@ -5375,6 +5837,15 @@ mod loop_guard_config_tests {
             embeddings: Vec::new(),
             rerankers: Vec::new(),
             ocrs: Vec::new(),
+            images: Vec::new(),
+            path_template: String::new(),
+            auth_header: String::new(),
+            auth_prefix: None,
+            extra_headers: Default::default(),
+            tls_ca_cert: String::new(),
+            tls_insecure_skip_verify: false,
+            tls_server_name: String::new(),
+            host_header: String::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),
@@ -6119,6 +6590,7 @@ password = "short"
         for good in [
             "http://127.0.0.1:11434/v1",
             "http://192.168.1.10:8000/v1",
+            "https://100.67.8.211:31666/{model}/v1",
         ] {
             let provider: ProviderConfig = serde_json::from_value(serde_json::json!({
                 "id": "good",
@@ -6128,5 +6600,131 @@ password = "short"
             .unwrap();
             assert!(provider.validate().is_ok(), "{good} should be allowed");
         }
+    }
+
+    #[test]
+    fn provider_validate_handles_transport_auth_sni_host_and_templates() {
+        let valid: ProviderConfig = serde_json::from_value(serde_json::json!({
+            "id": "cncec",
+            "protocol": "chat",
+            "base_url": "https://100.67.8.211:31666",
+            "path_template": "/{model}/v1/chat/completions",
+            "auth_header": "X-CNCEC-Token",
+            "auth_prefix": "",
+            "extra_headers": {"X-Tenant": "seven"},
+            "tls_ca_cert": "/etc/ssl/certs/cncec.pem",
+            "tls_insecure_skip_verify": true,
+            "tls_server_name": "llm.cncec.internal",
+            "host_header": "llm.cncec.internal:31666",
+            "images": ["flux-schnell"],
+        }))
+        .unwrap();
+        valid.validate().unwrap();
+        assert!(valid.serves("flux-schnell"));
+        assert!(valid.lists_retrieval("flux-schnell", crate::serves::Serves::Image));
+
+        for bad in [
+            serde_json::json!({"id": "p", "protocol": "chat", "base_url": "https://{model}.example.com/v1"}),
+            serde_json::json!({"id": "p", "protocol": "chat", "base_url": "https://api.example.com/v1", "path_template": "no-leading-slash"}),
+            serde_json::json!({"id": "p", "protocol": "chat", "base_url": "https://api.example.com/v1", "path_template": "/../admin"}),
+            serde_json::json!({"id": "p", "protocol": "chat", "base_url": "https://api.example.com/v1", "auth_header": "Host"}),
+            serde_json::json!({"id": "p", "protocol": "chat", "base_url": "https://api.example.com/v1", "extra_headers": {"X-Bad": "a\nb"}}),
+            serde_json::json!({"id": "p", "protocol": "chat", "base_url": "https://api.example.com/v1", "tls_server_name": "100.67.8.211"}),
+            serde_json::json!({"id": "p", "protocol": "chat", "base_url": "https://api.example.com/v1", "host_header": "https://bad/path"}),
+        ] {
+            let p: ProviderConfig = serde_json::from_value(bad.clone()).unwrap();
+            assert!(p.validate().is_err(), "expected validation failure for {bad}");
+        }
+    }
+
+    #[test]
+    fn env_secret_refs_load_without_rewriting_config_or_creating_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let toml = r#"
+port = 7001
+token = "env:MAGPIE_TEST_GATEWAY_TOKEN"
+default_provider = "cncec"
+
+[[provider]]
+id = "cncec"
+protocol = "chat"
+base_url = "https://100.67.8.211:31666"
+api_keys = ["env:MAGPIE_TEST_UPSTREAM_KEY"]
+models = ["deepseek-v3"]
+images = ["flux-schnell"]
+"#;
+        std::fs::write(&path, toml).unwrap();
+
+        let raw = Config::load(&path).unwrap();
+        assert!(!raw.has_secrets());
+        let (meta, secrets) = raw.split_secrets();
+        assert_eq!(meta.token, "env:MAGPIE_TEST_GATEWAY_TOKEN");
+        assert!(secrets.token.is_empty());
+        assert!(secrets.api_keys.is_empty());
+
+        // SAFETY: unique test-only environment variable names.
+        unsafe {
+            std::env::set_var("MAGPIE_TEST_GATEWAY_TOKEN", "gw-secret-from-env");
+            std::env::set_var("MAGPIE_TEST_UPSTREAM_KEY", "sk-upstream-from-env");
+        }
+        let merged = Config::load_merged(&path).unwrap();
+        unsafe {
+            std::env::remove_var("MAGPIE_TEST_GATEWAY_TOKEN");
+            std::env::remove_var("MAGPIE_TEST_UPSTREAM_KEY");
+        }
+        assert_eq!(merged.token, "gw-secret-from-env");
+        assert_eq!(merged.provider[0].api_key_pool(), vec!["sk-upstream-from-env"]);
+        assert!(!crate::secrets::secrets_path_for(&path).exists());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), toml);
+    }
+
+    #[test]
+    fn image_default_group_and_multi_candidate_retrieval_resolution() {
+        let mut config = Config::default();
+        let p1: ProviderConfig = serde_json::from_value(serde_json::json!({
+            "id": "primary",
+            "protocol": "chat",
+            "base_url": "http://127.0.0.1:8001/v1",
+            "images": ["img-a"],
+        }))
+        .unwrap();
+        let p2: ProviderConfig = serde_json::from_value(serde_json::json!({
+            "id": "backup",
+            "protocol": "chat",
+            "base_url": "http://127.0.0.1:8002/v1",
+            "images": ["img-b"],
+        }))
+        .unwrap();
+        config.provider = vec![p1, p2];
+        config.group.push(GroupConfig {
+            id: "tbl-image".into(),
+            name: "Bid Image".into(),
+            routes: vec!["primary/img-a".into(), "backup/img-b".into()],
+            rules: Vec::new(),
+            classifier: String::new(),
+            effort: String::new(),
+            levels: Vec::new(),
+            pick: String::new(),
+            auto: false,
+            weights: Vec::new(),
+            routing: RoutingPolicy::Order,
+            first_token_timeout_ms: 0,
+            affinity: Affinity::Auto,
+            patience_s: None,
+        });
+
+        let auto_img = config
+            .auto_groups()
+            .into_iter()
+            .find(|g| g.id == "image")
+            .expect("default image group should exist");
+        assert_eq!(auto_img.routes, vec!["primary/img-a", "backup/img-b"]);
+        assert!(!config.catalog().iter().any(|(id, _)| id == "group/image"));
+
+        let candidates = config.resolve_retrieval_candidates("group/tbl-image", crate::serves::Serves::Image);
+        assert_eq!(candidates.len(), 2);
+        assert_eq!((candidates[0].0.id.as_str(), candidates[0].1.as_str()), ("primary", "img-a"));
+        assert_eq!((candidates[1].0.id.as_str(), candidates[1].1.as_str()), ("backup", "img-b"));
     }
 }

@@ -25,6 +25,58 @@ const FILE_VERSION: u32 = 1;
 const KEY_DOMAIN: &str = "magpie-lite-secrets-v1";
 const NONCE_LEN: usize = 12;
 
+/// Explicit secret encryption key supplied via environment variable, for
+/// containerized or portable deployments that should not bind `secrets.enc`
+/// to the host `/etc/machine-id`.
+pub const SECRET_KEY_ENV: &str = "MAGPIE_SECRET_KEY";
+/// Explicit machine identifier override via environment variable.
+pub const MACHINE_ID_ENV: &str = "MAGPIE_MACHINE_ID";
+
+/// Parse an `env:VAR_NAME` secret reference. Returns the referenced variable
+/// name when it matches `[A-Za-z_][A-Za-z0-9_]*`.
+pub fn env_secret_ref(value: &str) -> Option<&str> {
+    let name = value.strip_prefix("env:")?;
+    let mut bytes = name.bytes();
+    let first = bytes.next()?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    if bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+/// Resolve an `env:VAR_NAME` reference from the process environment, leaving
+/// literal values untouched.
+pub fn resolve_env_secret(value: &str) -> anyhow::Result<String> {
+    let Some(name) = env_secret_ref(value) else {
+        return Ok(value.to_owned());
+    };
+    let resolved = std::env::var(name).map_err(|_| {
+        anyhow::anyhow!("environment variable `{name}` referenced by configuration is not set")
+    })?;
+    Ok(resolved)
+}
+
+/// Describe where the encryption key seed comes from, without revealing it.
+pub fn key_source() -> &'static str {
+    if std::env::var(SECRET_KEY_ENV)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        "env:MAGPIE_SECRET_KEY"
+    } else if std::env::var(MACHINE_ID_ENV)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        "env:MAGPIE_MACHINE_ID"
+    } else {
+        "machine-id"
+    }
+}
+
 /// Sensitive payload kept out of `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretsFile {
@@ -79,10 +131,24 @@ pub fn secrets_path_for(config_path: &std::path::Path) -> PathBuf {
 
 static MACHINE_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-/// Stable machine code for key derivation. No new deps: OS-native source
-/// first, hostname/user fallback last. Empty means failure, never a
+/// Stable machine code or explicit env key seed for secret encryption.
+/// Checks `MAGPIE_SECRET_KEY` and `MAGPIE_MACHINE_ID` first so containers can
+/// decouple `secrets.enc` from host `/etc/machine-id`, then falls back to
+/// OS-native machine id and hostname/user. Empty means failure, never a
 /// constant key.
 pub fn machine_id() -> anyhow::Result<String> {
+    if let Ok(key) = std::env::var(SECRET_KEY_ENV) {
+        let key = key.trim();
+        if !key.is_empty() {
+            return Ok(format!("env-key:{key}"));
+        }
+    }
+    if let Ok(id) = std::env::var(MACHINE_ID_ENV) {
+        let id = id.trim().to_lowercase();
+        if !id.is_empty() {
+            return Ok(id);
+        }
+    }
     if let Some(id) = MACHINE_ID.get() {
         return Ok(id.clone());
     }
@@ -183,7 +249,12 @@ fn derive_key(machine: &str) -> Key {
     let mut hasher = Sha256::new();
     hasher.update(KEY_DOMAIN.as_bytes());
     hasher.update([0u8]);
-    hasher.update(machine.trim().to_lowercase().as_bytes());
+    let trimmed = machine.trim();
+    if trimmed.starts_with("env-key:") {
+        hasher.update(trimmed.as_bytes());
+    } else {
+        hasher.update(trimmed.to_lowercase().as_bytes());
+    }
     let digest = hasher.finalize();
     *Key::from_slice(&digest)
 }
@@ -379,5 +450,25 @@ mod tests {
             secrets_path().unwrap(),
             home.join("magpie-lite").join("secrets.enc")
         );
+    }
+
+    #[test]
+    fn env_secret_ref_parses_valid_identifiers_only() {
+        assert_eq!(env_secret_ref("env:CNCEC_API_KEY"), Some("CNCEC_API_KEY"));
+        assert_eq!(env_secret_ref("env:_private_1"), Some("_private_1"));
+        assert_eq!(env_secret_ref("env:"), None);
+        assert_eq!(env_secret_ref("env:1BAD"), None);
+        assert_eq!(env_secret_ref("env:BAD-NAME"), None);
+        assert_eq!(env_secret_ref("sk-literal"), None);
+    }
+
+    #[test]
+    fn env_key_derivation_is_case_sensitive_and_distinct_from_machine_id() {
+        let path_a = temp_path("env-key-a");
+        save_secrets(&path_a, "env-key:MixedCaseSecret", &dummy()).unwrap();
+        assert!(load_secrets(&path_a, "env-key:MixedCaseSecret").unwrap().is_some());
+        assert!(load_secrets(&path_a, "env-key:mixedcasesecret").is_err());
+        assert!(load_secrets(&path_a, "MixedCaseSecret").is_err());
+        let _ = std::fs::remove_file(&path_a);
     }
 }

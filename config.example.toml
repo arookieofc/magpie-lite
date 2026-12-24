@@ -14,6 +14,15 @@
 # Plaintext tokens and API keys are accepted here: on first load they move
 # into the encrypted `secrets.enc` beside this file, and the console edits
 # the same pair. Back up `secrets.enc` if you back up the config.
+#
+# In containers or portable deployments where host `/etc/machine-id` changes
+# across rebuilds:
+#   - Set `MAGPIE_SECRET_KEY` (or `MAGPIE_MACHINE_ID`) so `secrets.enc` stays
+#     decryptable across container recreations and hosts.
+#   - Or reference environment variables via `env:VAR_NAME` in `token`,
+#     `admin_token`, `[[tokens]].token`, and `[[provider]].api_keys` (or set
+#     `MAGPIE_TOKEN` / `MAGPIE_ADMIN_TOKEN`). Indirect `env:` pointers stay in
+#     `config.toml` and never trigger file writes on read-only mounts.
 
 # ---------------------------------------------------------------------------
 # Gateway
@@ -116,10 +125,11 @@ routing = "weight"
 weights = [3, 1]
 affinity = "auto"
 
-# One provider can expose non-chat models for the retrieval endpoints:
+# One provider can expose non-chat models for the retrieval & image endpoints:
 #   embeddings -> POST /v1/embeddings
 #   rerankers  -> POST /v1/rerank
 #   ocrs       -> POST /v1/ocr
+#   images     -> POST /v1/images/generations
 # These lists are separate from `models`, so agents' chat pickers stay clean.
 [[provider]]
 id = "local"
@@ -131,6 +141,17 @@ models = ["qwen3-vl-8b"]
 embeddings = ["bge-m3"]
 rerankers = ["bge-reranker-v2-m3"]
 ocrs = ["paddleocr-vl"]
+images = ["flux-schnell"]
+
+# Optional transport, auth & TLS overrides for private/enterprise upstreams:
+# path_template = "/{model}/v1/chat/completions" # or "/{model}/v1/{endpoint}"
+# auth_header = "X-API-Key"                      # overrides protocol auth header
+# auth_prefix = ""                               # "" sends raw key; default "Bearer " for Authorization
+# extra_headers = { X-Tenant-Id = "demo" }
+# tls_ca_cert = "/etc/ssl/certs/enterprise-ca.pem" # PEM file path or inline PEM
+# tls_insecure_skip_verify = false               # skip cert check for self-signed upstreams
+# tls_server_name = "llm.internal.example"       # explicit TLS SNI when connecting to an IP
+# host_header = "llm.internal.example"           # explicit HTTP Host header override
 
 # Optional per-model capability metadata. Known vendor hosts are prefilled
 # by `provider add`; hand-written providers default to unknown.
@@ -145,9 +166,10 @@ ocrs = ["paddleocr-vl"]
 # ---------------------------------------------------------------------------
 
 # Beside the groups written here, magpie also serves `group/llm`,
-# `group/embedding`, `group/rerank` and `group/ocr`: each builds from every
-# provider's matching list (`models`, `embeddings`, `rerankers`, `ocrs`) in
-# provider order. They always exist; an empty list just leaves no routes.
+# `group/embedding`, `group/rerank`, `group/ocr` and `group/image`: each builds
+# from every provider's matching list (`models`, `embeddings`, `rerankers`,
+# `ocrs`, `images`) in provider order. They always exist; an empty list just
+# leaves no routes.
 
 # A group is one model id agents can pick (`group/daily`) that routes across
 # several provider/model members. The first usable route serves; the rest are

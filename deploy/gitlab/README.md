@@ -40,6 +40,34 @@ After the first release is installed, run the following on the host with
 `instance` set to the deployment's instance name. Enter the initial password
 at the hidden prompts. Rerunning the command preserves the current password.
 
+## ARM64 static musl binary and container builds (Kylin V10 / glibc 2.28)
+
+The default `linux-release-*` jobs target Linux x86-64. For ARM64 servers such
+as Kylin V10 (glibc 2.28), build a statically linked `aarch64-unknown-linux-musl`
+binary or an ARM64 container image with zero glibc runtime dependency:
+
+```sh
+# 1. Build an ARM64 container image (runs on any host with Docker Buildx):
+docker buildx build --platform linux/arm64 \
+  --build-arg BINARY=magpie-lite \
+  -t magpie-lite:arm64 --load .
+
+# 2. Or export standalone bin/ + web/ static artifacts for systemd deployment:
+docker buildx build --platform linux/arm64 \
+  --build-arg BINARY=magpie-lite \
+  --target export --output type=local,dest=./dist/arm64 .
+
+# 3. Or build directly on an ARM64 Linux host / x86-64 host with aarch64-linux-musl-gcc:
+bash deploy/gitlab/build-arm64-musl.sh magpie-lite internal
+```
+
+For containerized deployments where `/etc/machine-id` is absent or changes on
+container recreation, set `MAGPIE_SECRET_KEY` (or reference secrets with
+`env:VAR_NAME` in `config.toml` / `MAGPIE_TOKEN`) so `secrets.enc` stays
+portable across container rebuilds.
+
+### Initialize the external edition administrator
+
 ```sh
 sudo -u "$instance" "/opt/$instance/current/bin/magpie-external" \
   --config "/var/lib/$instance/config.toml" account init-admin

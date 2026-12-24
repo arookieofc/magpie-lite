@@ -36,7 +36,8 @@ function defaultField(id: string): string {
   if (id === "llm") return "models";
   if (id === "embedding") return "embeddings";
   if (id === "rerank") return "rerankers";
-  return "ocrs";
+  if (id === "ocr") return "ocrs";
+  return "images";
 }
 const RULE_CLOCK = /^([01]?\d|2[0-3]):[0-5]\d$/;
 const LEVELS = ["low", "medium", "high", "xhigh", "max"];

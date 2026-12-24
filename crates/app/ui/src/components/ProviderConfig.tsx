@@ -64,7 +64,10 @@ function modelsLabel(p: Provider, t: TFunc): string {
   const n = (p.models ?? []).length;
   const base = n === 1 ? t("prov.oneModel") : n > 1 ? t("prov.nModels", { n }) : t("prov.noModels");
   const extra =
-    (p.embeddings ?? []).length + (p.rerankers ?? []).length + (p.ocrs ?? []).length;
+    (p.embeddings ?? []).length +
+    (p.rerankers ?? []).length +
+    (p.ocrs ?? []).length +
+    (p.images ?? []).length;
   return extra > 0 ? `${base} · ${t("prov.nRetrieval", { n: extra })}` : base;
 }
 
@@ -121,6 +124,15 @@ interface Draft {
   embeddings: string;
   rerankers: string;
   ocrs: string;
+  images: string;
+  pathTemplate: string;
+  authHeader: string;
+  authPrefix: string;
+  extraHeaders: string;
+  tlsCaCert: string;
+  tlsInsecureSkipVerify: boolean;
+  tlsServerName: string;
+  hostHeader: string;
   contexts: string;
   outputs: string;
   freeModels: string;
@@ -147,7 +159,10 @@ function blankDraft(isFirst: boolean): Draft {
     id: "", name: "", protocol: "chat",
     capChat: true, capResponses: false, capAnthropic: false, capGemini: false,
     capStreaming: "", capTools: "", capVision: "",
-    baseUrl: "", models: "", embeddings: "", rerankers: "", ocrs: "", contexts: "", outputs: "", freeModels: "",
+    baseUrl: "", models: "", embeddings: "", rerankers: "", ocrs: "", images: "",
+    pathTemplate: "", authHeader: "", authPrefix: "", extraHeaders: "",
+    tlsCaCert: "", tlsInsecureSkipVerify: false, tlsServerName: "", hostHeader: "",
+    contexts: "", outputs: "", freeModels: "",
     routing: "rotate", affinity: "auto", weights: "", keyLimits: "",
     cooldown: "", maxConcurrency: "", maxRpm: "", queueLimit: "", queueWait: "",
     pinUpstream: false, makeDefault: isFirst, keyMode: "replace", keys: "", testModel: "", icon: "",
@@ -172,6 +187,15 @@ function draftFrom(p: Provider, isDefault: boolean): Draft {
     embeddings: (p.embeddings ?? []).join("\n"),
     rerankers: (p.rerankers ?? []).join("\n"),
     ocrs: (p.ocrs ?? []).join("\n"),
+    images: (p.images ?? []).join("\n"),
+    pathTemplate: p.path_template ?? "",
+    authHeader: p.auth_header ?? "",
+    authPrefix: p.auth_prefix === "" ? "none" : (p.auth_prefix ?? ""),
+    extraHeaders: Object.entries(p.extra_headers ?? {}).map(([k, v]) => `${k}: ${v}`).join("\n"),
+    tlsCaCert: p.tls_ca_cert ?? "",
+    tlsInsecureSkipVerify: p.tls_insecure_skip_verify ?? false,
+    tlsServerName: p.tls_server_name ?? "",
+    hostHeader: p.host_header ?? "",
     contexts: Object.entries(p.contexts ?? {}).map(([m, w]) => `${m}=${w}`).join("\n"),
     outputs: Object.entries(p.outputs ?? {}).map(([m, l]) => `${m}=${l}`).join("\n"),
     freeModels: (p.free_models ?? []).join("\n"),
@@ -199,6 +223,22 @@ function mapField(value: string, label: string, t: TFunc): { map?: Record<string
       return { error: t("prov.errMap", { label }) };
     }
     map[model] = n;
+  }
+  return { map };
+}
+
+function headersMapField(value: string, t: TFunc): { map?: Record<string, string>; error?: string } {
+  const map: Record<string, string> = {};
+  for (const line of lines(value)) {
+    const colon = line.indexOf(":");
+    const eq = line.indexOf("=");
+    const at = colon > 0 && (eq < 0 || colon < eq) ? colon : eq;
+    const name = at > 0 ? line.slice(0, at).trim() : "";
+    const val = at > 0 ? line.slice(at + 1).trim() : "";
+    if (!name || /\s/.test(name)) {
+      return { error: t("prov.errHeaders") };
+    }
+    map[name] = val;
   }
   return { map };
 }
@@ -490,6 +530,8 @@ export default function ProviderConfig({ config, presets: propPresets, busy, set
     if (!contexts.map) { setTab("models"); return setMessage(contexts.error!), null; }
     const outputs = mapField(draft.outputs, t("prov.lblOutputs"), t);
     if (!outputs.map) { setTab("models"); return setMessage(outputs.error!), null; }
+    const extraHeaders = headersMapField(draft.extraHeaders, t);
+    if (!extraHeaders.map) { setTab("general"); return setMessage(extraHeaders.error!), null; }
     const keyLimits = listOfNums(draft.keyLimits, t("prov.lblKeyLimits"), t);
     if (!keyLimits.ok) { setTab("routing"); return setMessage(keyLimits.error!), null; }
 
@@ -541,6 +583,19 @@ export default function ProviderConfig({ config, presets: propPresets, busy, set
       embeddings: lines(draft.embeddings),
       rerankers: lines(draft.rerankers),
       ocrs: lines(draft.ocrs),
+      images: lines(draft.images),
+      path_template: draft.pathTemplate.trim(),
+      auth_header: draft.authHeader.trim(),
+      ...(draft.authPrefix.trim().toLowerCase() === "none"
+        ? { auth_prefix: "" }
+        : draft.authPrefix !== ""
+          ? { auth_prefix: draft.authPrefix }
+          : { clear_auth_prefix: true }),
+      extra_headers: extraHeaders.map,
+      tls_ca_cert: draft.tlsCaCert.trim(),
+      tls_insecure_skip_verify: draft.tlsInsecureSkipVerify,
+      tls_server_name: draft.tlsServerName.trim(),
+      host_header: draft.hostHeader.trim(),
       contexts: contexts.map,
       outputs: outputs.map,
       free_models: lines(draft.freeModels),
@@ -648,12 +703,14 @@ export default function ProviderConfig({ config, presets: propPresets, busy, set
             embeddings: lines(d.embeddings),
             rerankers: lines(d.rerankers),
             ocrs: lines(d.ocrs),
+            images: lines(d.images),
           };
           for (const id of found) {
             const kind = servesOf(id);
             const bucket = kind === "embedding" ? "embeddings"
               : kind === "rerank" ? "rerankers"
-              : kind === "ocr" ? "ocrs" : "models";
+              : kind === "ocr" ? "ocrs"
+              : kind === "image" ? "images" : "models";
             if (!buckets[bucket].includes(id)) buckets[bucket].push(id);
           }
           return {
@@ -662,6 +719,7 @@ export default function ProviderConfig({ config, presets: propPresets, busy, set
             embeddings: buckets.embeddings.join("\n"),
             rerankers: buckets.rerankers.join("\n"),
             ocrs: buckets.ocrs.join("\n"),
+            images: buckets.images.join("\n"),
           };
         });
         setDiscovered(found);
@@ -788,6 +846,41 @@ export default function ProviderConfig({ config, presets: propPresets, busy, set
           {t("prov.makeDefault")}
         </Switch>
       </FormSection>
+      <FormSection title={t("prov.secTransport")} description={t("prov.secTransportDesc")}>
+        <div className="form-grid">
+          <Field label={t("prov.fPathTemplate")} htmlFor="cst-path-template" help={t("prov.fPathTemplateHelp")}>
+            <Input mono id="cst-path-template" placeholder="/{model}/v1/chat/completions"
+              value={draft.pathTemplate} onChange={(e) => set({ pathTemplate: e.target.value })} />
+          </Field>
+          <Field label={t("prov.fAuthHeader")} htmlFor="cst-auth-header" help={t("prov.fAuthHeaderHelp")}>
+            <Input mono id="cst-auth-header" placeholder="X-API-Key"
+              value={draft.authHeader} onChange={(e) => set({ authHeader: e.target.value })} />
+          </Field>
+          <Field label={t("prov.fAuthPrefix")} htmlFor="cst-auth-prefix" help={t("prov.fAuthPrefixHelp")}>
+            <Input mono id="cst-auth-prefix" placeholder="Bearer "
+              value={draft.authPrefix} onChange={(e) => set({ authPrefix: e.target.value })} />
+          </Field>
+          <Field label={t("prov.fTlsSni")} htmlFor="cst-tls-sni" help={t("prov.fTlsSniHelp")}>
+            <Input mono id="cst-tls-sni" placeholder="llm.internal.example"
+              value={draft.tlsServerName} onChange={(e) => set({ tlsServerName: e.target.value })} />
+          </Field>
+          <Field label={t("prov.fHostHeader")} htmlFor="cst-host-header" help={t("prov.fHostHeaderHelp")}>
+            <Input mono id="cst-host-header" placeholder="llm.internal.example"
+              value={draft.hostHeader} onChange={(e) => set({ hostHeader: e.target.value })} />
+          </Field>
+        </div>
+        <Field label={t("prov.fExtraHeaders")} htmlFor="cst-extra-headers" help={t("prov.fExtraHeadersHelp")}>
+          <Textarea mono id="cst-extra-headers" rows={2} placeholder={"X-Tenant-Id: cncec"}
+            value={draft.extraHeaders} onChange={(e) => set({ extraHeaders: e.target.value })} />
+        </Field>
+        <Field label={t("prov.fTlsCaCert")} htmlFor="cst-tls-ca" help={t("prov.fTlsCaCertHelp")}>
+          <Textarea mono id="cst-tls-ca" rows={2} placeholder="/etc/ssl/certs/enterprise-ca.pem"
+            value={draft.tlsCaCert} onChange={(e) => set({ tlsCaCert: e.target.value })} />
+        </Field>
+        <Switch checked={draft.tlsInsecureSkipVerify} onChange={(v) => set({ tlsInsecureSkipVerify: v })}>
+          {t("prov.fTlsSkipVerify")}
+        </Switch>
+      </FormSection>
       <FormSection title={t("prov.secEndpoint")} description={t("prov.capsHelp")}>
         <fieldset className="choice-field">
           <legend>{t("prov.caps")}</legend>
@@ -834,6 +927,7 @@ export default function ProviderConfig({ config, presets: propPresets, busy, set
         embeddings: draft.embeddings,
         rerankers: draft.rerankers,
         ocrs: draft.ocrs,
+        images: draft.images,
         testModel: draft.testModel,
         icon: draft.icon,
       }}
@@ -1181,7 +1275,7 @@ export default function ProviderConfig({ config, presets: propPresets, busy, set
               </Field>
               <Field label={isAzure ? t("prov.fEndpoint") : t("prov.fUrl")} htmlFor="provider-url"
                 help={isAzure ? t("prov.azureEndpointHelp") : t("prov.fUrlHelp")}>
-                <Input mono id="provider-url" type="url"
+                <Input mono id="provider-url" type="text" inputMode="url"
                   placeholder={isAzure && presetBase ? presetBase : "https://api.example.com/v1"}
                   value={draft.baseUrl} onChange={(e) => onBaseUrl(e.target.value)} onPaste={onPasteCurl} />
               </Field>
@@ -1264,6 +1358,42 @@ export default function ProviderConfig({ config, presets: propPresets, busy, set
               </Field>
             ) : null}
           </FormSection>
+
+          <FormSection title={t("prov.secTransport")} description={t("prov.secTransportDesc")}>
+            <div className="form-grid">
+              <Field label={t("prov.fPathTemplate")} htmlFor="provider-path-template" help={t("prov.fPathTemplateHelp")}>
+                <Input mono id="provider-path-template" placeholder="/{model}/v1/chat/completions"
+                  value={draft.pathTemplate} onChange={(e) => set({ pathTemplate: e.target.value })} />
+              </Field>
+              <Field label={t("prov.fAuthHeader")} htmlFor="provider-auth-header" help={t("prov.fAuthHeaderHelp")}>
+                <Input mono id="provider-auth-header" placeholder="X-API-Key"
+                  value={draft.authHeader} onChange={(e) => set({ authHeader: e.target.value })} />
+              </Field>
+              <Field label={t("prov.fAuthPrefix")} htmlFor="provider-auth-prefix" help={t("prov.fAuthPrefixHelp")}>
+                <Input mono id="provider-auth-prefix" placeholder="Bearer "
+                  value={draft.authPrefix} onChange={(e) => set({ authPrefix: e.target.value })} />
+              </Field>
+              <Field label={t("prov.fTlsSni")} htmlFor="provider-tls-sni" help={t("prov.fTlsSniHelp")}>
+                <Input mono id="provider-tls-sni" placeholder="llm.internal.example"
+                  value={draft.tlsServerName} onChange={(e) => set({ tlsServerName: e.target.value })} />
+              </Field>
+              <Field label={t("prov.fHostHeader")} htmlFor="provider-host-header" help={t("prov.fHostHeaderHelp")}>
+                <Input mono id="provider-host-header" placeholder="llm.internal.example"
+                  value={draft.hostHeader} onChange={(e) => set({ hostHeader: e.target.value })} />
+              </Field>
+            </div>
+            <Field label={t("prov.fExtraHeaders")} htmlFor="provider-extra-headers" help={t("prov.fExtraHeadersHelp")}>
+              <Textarea mono id="provider-extra-headers" rows={2} placeholder={"X-Tenant-Id: cncec"}
+                value={draft.extraHeaders} onChange={(e) => set({ extraHeaders: e.target.value })} />
+            </Field>
+            <Field label={t("prov.fTlsCaCert")} htmlFor="provider-tls-ca" help={t("prov.fTlsCaCertHelp")}>
+              <Textarea mono id="provider-tls-ca" rows={2} placeholder="/etc/ssl/certs/enterprise-ca.pem"
+                value={draft.tlsCaCert} onChange={(e) => set({ tlsCaCert: e.target.value })} />
+            </Field>
+            <Switch checked={draft.tlsInsecureSkipVerify} onChange={(v) => set({ tlsInsecureSkipVerify: v })}>
+              {t("prov.fTlsSkipVerify")}
+            </Switch>
+          </FormSection>
         </div>
 
         <div hidden={tab !== "models"} className="form-section-body">
@@ -1285,6 +1415,10 @@ export default function ProviderConfig({ config, presets: propPresets, busy, set
               <Field label={t("prov.fOcrs")} htmlFor="provider-ocrs" help={t("prov.fOcrsHelp")}>
                 <Textarea mono id="provider-ocrs" rows={2} placeholder={"paddle-ocr-v4\nocr-3"}
                   value={draft.ocrs} onChange={(e) => set({ ocrs: e.target.value })} />
+              </Field>
+              <Field label={t("prov.fImages")} htmlFor="provider-images" help={t("prov.fImagesHelp")}>
+                <Textarea mono id="provider-images" rows={2} placeholder={"gpt-image-1\nflux-schnell"}
+                  value={draft.images} onChange={(e) => set({ images: e.target.value })} />
               </Field>
             </div>
             <div className="form-grid">

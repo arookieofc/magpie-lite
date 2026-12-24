@@ -1,6 +1,11 @@
 //! The upstream HTTP client: one place that knows each protocol's URL
 //! shape and auth headers.
 
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, UNIX_EPOCH};
+
 use magpie_core::ir::CompletionRequest;
 use magpie_core::{anthropic, chat, gemini, responses};
 use serde_json::{Value, json};
@@ -16,7 +21,7 @@ use crate::maxoutput::apply_user_output;
 pub fn http_client() -> anyhow::Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(std::time::Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(15))
         .build()?)
 }
 
@@ -26,9 +31,220 @@ pub fn loopback_http_client() -> anyhow::Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .timeout(std::time::Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
         .build()?)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CustomClientKey {
+    origin_host: String,
+    origin_port: u16,
+    tls_ca_cert: String,
+    ca_stamp: (u64, u64),
+    tls_insecure_skip_verify: bool,
+    tls_server_name: String,
+    http1_only: bool,
+    connect_timeout_ms: u64,
+    request_timeout_ms: Option<u64>,
+}
+
+static CUSTOM_CLIENTS: OnceLock<Mutex<HashMap<CustomClientKey, reqwest::Client>>> = OnceLock::new();
+
+fn load_ca_pem_bytes(spec: &str) -> anyhow::Result<(Vec<u8>, (u64, u64))> {
+    let trimmed = spec.trim();
+    if trimmed.starts_with("-----BEGIN") {
+        return Ok((trimmed.as_bytes().to_vec(), (0, trimmed.len() as u64)));
+    }
+    let meta = std::fs::metadata(trimmed)
+        .map_err(|_| anyhow::anyhow!("could not read custom TLS CA certificate file"))?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let bytes = std::fs::read(trimmed)
+        .map_err(|_| anyhow::anyhow!("could not read custom TLS CA certificate file"))?;
+    Ok((bytes, (mtime, meta.len())))
+}
+
+/// Validate that a provider's `tls_ca_cert` setting (file path or inline PEM)
+/// parses as at least one valid X.509 PEM certificate.
+pub fn validate_tls_ca_cert(spec: &str) -> anyhow::Result<()> {
+    if spec.is_empty() {
+        return Ok(());
+    }
+    let (bytes, _) = load_ca_pem_bytes(spec)?;
+    let certs = reqwest::Certificate::from_pem_bundle(&bytes)
+        .map_err(|_| anyhow::anyhow!("invalid PEM certificate in tls_ca_cert"))?;
+    if certs.is_empty() {
+        anyhow::bail!("tls_ca_cert did not contain any valid PEM certificates");
+    }
+    Ok(())
+}
+
+/// Whether this provider requires a dedicated `reqwest::Client` instead of the
+/// shared default client.
+pub fn needs_custom_client(p: &ProviderConfig) -> bool {
+    !p.tls_ca_cert.is_empty()
+        || p.tls_insecure_skip_verify
+        || !p.tls_server_name.is_empty()
+        || !p.host_header.is_empty()
+}
+
+/// Return a pooled HTTP client configured for `p`'s TLS, SNI, and `Host`
+/// overrides, reusing `default` when none are set.
+pub async fn client_for(
+    default: &reqwest::Client,
+    p: &ProviderConfig,
+) -> anyhow::Result<reqwest::Client> {
+    if !needs_custom_client(p) {
+        return Ok(default.clone());
+    }
+    build_cached_client(p, Duration::from_secs(15), None).await
+}
+
+/// Build a bounded HTTP client for provider discovery/probe tools, applying
+/// `p`'s TLS, SNI, and `Host` overrides.
+pub async fn tool_client_for(p: &ProviderConfig) -> anyhow::Result<reqwest::Client> {
+    build_cached_client(p, Duration::from_secs(5), Some(Duration::from_secs(10))).await
+}
+
+async fn build_cached_client(
+    p: &ProviderConfig,
+    connect_timeout: Duration,
+    request_timeout: Option<Duration>,
+) -> anyhow::Result<reqwest::Client> {
+    let parsed = ProviderConfig::parse_base_url(&p.base_url)?;
+    let origin_host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("provider base URL is missing a host"))?
+        .to_owned();
+    let origin_port = parsed.port_or_known_default().unwrap_or(443);
+
+    let (ca_bytes, ca_stamp) = if !p.tls_ca_cert.is_empty() {
+        let (bytes, stamp) = load_ca_pem_bytes(&p.tls_ca_cert)?;
+        (Some(bytes), stamp)
+    } else {
+        (None, (0, 0))
+    };
+
+    let http1_only = !p.host_header.is_empty();
+    let key = CustomClientKey {
+        origin_host: origin_host.clone(),
+        origin_port,
+        tls_ca_cert: p.tls_ca_cert.clone(),
+        ca_stamp,
+        tls_insecure_skip_verify: p.tls_insecure_skip_verify,
+        tls_server_name: p.tls_server_name.clone(),
+        http1_only,
+        connect_timeout_ms: connect_timeout.as_millis() as u64,
+        request_timeout_ms: request_timeout.map(|d| d.as_millis() as u64),
+    };
+
+    let cache = CUSTOM_CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    // Only reuse cached SNI-pinned clients for IP targets; DNS targets may
+    // rotate IPs over time, so re-resolve when host is a DNS name.
+    let stripped_origin = origin_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&origin_host);
+    let origin_ip = stripped_origin.parse::<IpAddr>().ok();
+    let cacheable = p.tls_server_name.is_empty() || origin_ip.is_some();
+
+    if cacheable {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(client) = guard.get(&key) {
+            return Ok(client.clone());
+        }
+    }
+
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(connect_timeout);
+    if let Some(timeout) = request_timeout {
+        builder = builder.timeout(timeout);
+    }
+    if http1_only {
+        builder = builder.http1_only();
+    }
+    if p.tls_insecure_skip_verify {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    if let Some(bytes) = ca_bytes {
+        let certs = reqwest::Certificate::from_pem_bundle(&bytes)
+            .map_err(|_| anyhow::anyhow!("invalid PEM certificate in tls_ca_cert"))?;
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    if !p.tls_server_name.is_empty() {
+        if let Some(ip) = origin_ip {
+            builder = builder.resolve(&p.tls_server_name, SocketAddr::new(ip, origin_port));
+        } else {
+            let addrs: Vec<SocketAddr> =
+                tokio::net::lookup_host((stripped_origin, origin_port))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("could not resolve upstream host: {e}"))?
+                    .collect();
+            if addrs.is_empty() {
+                anyhow::bail!("upstream host resolved to no addresses");
+            }
+            builder = builder.resolve_to_addrs(&p.tls_server_name, &addrs);
+        }
+    }
+    let client = builder.build()?;
+    if cacheable {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(key, client.clone());
+    }
+    Ok(client)
+}
+
+/// Rewrite a request URL's host to `p.tls_server_name` when SNI override is
+/// configured; the custom client's `resolve()` pins TCP back to the original
+/// endpoint while rustls sends the configured SNI.
+pub fn rewrite_url_for_sni(url: &str, p: &ProviderConfig) -> anyhow::Result<String> {
+    if p.tls_server_name.is_empty() {
+        return Ok(url.to_owned());
+    }
+    let mut parsed = reqwest::Url::parse(url)?;
+    parsed
+        .set_host(Some(&p.tls_server_name))
+        .map_err(|_| anyhow::anyhow!("invalid tls_server_name `{}`", p.tls_server_name))?;
+    Ok(parsed.into())
+}
+
+/// Resolve the final upstream URL for a chat/responses/anthropic/gemini or
+/// retrieval/image endpoint, supporting `{model}` in `base_url` and optional
+/// `path_template` (`/{model}/v1/chat/completions` or `/{model}/v1/{endpoint}`).
+pub fn resolve_endpoint_url(
+    p: &ProviderConfig,
+    model: &str,
+    default_endpoint: &str,
+    base_override: Option<&str>,
+) -> anyhow::Result<String> {
+    let escaped_model = path_escape(model);
+    let raw_base = base_override.unwrap_or(&p.base_url);
+    let base = raw_base.replace("{model}", &escaped_model);
+    let base = base.trim_end_matches('/');
+    let endpoint_clean = default_endpoint.trim_start_matches('/');
+    let url = if !p.path_template.is_empty() && base_override.is_none() {
+        let rendered = p
+            .path_template
+            .replace("{model}", &escaped_model)
+            .replace("{endpoint}", endpoint_clean);
+        format!("{base}{rendered}")
+    } else if endpoint_clean.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}/{endpoint_clean}")
+    };
+    rewrite_url_for_sni(&url, p)
 }
 
 /// Build the upstream request body for a provider, translating from the IR
@@ -66,7 +282,7 @@ pub fn build_request(
         Protocol::Responses => responses::encode_request(req, model),
         Protocol::Gemini => gemini::encode_request(req, model),
     }?;
-    let host = reqwest::Url::parse(&p.base_url)
+    let host = ProviderConfig::parse_base_url(&p.base_url)
         .ok()
         .and_then(|url| url.host_str().map(str::to_owned));
     if p.protocol == Protocol::Chat && host.as_deref() == Some("openrouter.ai") {
@@ -215,27 +431,31 @@ pub async fn send_json_bytes_at(
     stream: bool,
     base_override: Option<String>,
 ) -> anyhow::Result<reqwest::Response> {
-    let base = base_override.unwrap_or_else(|| p.base_url.trim_end_matches('/').to_owned());
-    let base = base.trim_end_matches('/');
-    let mut req = match p.protocol {
-        Protocol::Chat => http.post(format!("{base}/chat/completions")),
-        Protocol::Anthropic => http.post(format!("{base}/v1/messages")),
-        Protocol::Responses => http.post(format!("{base}/responses")),
+    let client = client_for(http, p).await?;
+    let default_endpoint = match p.protocol {
+        Protocol::Chat => "chat/completions".to_owned(),
+        Protocol::Anthropic => "v1/messages".to_owned(),
+        Protocol::Responses => "responses".to_owned(),
         Protocol::Gemini => {
             let method = if stream {
                 "streamGenerateContent?alt=sse"
             } else {
                 "generateContent"
             };
-            http.post(format!("{base}/models/{}:{method}", path_escape(model)))
+            format!("models/{}:{method}", path_escape(model))
         }
     };
-    req = authenticate(req, p.protocol, api_key);
+    let effective_base = base_override.as_deref();
+    let url = resolve_endpoint_url(p, model, &default_endpoint, effective_base)?;
+    let mut req = client.post(&url);
+    req = authenticate_provider(req, p, api_key);
+    req = apply_provider_headers(req, p);
     // The Cline API answers its free models 403 without the desktop
     // app's headers (the reference's `ClineClient`, `cline.go`). The
     // headers ride on the effective base, so a continuation's base
     // override decides too; any other host's request is untouched.
-    if let Some(headers) = crate::cline::cline_headers(base) {
+    let cline_base = effective_base.unwrap_or(&p.base_url).trim_end_matches('/');
+    if let Some(headers) = crate::cline::cline_headers(cline_base) {
         for (name, value) in headers {
             req = req.header(name, value);
         }
@@ -249,7 +469,59 @@ pub async fn send_json_bytes_at(
     Ok(resp)
 }
 
-/// Shared authentication for inference and administrative provider checks.
+/// Shared authentication for inference and administrative provider checks,
+/// honoring optional per-provider `auth_header` and `auth_prefix` overrides.
+pub(crate) fn authenticate_provider(
+    mut request: reqwest::RequestBuilder,
+    p: &ProviderConfig,
+    api_key: &str,
+) -> reqwest::RequestBuilder {
+    if p.auth_header.is_empty() && p.auth_prefix.is_none() {
+        return authenticate(request, p.protocol, api_key);
+    }
+    if p.protocol == Protocol::Anthropic
+        && !p
+            .extra_headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("anthropic-version"))
+    {
+        request = request.header("anthropic-version", "2023-06-01");
+    }
+    if api_key.is_empty() {
+        return request;
+    }
+    let header_name = if !p.auth_header.is_empty() {
+        p.auth_header.as_str()
+    } else {
+        match p.protocol {
+            Protocol::Chat | Protocol::Responses => "authorization",
+            Protocol::Anthropic => "x-api-key",
+            Protocol::Gemini => "x-goog-api-key",
+        }
+    };
+    let prefix = match &p.auth_prefix {
+        Some(prefix) => prefix.as_str(),
+        None if header_name.eq_ignore_ascii_case("authorization") => "Bearer ",
+        None => "",
+    };
+    request.header(header_name, format!("{prefix}{api_key}"))
+}
+
+/// Apply static per-provider extra headers and explicit `Host` override.
+pub(crate) fn apply_provider_headers(
+    mut request: reqwest::RequestBuilder,
+    p: &ProviderConfig,
+) -> reqwest::RequestBuilder {
+    for (name, value) in &p.extra_headers {
+        request = request.header(name.as_str(), value.as_str());
+    }
+    if !p.host_header.is_empty() {
+        request = request.header(reqwest::header::HOST, p.host_header.as_str());
+    }
+    request
+}
+
+/// Shared default authentication for inference and administrative checks.
 pub(crate) fn authenticate(
     mut request: reqwest::RequestBuilder,
     protocol: Protocol,
@@ -1000,5 +1272,34 @@ mod pin_tests {
             .unwrap();
             assert!(out.get("usage").is_none(), "{out}");
         }
+    }
+
+    #[test]
+    fn resolve_endpoint_url_supports_model_templates_and_sni_host_rewrite() {
+        let p_base_tpl: ProviderConfig = serde_json::from_value(json!({
+            "id": "cncec",
+            "protocol": "chat",
+            "base_url": "https://100.67.8.211:31666/{model}/v1",
+            "tls_server_name": "llm.cncec.internal"
+        }))
+        .unwrap();
+        assert_eq!(
+            resolve_endpoint_url(&p_base_tpl, "deepseek-v3", "chat/completions", None).unwrap(),
+            "https://llm.cncec.internal:31666/deepseek-v3/v1/chat/completions"
+        );
+
+        let p_path_tpl: ProviderConfig = serde_json::from_value(json!({
+            "id": "cncec2",
+            "protocol": "chat",
+            "base_url": "https://100.67.8.211:31666",
+            "path_template": "/{model}/v1/{endpoint}"
+        }))
+        .unwrap();
+        assert_eq!(
+            resolve_endpoint_url(&p_path_tpl, "flux/v1", "images/generations", None).unwrap(),
+            "https://100.67.8.211:31666/flux%2Fv1/v1/images/generations"
+        );
+
+        assert!(validate_tls_ca_cert("-----BEGIN CERTIFICATE-----\nnot-valid\n-----END CERTIFICATE-----").is_err());
     }
 }

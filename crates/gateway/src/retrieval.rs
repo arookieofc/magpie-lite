@@ -69,6 +69,24 @@ pub async fn ocr(
     retrieve(state, principal, body, Serves::Ocr, "/ocr", "ocr").await
 }
 
+/// Serve `POST /v1/images/generations`: OpenAI's image generation shape
+/// forwarded to the provider that lists the asked model among `images`.
+pub async fn images_generations(
+    state: State<Arc<AppState>>,
+    principal: Option<Extension<Principal>>,
+    body: Bytes,
+) -> Response {
+    retrieve(
+        state,
+        principal,
+        body,
+        Serves::Image,
+        "/images/generations",
+        "images",
+    )
+    .await
+}
+
 async fn retrieve(
     State(state): State<Arc<AppState>>,
     principal: Option<Extension<Principal>>,
@@ -93,22 +111,31 @@ async fn retrieve(
         );
     }
     let config = state.config.load();
-    let Some((provider, model)) = config.resolve_retrieval(&asked, kind) else {
+    let candidates: Vec<(ProviderConfig, String)> = config
+        .resolve_retrieval_candidates(&asked, kind)
+        .into_iter()
+        .map(|(provider, model)| (provider.clone(), model))
+        .collect();
+    if candidates.is_empty() {
         let what = match kind {
             Serves::Embedding => "an embedding",
             Serves::Rerank => "a rerank",
             Serves::Ocr => "an OCR",
+            Serves::Image => "an image generation",
             _ => "a retrieval",
         };
         return error(
             StatusCode::NOT_FOUND,
             &format!("no provider lists {asked} as {what} model"),
         );
-    };
-    let provider: ProviderConfig = provider.clone();
+    }
 
     let (principal_name, api_key_name, sees_upstream_cost) = match principal.as_ref() {
-        Some(Extension(p)) => (p.name.as_str(), p.api_key_name.as_str(), p.sees_upstream_cost()),
+        Some(Extension(p)) => (
+            p.name.as_str(),
+            p.api_key_name.as_str(),
+            p.sees_upstream_cost(),
+        ),
         None => ("", "", true),
     };
     #[cfg(feature = "external")]
@@ -117,6 +144,7 @@ async fn retrieve(
         .map(|Extension(p)| p.group.clone())
         .unwrap_or_default();
 
+    let (first_provider, first_model) = &candidates[0];
     let creq = CompletionRequest {
         model: asked,
         stream: false,
@@ -127,12 +155,12 @@ async fn retrieve(
         protocol_name,
         principal_name,
         &creq,
-        &provider.id,
-        &model,
+        &first_provider.id,
+        first_model,
         0,
     );
     tracker.set_api_key_name(api_key_name);
-    tracker.set_base_url(&provider.base_url);
+    tracker.set_base_url(&first_provider.base_url);
     #[cfg(feature = "external")]
     {
         tracker.set_pricing(&config.pricing);
@@ -161,45 +189,68 @@ async fn retrieve(
         }
     }
 
-    // The vendor is asked for the model's own id: `provider/model` and
-    // bare names alike resolve to the configured upstream spelling.
-    request["model"] = json!(model);
-
-    // A provider's key pool spreads the call as a chat's does, first
-    // healthy key first, the rest failover (the reference's `onKeys`).
-    let rotated = state.key_rotation.rotate(
-        &provider.id,
-        provider.key_generation,
-        &provider.api_key_pool(),
-    );
-    let keys: Vec<(usize, String)> = if rotated.is_empty() {
-        vec![(0, String::new())]
-    } else {
-        rotated
-    };
-
-    let base = provider.base_url.trim_end_matches('/');
-    let url = format!("{base}{path}");
+    // Build flattened attempt list across all candidate providers and their
+    // rotated key pools so group failover works seamlessly alongside key
+    // rotation.
+    let mut attempts: Vec<(ProviderConfig, String, usize, String)> = Vec::new();
+    for (provider, model) in candidates {
+        let rotated = state.key_rotation.rotate(
+            &provider.id,
+            provider.key_generation,
+            &provider.api_key_pool(),
+        );
+        let keys: Vec<(usize, String)> = if rotated.is_empty() {
+            vec![(0, String::new())]
+        } else {
+            rotated
+        };
+        for (slot, api_key) in keys.into_iter().take(16) {
+            attempts.push((provider.clone(), model.clone(), slot, api_key));
+            if attempts.len() >= 32 {
+                break;
+            }
+        }
+        if attempts.len() >= 32 {
+            break;
+        }
+    }
 
     let mut last_status = StatusCode::BAD_GATEWAY;
     let mut last_body: Option<Vec<u8>> = None;
-    let attempt_limit = keys.len().min(16);
-    for (index, (slot, api_key)) in keys.iter().take(attempt_limit).enumerate() {
+    let attempt_limit = attempts.len();
+    for (index, (provider, model, slot, api_key)) in attempts.into_iter().enumerate() {
         let last = index + 1 == attempt_limit;
         last_body = None;
-        tracker.begin_attempt(&provider.id, &model, *slot);
-        tracker.push_try(&provider.id, &model, *slot, "", 0);
+        // The vendor is asked for the model's own id: `provider/model`,
+        // `group/<id>` and bare names alike resolve to the configured
+        // upstream spelling.
+        request["model"] = json!(model);
+        tracker.set_base_url(&provider.base_url);
+        tracker.begin_attempt(&provider.id, &model, slot);
+        tracker.push_try(&provider.id, &model, slot, "", 0);
+
+        let url = match upstream::resolve_endpoint_url(&provider, &model, path, None) {
+            Ok(url) => url,
+            Err(_) => {
+                last_status = StatusCode::BAD_GATEWAY;
+                tracker.record_attempt(&provider.id, slot, "upstream_unreachable");
+                if last {
+                    break;
+                }
+                continue;
+            }
+        };
         let deadline = tokio::time::Instant::now() + RETRIEVE_TIMEOUT;
         let result = tokio::time::timeout_at(
             deadline,
-            send(&state.http, &provider, api_key, &url, &request),
+            send(&state.http, &provider, &api_key, &url, &request),
         )
         .await;
         let response = match result {
             Ok(Ok(response)) => response,
             Ok(Err(_)) => {
                 last_status = StatusCode::BAD_GATEWAY;
-                tracker.record_attempt(&provider.id, *slot, "upstream_unreachable");
+                tracker.record_attempt(&provider.id, slot, "upstream_unreachable");
                 if last {
                     break;
                 }
@@ -207,7 +258,7 @@ async fn retrieve(
             }
             Err(_) => {
                 last_status = StatusCode::GATEWAY_TIMEOUT;
-                tracker.record_attempt(&provider.id, *slot, "upstream_timeout");
+                tracker.record_attempt(&provider.id, slot, "upstream_timeout");
                 if last {
                     break;
                 }
@@ -218,7 +269,8 @@ async fn retrieve(
         last_status = response.status();
         // A successful answer, or one the vendor meant for this caller
         // (a bad request, a missing model), comes back as it came; only a
-        // key's own refusal — auth, quota, rate limit — tries the next.
+        // key's own refusal — auth, quota, rate limit — or server error
+        // tries the next key / fallback route.
         let retry = matches!(
             last_status.as_u16(),
             401 | 402 | 403 | 429 | 500 | 502 | 503 | 504
@@ -226,7 +278,7 @@ async fn retrieve(
         let mut bytes = match tokio::time::timeout_at(deadline, read_bounded(response)).await {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(message)) => {
-                tracker.record_attempt(&provider.id, *slot, "upstream_error");
+                tracker.record_attempt(&provider.id, slot, "upstream_error");
                 tracker.finish_async("upstream_error", &Usage::default()).await;
                 #[cfg(feature = "external")]
                 if tracker.audit_commit_failed() {
@@ -236,7 +288,7 @@ async fn retrieve(
             }
             Err(_) => {
                 last_status = StatusCode::GATEWAY_TIMEOUT;
-                tracker.record_attempt(&provider.id, *slot, "upstream_timeout");
+                tracker.record_attempt(&provider.id, slot, "upstream_timeout");
                 if last {
                     break;
                 }
@@ -244,7 +296,7 @@ async fn retrieve(
             }
         };
         if retry && !last {
-            tracker.record_attempt(&provider.id, *slot, "upstream_error");
+            tracker.record_attempt(&provider.id, slot, "upstream_error");
             last_body = Some(bytes);
             continue;
         }
@@ -256,10 +308,10 @@ async fn retrieve(
                     bytes = serde_json::to_vec(&value).unwrap_or(bytes);
                 }
             }
-            tracker.record_attempt(&provider.id, *slot, "ok");
+            tracker.record_attempt(&provider.id, slot, "ok");
             tracker.finish_async("ok", &Usage::default()).await;
         } else {
-            tracker.record_attempt(&provider.id, *slot, "upstream_error");
+            tracker.record_attempt(&provider.id, slot, "upstream_error");
             tracker.finish_async("upstream_error", &Usage::default()).await;
         }
         #[cfg(feature = "external")]
@@ -373,9 +425,8 @@ fn reply(status: StatusCode, body: Vec<u8>) -> Response {
         .into_response()
 }
 
-/// POST `request` to `url` as the provider signs its OpenAI-style calls:
-/// Bearer for chat/responses providers, `x-api-key` for Anthropic-shaped
-/// ones, `x-goog-api-key` for Gemini hosts.
+/// POST `request` to `url` using the provider's TLS/SNI client, auth header,
+/// and custom headers.
 async fn send(
     http: &reqwest::Client,
     provider: &ProviderConfig,
@@ -383,7 +434,9 @@ async fn send(
     url: &str,
     request: &Value,
 ) -> anyhow::Result<reqwest::Response> {
-    let req = upstream::authenticate(http.post(url), provider.protocol, api_key);
+    let client = upstream::client_for(http, provider).await?;
+    let req = upstream::authenticate_provider(client.post(url), provider, api_key);
+    let req = upstream::apply_provider_headers(req, provider);
     Ok(req.json(request).send().await?)
 }
 

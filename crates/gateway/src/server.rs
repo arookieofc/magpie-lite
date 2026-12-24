@@ -137,6 +137,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/embeddings", post(crate::retrieval::embeddings))
         .route("/v1/rerank", post(crate::retrieval::rerank))
         .route("/v1/ocr", post(crate::retrieval::ocr))
+        .route(
+            "/v1/images/generations",
+            post(crate::retrieval::images_generations),
+        )
         .route("/health", get(health));
     #[cfg(feature = "external")]
     let routes = routes
@@ -345,9 +349,11 @@ fn is_loopback_host(authority: &str) -> bool {
 #[cfg(feature = "external")]
 fn inference_wire(path: &str) -> Option<ClientWire> {
     match path {
-        "/v1/chat/completions" | "/v1/embeddings" | "/v1/rerank" | "/v1/ocr" => {
-            Some(CHAT_ERROR_WIRE)
-        }
+        "/v1/chat/completions"
+        | "/v1/embeddings"
+        | "/v1/rerank"
+        | "/v1/ocr"
+        | "/v1/images/generations" => Some(CHAT_ERROR_WIRE),
         "/v1/messages" => Some(ClientWire::Anthropic),
         "/v1/responses" => Some(ClientWire::Responses),
         path if path.starts_with("/v1beta/models/") => Some(ClientWire::Gemini),
@@ -6738,6 +6744,15 @@ mod tests {
             embeddings: Vec::new(),
             rerankers: Vec::new(),
             ocrs: Vec::new(),
+            images: Vec::new(),
+            path_template: String::new(),
+            auth_header: String::new(),
+            auth_prefix: None,
+            extra_headers: Default::default(),
+            tls_ca_cert: String::new(),
+            tls_insecure_skip_verify: false,
+            tls_server_name: String::new(),
+            host_header: String::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Default::default(),

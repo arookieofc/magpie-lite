@@ -18,6 +18,7 @@ export interface CustomDraft {
   embeddings: string;
   rerankers: string;
   ocrs: string;
+  images: string;
   testModel: string;
   icon: string;
 }
@@ -134,14 +135,16 @@ export default function CustomProvider({
   const pickedEmbeddings = useMemo(() => draft.embeddings.split(/\r?\n/).filter(Boolean), [draft.embeddings]);
   const pickedRerankers = useMemo(() => draft.rerankers.split(/\r?\n/).filter(Boolean), [draft.rerankers]);
   const pickedOcrs = useMemo(() => draft.ocrs.split(/\r?\n/).filter(Boolean), [draft.ocrs]);
+  const pickedImages = useMemo(() => draft.images.split(/\r?\n/).filter(Boolean), [draft.images]);
   const pickedSet = useMemo(() => new Set(pickedIds), [pickedIds]);
   const pickedEmbeddingSet = useMemo(() => new Set(pickedEmbeddings), [pickedEmbeddings]);
   const pickedRerankerSet = useMemo(() => new Set(pickedRerankers), [pickedRerankers]);
   const pickedOcrSet = useMemo(() => new Set(pickedOcrs), [pickedOcrs]);
+  const pickedImageSet = useMemo(() => new Set(pickedImages), [pickedImages]);
 
   // The bucket a chip writes to when it is toggled or added: its own
   // `servesOf` class when that one has a list, else chat.
-  const bucketOf = (id: string): "models" | "embeddings" | "rerankers" | "ocrs" => {
+  const bucketOf = (id: string): "models" | "embeddings" | "rerankers" | "ocrs" | "images" => {
     switch (servesOf(id)) {
       case "embedding":
         return "embeddings";
@@ -149,6 +152,8 @@ export default function CustomProvider({
         return "rerankers";
       case "ocr":
         return "ocrs";
+      case "image":
+        return "images";
       default:
         return "models";
     }
@@ -163,14 +168,20 @@ export default function CustomProvider({
         out.push(id);
       }
     }
-    for (const id of pickedIds) {
+    for (const id of [
+      ...pickedIds,
+      ...pickedEmbeddings,
+      ...pickedRerankers,
+      ...pickedOcrs,
+      ...pickedImages,
+    ]) {
       if (!seen.has(id)) {
         seen.add(id);
         out.push(id);
       }
     }
     return out;
-  }, [discovered, pickedIds]);
+  }, [discovered, pickedIds, pickedEmbeddings, pickedRerankers, pickedOcrs, pickedImages]);
 
   const filteredPool = useMemo(() => {
     const f = modelFilter.trim().toLowerCase();
@@ -183,6 +194,7 @@ export default function CustomProvider({
     embeddings: { ids: pickedEmbeddings, set: pickedEmbeddingSet },
     rerankers: { ids: pickedRerankers, set: pickedRerankerSet },
     ocrs: { ids: pickedOcrs, set: pickedOcrSet },
+    images: { ids: pickedImages, set: pickedImageSet },
   } as const;
 
   const setBucket = (bucket: keyof typeof lists, ids: string[]) => {
@@ -197,7 +209,7 @@ export default function CustomProvider({
   };
   const pickAll = () => {
     const patch: Partial<CustomDraft> = {};
-    for (const bucket of ["models", "embeddings", "rerankers", "ocrs"] as const) {
+    for (const bucket of ["models", "embeddings", "rerankers", "ocrs", "images"] as const) {
       const inBucket = filteredPool.filter((id) => bucketOf(id) === bucket);
       if (inBucket.length) {
         patch[bucket] = [...new Set([...lists[bucket].ids, ...inBucket])].join("\n");
@@ -208,7 +220,7 @@ export default function CustomProvider({
   const pickNone = () => {
     const drop = new Set(filteredPool);
     const patch: Partial<CustomDraft> = {};
-    for (const bucket of ["models", "embeddings", "rerankers", "ocrs"] as const) {
+    for (const bucket of ["models", "embeddings", "rerankers", "ocrs", "images"] as const) {
       const next = lists[bucket].ids.filter((x) => !drop.has(x));
       if (next.length !== lists[bucket].ids.length) patch[bucket] = next.join("\n");
     }
@@ -221,7 +233,7 @@ export default function CustomProvider({
       .filter(Boolean);
     if (!ids.length) return;
     const patch: Partial<CustomDraft> = {};
-    for (const bucket of ["models", "embeddings", "rerankers", "ocrs"] as const) {
+    for (const bucket of ["models", "embeddings", "rerankers", "ocrs", "images"] as const) {
       const inBucket = ids.filter((id) => bucketOf(id) === bucket);
       if (inBucket.length) {
         patch[bucket] = [...new Set([...lists[bucket].ids, ...inBucket])].join("\n");
@@ -524,7 +536,8 @@ export default function CustomProvider({
                   pickedIds.length +
                   pickedEmbeddings.length +
                   pickedRerankers.length +
-                  pickedOcrs.length,
+                  pickedOcrs.length +
+                  pickedImages.length,
                 all: pool.length,
               })}
             </span>
@@ -542,7 +555,7 @@ export default function CustomProvider({
           ) : null}
           {pool.length ? (
             <div className="mchips" role="listbox" aria-label={t("prov.secModels")} aria-multiselectable="true">
-              {(["models", "embeddings", "rerankers", "ocrs"] as const).map((bucket) => {
+              {(["models", "embeddings", "rerankers", "ocrs", "images"] as const).map((bucket) => {
                 const rows = filteredPool.filter((id) => bucketOf(id) === bucket);
                 if (!rows.length) return null;
                 return (

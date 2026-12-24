@@ -113,6 +113,15 @@ async fn spawn_gateway(
             embeddings,
             rerankers,
             ocrs,
+            images: Vec::new(),
+            path_template: String::new(),
+            auth_header: String::new(),
+            auth_prefix: None,
+            extra_headers: Default::default(),
+            tls_ca_cert: String::new(),
+            tls_insecure_skip_verify: false,
+            tls_server_name: String::new(),
+            host_header: String::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Vec::new(),
@@ -364,6 +373,15 @@ async fn external_retrieval_bills_models_tou_group_strips_cost_and_enforces_rpm(
             embeddings: vec!["emb-explicit".into()],
             rerankers: vec!["cohere-rerank".into()],
             ocrs: vec!["ocr-tou".into()],
+            images: Vec::new(),
+            path_template: String::new(),
+            auth_header: String::new(),
+            auth_prefix: None,
+            extra_headers: Default::default(),
+            tls_ca_cert: String::new(),
+            tls_insecure_skip_verify: false,
+            tls_server_name: String::new(),
+            host_header: String::new(),
             contexts: Default::default(),
             outputs: Default::default(),
             free_models: Vec::new(),
@@ -561,4 +579,159 @@ async fn external_retrieval_bills_models_tou_group_strips_cost_and_enforces_rpm(
     let persisted_rows = reopened.load_recent(10).unwrap();
     assert_eq!(persisted_rows.len(), 3);
     server.abort();
+}
+
+#[tokio::test]
+async fn images_generations_and_group_failover_with_path_template_custom_auth_and_host() {
+    use axum::http::{HeaderMap, StatusCode};
+
+    let captured = Arc::new(Mutex::new(Vec::<(String, Option<String>, Option<String>, Option<String>, Value)>::new()));
+    let cap_ok = captured.clone();
+
+    // Primary upstream always fails with 503 to verify group failover.
+    let primary_app = Router::new().fallback(|| async {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": {"message": "primary down"}})),
+        )
+    });
+    let primary_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let primary_addr = primary_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(primary_listener, primary_app).await.unwrap() });
+
+    // Backup upstream expects `/{model}/v1/{endpoint}`, custom auth header, extra header, and Host override.
+    let backup_app = Router::new().route(
+        "/{model}/v1/{*rest}",
+        post(
+            move |axum::extract::Path((model, rest)): axum::extract::Path<(String, String)>,
+                  headers: HeaderMap,
+                  body: axum::body::Bytes| {
+                let cap = cap_ok.clone();
+                async move {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    let auth = headers
+                        .get("x-cncec-token")
+                        .and_then(|h| h.to_str().ok())
+                        .map(str::to_owned);
+                    let tenant = headers
+                        .get("x-tenant")
+                        .and_then(|h| h.to_str().ok())
+                        .map(str::to_owned);
+                    let host = headers
+                        .get("host")
+                        .and_then(|h| h.to_str().ok())
+                        .map(str::to_owned);
+                    cap.lock()
+                        .unwrap()
+                        .push((format!("/{model}/v1/{rest}"), auth, tenant, host, v.clone()));
+                    if rest == "images/generations" {
+                        Json(json!({
+                            "created": 1,
+                            "data": [{"url": "https://img.local/out.png"}],
+                            "usage": {"input_tokens": 10, "output_tokens": 20}
+                        }))
+                    } else {
+                        Json(json!({
+                            "id": "chatcmpl-1",
+                            "object": "chat.completion",
+                            "created": 1,
+                            "model": v["model"],
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}
+                        }))
+                    }
+                }
+            },
+        ),
+    );
+    let backup_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let backup_addr = backup_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(backup_listener, backup_app).await.unwrap() });
+
+    let primary: ProviderConfig = serde_json::from_value(json!({
+        "id": "primary",
+        "protocol": "chat",
+        "base_url": format!("http://{primary_addr}/v1"),
+        "api_keys": ["sk-primary"],
+        "images": ["img-primary"]
+    }))
+    .unwrap();
+    let backup: ProviderConfig = serde_json::from_value(json!({
+        "id": "backup",
+        "protocol": "chat",
+        "base_url": format!("http://{backup_addr}"),
+        "path_template": "/{model}/v1/{endpoint}",
+        "auth_header": "X-CNCEC-Token",
+        "auth_prefix": "",
+        "extra_headers": {"X-Tenant": "seven"},
+        "host_header": "llm.cncec.internal",
+        "api_keys": ["raw-cncec-secret"],
+        "models": ["deepseek-v3"],
+        "images": ["flux-schnell"]
+    }))
+    .unwrap();
+    let mut cfg = Config {
+        default_provider: "backup".into(),
+        provider: vec![primary, backup],
+        ..Config::default()
+    };
+    cfg.group.push(serde_json::from_value(json!({
+        "id": "tbl-image",
+        "name": "Image slot",
+        "routes": ["primary/img-primary", "backup/flux-schnell"]
+    })).unwrap());
+
+    let state = Arc::new(AppState {
+        config: magpie_gateway::ConfigStore::new(cfg, None),
+        http: magpie_gateway::upstream::http_client().unwrap(),
+        requests: Arc::new(Mutex::new(magpie_gateway::usage::RequestLog::default())),
+        key_rotation: magpie_gateway::KeyRotator::default(),
+        affinity: magpie_gateway::AffinityStore::default(),
+        lanes: magpie_gateway::lanes::Lanes::default(),
+        rpms: magpie_gateway::lanes::Rpms::default(),
+    });
+    let gw_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(gw_listener, build_router(state)).await.unwrap() });
+
+    let client = reqwest::Client::new();
+    // 1. /v1/images/generations via group/tbl-image fails over from primary -> backup.
+    let img_resp = client
+        .post(format!("http://{gw_addr}/v1/images/generations"))
+        .bearer_auth("magpie-lite")
+        .json(&json!({"model": "group/tbl-image", "prompt": "a bridge"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(img_resp.status(), 200);
+    let img_body: Value = img_resp.json().await.unwrap();
+    assert_eq!(img_body["data"][0]["url"], "https://img.local/out.png");
+
+    // 2. /v1/chat/completions uses path_template, custom auth header (no Bearer prefix), extra header, and Host override.
+    let chat_resp = client
+        .post(format!("http://{gw_addr}/v1/chat/completions"))
+        .bearer_auth("magpie-lite")
+        .json(&json!({
+            "model": "backup/deepseek-v3",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat_resp.status(), 200);
+    let chat_body: Value = chat_resp.json().await.unwrap();
+    assert_eq!(chat_body["choices"][0]["message"]["content"], "ok");
+
+    let log = captured.lock().unwrap();
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[0].0, "/flux-schnell/v1/images/generations");
+    assert_eq!(log[0].1.as_deref(), Some("raw-cncec-secret"));
+    assert_eq!(log[0].2.as_deref(), Some("seven"));
+    assert_eq!(log[0].3.as_deref(), Some("llm.cncec.internal"));
+    assert_eq!(log[0].4["model"], "flux-schnell");
+
+    assert_eq!(log[1].0, "/deepseek-v3/v1/chat/completions");
+    assert_eq!(log[1].1.as_deref(), Some("raw-cncec-secret"));
+    assert_eq!(log[1].2.as_deref(), Some("seven"));
+    assert_eq!(log[1].3.as_deref(), Some("llm.cncec.internal"));
 }

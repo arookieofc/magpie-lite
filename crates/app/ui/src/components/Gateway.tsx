@@ -13,7 +13,8 @@ type ApiKind =
   | "ollama"
   | "embeddings"
   | "rerank"
-  | "ocr";
+  | "ocr"
+  | "images";
 type Snippet = "powershell" | "curl" | "python" | "node";
 
 interface ApiSpec {
@@ -81,6 +82,13 @@ const APIS: Record<ApiKind, ApiSpec> = {
     envBase: "",
     envKey: "OPENAI_API_KEY",
   },
+  images: {
+    label: "Images",
+    path: "/v1",
+    blurb: "gw.apiImages",
+    envBase: "OPENAI_BASE_URL",
+    envKey: "OPENAI_API_KEY",
+  },
 };
 
 function snippet(
@@ -107,10 +115,18 @@ gemini`;
         return `$env:OLLAMA_HOST = "${url}"
 ollama run ${model}`;
       }
-      if (api === "embeddings" || api === "rerank" || api === "ocr") {
+      if (api === "embeddings" || api === "rerank" || api === "ocr" || api === "images") {
+        const ep =
+          api === "embeddings"
+            ? "POST /v1/embeddings"
+            : api === "rerank"
+              ? "POST /v1/rerank"
+              : api === "ocr"
+                ? "POST /v1/ocr"
+                : "POST /v1/images/generations";
         return `$env:OPENAI_BASE_URL = "${url}"
 $env:OPENAI_API_KEY = "${token}"
-# ${api === "embeddings" ? "POST /v1/embeddings" : api === "rerank" ? "POST /v1/rerank" : "POST /v1/ocr"} — see curl/Python/Node tabs`;
+# ${ep} — see curl/Python/Node tabs`;
       }
       return `$env:OPENAI_BASE_URL = "${url}"
 $env:OPENAI_API_KEY = "${token}"`;
@@ -154,6 +170,12 @@ $env:OPENAI_API_KEY = "${token}"`;
   -H "Authorization: Bearer ${token}" \\
   -H "content-type: application/json" \\
   -d '{"model":"${model}","image":"<url-or-data-url>"}'`;
+      }
+      if (api === "images") {
+        return `curl ${url}/images/generations \\
+  -H "Authorization: Bearer ${token}" \\
+  -H "content-type: application/json" \\
+  -d '{"model":"${model}","prompt":"a watercolor magpie on a pine branch","size":"1024x1024"}'`;
       }
       return `curl ${url}/chat/completions \\
   -H "Authorization: Bearer ${token}" \\
@@ -199,6 +221,11 @@ requests.post("${url}/rerank",
 requests.post("${url}/ocr",
     headers={"Authorization": "Bearer ${token}"},
     json={"model": "${model}", "image": "<url-or-data-url>"})`;
+      }
+      if (api === "images") {
+        return `from openai import OpenAI
+client = OpenAI(base_url="${url}", api_key="${token}")
+client.images.generate(model="${model}", prompt="a watercolor magpie")`;
       }
       return `from openai import OpenAI
 client = OpenAI(base_url="${url}", api_key="${token}")
@@ -258,6 +285,11 @@ await client.embeddings.create({ model: "${model}", input: "hi" });`;
     image: "<url-or-data-url>",
   }),
 });`;
+      }
+      if (api === "images") {
+        return `import OpenAI from "openai";
+const client = new OpenAI({ baseURL: "${url}", apiKey: "${token}" });
+await client.images.generate({ model: "${model}", prompt: "a watercolor magpie" });`;
       }
       return `import OpenAI from "openai";
 const client = new OpenAI({ baseURL: "${url}", apiKey: "${token}" });
@@ -328,6 +360,11 @@ export default function Gateway({
     if (api === "ocr") {
       return (config?.providers ?? []).flatMap((p) =>
         (p.ocrs ?? []).map((m) => `${p.id}/${m}`),
+      );
+    }
+    if (api === "images") {
+      return (config?.providers ?? []).flatMap((p) =>
+        (p.images ?? []).map((m) => `${p.id}/${m}`),
       );
     }
     return modelIds;
@@ -452,7 +489,7 @@ export default function Gateway({
                 />
               </div>
               <p className="gw-hint">
-                {api === "embeddings" || api === "rerank" || api === "ocr"
+                {api === "embeddings" || api === "rerank" || api === "ocr" || api === "images"
                   ? t(apiModels.length ? "gw.modelHintRetrieval" : "gw.modelHintRetrievalEmpty")
                   : t("gw.modelHint")}
               </p>

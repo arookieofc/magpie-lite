@@ -43,6 +43,29 @@ pub(crate) struct ProviderEdit {
     /// Omitted on update to preserve the existing OCR list; `[]`
     /// clears it. OCR models are served at `/v1/ocr`.
     ocrs: Option<Vec<String>>,
+    /// Omitted on update to preserve the existing image generation list; `[]`
+    /// clears it. Image models are served at `/v1/images/generations`.
+    images: Option<Vec<String>>,
+    /// Omitted on update to preserve the existing path template; `""` clears it.
+    path_template: Option<String>,
+    /// Omitted on update to preserve the existing custom auth header; `""` clears it.
+    auth_header: Option<String>,
+    /// Omitted on update to preserve the existing auth prefix; `""` sets an
+    /// explicit empty prefix (no prefix). Pass `clear_auth_prefix: true` to
+    /// revert to protocol/header default.
+    auth_prefix: Option<String>,
+    #[serde(default)]
+    clear_auth_prefix: bool,
+    /// Omitted on update to preserve existing extra headers; `{}` clears them.
+    extra_headers: Option<BTreeMap<String, String>>,
+    /// Omitted on update to preserve the existing TLS CA cert; `""` clears it.
+    tls_ca_cert: Option<String>,
+    /// Omitted on update to preserve the existing TLS skip-verify flag.
+    tls_insecure_skip_verify: Option<bool>,
+    /// Omitted on update to preserve the existing TLS SNI server name; `""` clears it.
+    tls_server_name: Option<String>,
+    /// Omitted on update to preserve the existing Host header override; `""` clears it.
+    host_header: Option<String>,
     /// Omitted on update to preserve the existing windows; `{}` clears them.
     contexts: Option<BTreeMap<String, u64>>,
     /// Omitted on update to preserve the existing Max outputs; `{}` clears them.
@@ -77,7 +100,10 @@ pub(crate) struct ProviderEdit {
 }
 
 fn same_origin(left: &str, right: &str) -> bool {
-    let (Ok(l), Ok(r)) = (reqwest::Url::parse(left), reqwest::Url::parse(right)) else {
+    let (Ok(l), Ok(r)) = (
+        ProviderConfig::parse_base_url(left),
+        ProviderConfig::parse_base_url(right),
+    ) else {
         return false;
     };
     l.origin().is_tuple() && l.origin() == r.origin()
@@ -143,6 +169,37 @@ impl ProviderEdit {
         let ocrs = self
             .ocrs
             .unwrap_or_else(|| existing.map(|p| p.ocrs.clone()).unwrap_or_default());
+        let images = self
+            .images
+            .unwrap_or_else(|| existing.map(|p| p.images.clone()).unwrap_or_default());
+        let path_template = self
+            .path_template
+            .unwrap_or_else(|| existing.map(|p| p.path_template.clone()).unwrap_or_default());
+        let auth_header = self
+            .auth_header
+            .unwrap_or_else(|| existing.map(|p| p.auth_header.clone()).unwrap_or_default());
+        let auth_prefix = if self.clear_auth_prefix {
+            None
+        } else {
+            self.auth_prefix
+                .or_else(|| existing.and_then(|p| p.auth_prefix.clone()))
+        };
+        let extra_headers = self
+            .extra_headers
+            .unwrap_or_else(|| existing.map(|p| p.extra_headers.clone()).unwrap_or_default());
+        let tls_ca_cert = self
+            .tls_ca_cert
+            .unwrap_or_else(|| existing.map(|p| p.tls_ca_cert.clone()).unwrap_or_default());
+        let tls_insecure_skip_verify = self
+            .tls_insecure_skip_verify
+            .or_else(|| existing.map(|p| p.tls_insecure_skip_verify))
+            .unwrap_or(false);
+        let tls_server_name = self
+            .tls_server_name
+            .unwrap_or_else(|| existing.map(|p| p.tls_server_name.clone()).unwrap_or_default());
+        let host_header = self
+            .host_header
+            .unwrap_or_else(|| existing.map(|p| p.host_header.clone()).unwrap_or_default());
         let affinity = self
             .affinity
             .unwrap_or_else(|| existing.map(|p| p.affinity).unwrap_or_default());
@@ -162,6 +219,9 @@ impl ProviderEdit {
             .icon
             .unwrap_or_else(|| existing.map(|p| p.icon.clone()).unwrap_or_default());
         crate::icons::validate_provider_icon(&icon)?;
+        if !tls_ca_cert.is_empty() {
+            upstream::validate_tls_ca_cert(&tls_ca_cert).map_err(|e| e.to_string())?;
+        }
         Ok(ProviderConfig {
             id: self.id,
             name: self.name,
@@ -174,6 +234,15 @@ impl ProviderEdit {
             embeddings,
             rerankers,
             ocrs,
+            images,
+            path_template,
+            auth_header,
+            auth_prefix,
+            extra_headers,
+            tls_ca_cert,
+            tls_insecure_skip_verify,
+            tls_server_name,
+            host_header,
             contexts,
             outputs,
             free_models,
