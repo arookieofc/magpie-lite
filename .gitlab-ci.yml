@@ -102,6 +102,17 @@ linux-release-external:
 .linux-release-arm64:
   extends: .rust
   stage: package
+  cache:
+    - key:
+        prefix: cargo-1.99.1
+        files:
+          - Cargo.lock
+      paths:
+        - .cargo-ci/registry/cache/
+        - .cargo-ci/registry/index/
+    - key: aarch64-musl-cross-v1
+      paths:
+        - .toolchain/aarch64-musl/
   needs:
     - job: gateway-tests
       artifacts: false
@@ -113,8 +124,6 @@ linux-release-external:
     paths:
       - dist/
     expire_in: 4 weeks
-  when: manual
-  allow_failure: true
 
 linux-release-internal-arm64:
   extends: .linux-release-arm64
@@ -127,6 +136,21 @@ linux-release-external-arm64:
   variables:
     EDITION: external
     BINARY: magpie-external
+
+publish-release:
+  image: *rust-image
+  stage: deploy
+  interruptible: false
+  needs:
+    - linux-release-internal
+    - linux-release-internal-arm64
+    - linux-release-external
+    - linux-release-external-arm64
+  script:
+    - bash deploy/gitlab/publish-release.sh
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/'
+  timeout: 10m
 
 .deploy-external:
   image: *rust-image

@@ -4,3 +4,4 @@ Cargo.lock.bak
 node_modules/
 crates/app/ui/dist/
 *.tsbuildinfo
+.toolchain/

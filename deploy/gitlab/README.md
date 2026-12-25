@@ -42,9 +42,13 @@ at the hidden prompts. Rerunning the command preserves the current password.
 
 ## ARM64 static musl binary and container builds (Kylin V10 / glibc 2.28)
 
-The default `linux-release-*` jobs target Linux x86-64. For ARM64 servers such
-as Kylin V10 (glibc 2.28), build a statically linked `aarch64-unknown-linux-musl`
-binary or an ARM64 container image with zero glibc runtime dependency:
+CI automatically builds both Linux x86-64 (`linux-release-*`) and statically
+linked Linux ARM64 musl (`linux-release-*-arm64`) archives (zero glibc runtime
+dependency, compatible with Kylin V10 glibc 2.28). On `vX.Y.Z` tags, the
+`publish-release` job uploads all four archives and their `.sha256` checksums
+to the GitLab Generic Package Registry and publishes a GitLab Release.
+
+You can also build ARM64 artifacts locally:
 
 ```sh
 # 1. Build an ARM64 container image (runs on any host with Docker Buildx):
